@@ -1,11 +1,15 @@
 import { neutralizeQuoteLookalikes, oneLine } from "../text.js";
-import { normalizeUuid, type CreateCall } from "./types.js";
+import { listIdOf, normalizeUuid, type CreateCall } from "./types.js";
 
 export const MAX_TITLE = 500;
 export const MAX_NOTES = 10_000;
 export const MAX_QUERY = 500;
 
-const quoted = (value: string) => `“${oneLine(neutralizeQuoteLookalikes(value).replaceAll('"', "'"), 500) || "Untitled"}”`;
+const cleanName = (value: string) => oneLine(neutralizeQuoteLookalikes(value).replaceAll('"', "'"), 500);
+const quoted = (value: string) => `“${cleanName(value) || "Untitled"}”`;
+/** The name and the ID of a list. A list with no name shows only the ID. */
+const listLabel = (name: string | null, id: string) => hasName(name) ? `${quoted(name!)} (${id})` : id;
+const hasName = (name: string | null): boolean => cleanName(name ?? "") !== "";
 
 /**
  * Text that a person cannot see or that changes the order of the words. The approval must show exactly what Warden creates,
@@ -61,6 +65,10 @@ function untab(line: string): string {
 }
 
 export const CREATE_HEADLINE = "Create a Superlist task";
+const CREATE_LIST = `${CREATE_HEADLINE}\nList: `;
+const READ_LIST = "Read the Superlist list ";
+const LIST_SCOPE = "its tasks, due dates and the names of the lists in it";
+
 /**
  * The whole task, for the owner. Each field starts on its own line. Each line of the notes starts with "| ", so a note
  * cannot look like another field. Nothing is cut,
@@ -69,8 +77,7 @@ export const CREATE_HEADLINE = "Create a Superlist task";
 export function createWords(call: CreateCall, listName: string | null): string {
   const checks = (call.notes?.match(/^[ \t]*(?:[-*+]|\d+[.)])[ \t]+\[[ xX]\][ \t]/gm) ?? []).length;
   return [
-    CREATE_HEADLINE,
-    `List: ${call.list === null ? "Inbox" : `${quoted(listName ?? "")} (${call.list})`}`,
+    `${CREATE_LIST}${call.list === null ? "Inbox" : listLabel(listName, call.list)}`,
     `Title: ${call.title}`,
     `Due: ${call.due === null ? "none" : dueWords(call.due)}`,
     ...(call.notes === null ? ["Notes: none"]
@@ -80,8 +87,50 @@ export function createWords(call: CreateCall, listName: string | null): string {
 
 export const readWords = {
   lists: "List your Superlist lists: names and dates only, no tasks",
-  list: (name: string) => `Read the Superlist list ${quoted(name)}: its tasks, due dates and the names of the lists in it`,
+  list: (name: string, id: string) => `${READ_LIST}${listLabel(name, id)}: ${LIST_SCOPE}`,
   inbox: "Read your Superlist inbox: its tasks and due dates",
   task: (name: string) => `Read the Superlist task ${quoted(name)} and its notes`,
   search: (query: string) => `Search Superlist for ${quoted(query)}: names of tasks and lists only`,
 };
+
+/** The quoted list name in the words of a request. It only reads the list field, never the text of the task. */
+function listField(words: string): { prefix: string; label: string; rest: string } | null {
+  const prefix = [CREATE_LIST, READ_LIST].find((start) => words.startsWith(start));
+  const label = prefix && words.slice(prefix.length).match(/^“[^”\n]+”/u)?.[0];
+  return prefix && label ? { prefix, label, rest: words.slice(prefix.length + label.length) } : null;
+}
+
+/**
+ * The words of a stored request, always with the ID of the list. An older request can have the name without the ID. For a list
+ * with no name it has "Untitled", and the ID replaces that word. `name`: the stored name, or null when the request has none.
+ */
+export function withListId(words: string, id: string, name: string | null): string {
+  const field = listField(words);
+  if (!field) return words;
+  const suffix = ` (${id})`;
+  const rest = field.rest.startsWith(suffix) ? field.rest.slice(suffix.length) : field.rest;
+  return `${field.prefix}${!hasName(name) && field.label === quoted("") ? id : field.label + suffix}${rest}`;
+}
+
+/** Only the list field supplies a name. The resource always supplies the ID. */
+export function approvalList(resource: string | undefined, question: string | null) {
+  const id = resource && listIdOf(resource);
+  if (!id) return null;
+  const name = listField(question ?? "")?.label;
+  return { id, name, label: name ? `${name} (${id})` : id };
+}
+
+/** What a read of a list covers, from the end of its question. Null when the question does not say it. */
+export function listReadScope(question: string | null): string | null {
+  return question?.startsWith(READ_LIST) && question.endsWith(`: ${LIST_SCOPE}`) ? LIST_SCOPE : null;
+}
+
+export function approvalResource(resource: string, question: string | null): string {
+  return approvalList(resource, question)?.label ?? resource;
+}
+
+/** The question for a short preview. A long list name is cut here, so the preview does not cut the ID after it. */
+export function previewQuestion(resource: string | undefined, question: string | null): string | null {
+  const field = resource && listIdOf(resource) ? listField(question ?? "") : null;
+  return field ? `${field.prefix}“${oneLine(field.label.slice(1, -1), 30)}”${field.rest}` : question;
+}

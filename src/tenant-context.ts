@@ -16,7 +16,7 @@ import { DrivePolicy } from "./drive/policy.js";
 import { GMAIL_WRITE_TOOLS, gmailAccess } from "./gmail/accounts.js";
 import { GmailWriteApi } from "./gmail/api.js";
 import { GmailFlow } from "./gmail/flow.js";
-import { currentOrigins, draftOrigins, messageOrigins, ownDraftHash, savedDraftHash } from "./gmail/origins.js";
+import { currentOrigins, draftOrigins, isForward, messageOrigins, ownDraftHash, savedDraftHash } from "./gmail/origins.js";
 import { GmailWritePolicy } from "./gmail/policy.js";
 import { FeedbackStore } from "./feedback.js";
 import { GMAIL_READONLY, grantedScopes } from "./google/oauth.js";
@@ -65,6 +65,7 @@ import type { Logger } from "./ports/logger.js";
 import type { Paths } from "./ports/paths.js";
 import { capabilitiesOf, type RuntimeProfile } from "./ports/profile.js";
 import { textLimits, type AttachmentText } from "./ports/attachment-text.js";
+import type { BeeperPart, BeeperPort } from "./ports/beeper.js";
 import type { Clock } from "./ports/clock.js";
 import { notConnectedCredentials, type ConnectorCredentials, type GranolaCredentialSource, type NotionCredentialSource, type SuperlistCredentialSource } from "./ports/connector-credentials.js";
 import type { CredentialStore } from "./ports/credentials.js";
@@ -169,6 +170,8 @@ export interface TenantContext<D extends SqlDatabase = SqlDatabase, G extends Go
   driveEdit: DriveEdit | null;
   /** The Gmail write tools. null without ports.gmailWriteFetch. */
   gmail: GmailFlow | null;
+  /** Beeper. Only self-hosted Warden has it. */
+  beeper?: BeeperPart;
   /** which upstreams accept a changed tool on their own. Read from config.yaml at each decision; never written here. */
   trust: TrustGate;
   /** The paths of this context. They are fixed when the context opens. */
@@ -221,6 +224,10 @@ export interface AppOptions {
   /** Tests point the Google tokens at a temporary folder. */
   googleHome?: string;
   toolSetPollMs?: number;
+  /** buildApp: tests point the Beeper connection at a temporary folder. */
+  beeperHome?: string;
+  /** buildApp: tests replace the transport to the Beeper API on this machine. */
+  beeperFetch?: typeof fetch;
   /** Tests replace the Notion MCP source. */
   notionSource?: NotionSource;
   notionFetch?: typeof fetch;
@@ -312,6 +319,8 @@ export interface TenantPorts<D extends SqlDatabase = SqlDatabase, G extends Goog
    * replace both connectors; a silent "not connected" would hide the credentials on disk.
    */
   connectors?: ConnectorCredentials;
+  /** The Beeper connector (src/runtime/beeper.ts). The hosted profile ignores it. */
+  beeper?: BeeperPort;
   /**
    * The attachment handles (the AttachmentStore port). Absent: the core store over `db`, as before. A hosted caller can
    * pass a store that refuses an email locator with keys other than HOSTED_EMAIL_LOCATOR_KEYS (review B2). With
@@ -372,7 +381,7 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   const vault = new VaultSource(db);
   vault.seed(buildCatalog(config.subject.name));
   // Hosted has no chat approval, so its rows keep their stored flag.
-  const agents = new AgentStore(db, { chatByDefault: can.chatApproval });
+  const agents = new AgentStore(db, { chatByDefault: can.chatApproval, now });
   const rules = new RuleStore(db);
   const policy = new SqlitePolicy(rules, config.defaults, config.thresholds.purpose_fit_min);
   const audit = new SqliteAuditLog(db);
@@ -517,10 +526,13 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   const { gmailWriteFetch } = ports;
   const gmail = !gmailWriteFetch ? null : new GmailFlow({ accounts: emailAccounts, tokens, now, lifecycle, ownerAliases: () => config.email.owner_aliases,
     savedDraftHash: (accountId, draftId) => savedDraftHash(db, accountId, draftId), ownDraftHash: (agent, accountId, draftId) => ownDraftHash(db, agent, accountId, draftId),
-    originsOf: (draftId) => draftOrigins(db, draftId), originsOfMessage: (messageId, threadId) => messageOrigins(db, messageId, threadId), originsNow: (query) => currentOrigins(db, query),
+    originsOf: (draftId) => draftOrigins(db, draftId), isForward: (accountId, draftId) => isForward(db, accountId, draftId),
+    originsOfMessage: (messageId, threadId) => messageOrigins(db, messageId, threadId), originsNow: (query) => currentOrigins(db, query),
     policy: new GmailWritePolicy(rules, labels, emailPolicy, config.thresholds.purpose_fit_min),
     apiFor: (a) => new GmailWriteApi({ base: config.email.google.gmail_api, fetchImpl: gmailWriteFetch,
       bearer: () => tokens.fresh(a.id), refresh: () => tokens.invalidate(a.id) }) });
+  // Beeper runs next to a self-hosted Warden. A hosted context never opens it, whatever the caller passes.
+  const beeper = profile.hosted ? undefined : ports.beeper?.open({ lifecycle, rules, executions, audit, pending, purposeFitMin: config.thresholds.purpose_fit_min, watch });
   // A fixture source without a test folder is always on, as before this fix.
   const fixtureOnly = options.granolaSource !== undefined && options.granolaHome === undefined;
   const granolaStatus = (): GranolaStatus => fixtureOnly ? { state: "ok" } : readGranolaStatus(() => granolaVault.load());
@@ -532,8 +544,8 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
     if (!notionMark || Date.now() - notionMark.at > 20) notionMark = { at: Date.now(), stamp: notionVault.stamp() };
     return notionMark.stamp;
   };
-  // the Drive tools show while a Google account holds a Drive scope. The CLI changes the token files in another process.
-  // gcal_create_event uses the same stamp. It shows while a Google account holds the Calendar write scope.
+  // the Google sources say what an account can do now. The CLI changes the token files in another process.
+  // Only the hosted profile hides tools with them. Self-hosted Warden always lists its Google tools (src/mcp/server.ts).
   const googleStamp = () => `${tokens.stamp()}#${JSON.stringify(emailAccounts.list().map((a) => [a.id, a.status, a.path]))}`;
   const toolSet = new ToolSet([{
     id: "granola", dir: granolaVault.dir,
@@ -555,7 +567,7 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   }, ...(gmail ? [{
     id: GMAIL_WRITE_TOOLS, dir: tokens.dir, stamp: googleStamp,
     available: () => gmailAccess(emailAccounts, tokens).some((a) => a.write),
-  }] : [])], { pollMs: options.toolSetPollMs, watch });
+  }] : []), ...(beeper ? [beeper.tools] : [])], { pollMs: options.toolSetPollMs, watch });
   const enabledSources = (): SourceId[] => {
     const on = (check: () => boolean) => { try { return check(); } catch { return false; } };
     const signals: Record<SourceId, () => boolean> = {
@@ -568,6 +580,7 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
       calendar: () => calendarAccess(emailAccounts, tokens).some((a) => a.read),
       drive: () => toolSet.available("gdrive"),
       superlist: () => toolSet.available("superlist"),
+      beeper: () => beeper !== undefined && toolSet.available("beeper"),
     };
     return (Object.keys(signals) as SourceId[]).filter((source) => on(signals[source]));
   };
@@ -591,9 +604,9 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
     ...(superlist ? { superlist } : {}), ...(hostedSuperlist ? { hostedSuperlist } : {}), superlistPolicy, superlistStatus, superlistLists,
     notionTools: () => notionSource.tools(),
     notionTargets: () => notionTargets(rules, notionSource),
-    googleTokens: tokens, calendarPolicy, calendar, calendarEdit, drivePolicy, drive, driveEdit, gmail,
+    googleTokens: tokens, calendarPolicy, calendar, calendarEdit, drivePolicy, drive, driveEdit, gmail, ...(beeper ? { beeper } : {}),
     trust, paths, credentials, extract, profile,
-    close: () => { toolSet.close(); credentials.close(); if (db.open) db.close(); },
+    close: () => { beeper?.close(); toolSet.close(); credentials.close(); if (db.open) db.close(); },
   };
 }
 

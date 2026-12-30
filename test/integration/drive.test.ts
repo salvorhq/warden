@@ -47,14 +47,22 @@ describe("Drive tools over MCP", () => {
       expect(r.isError, name).not.toBe(true);
       return r.structuredContent as Out;
     };
+    // A change waits for the owner, also when the client shows forms.
+    const change = async (name: string, args: Record<string, unknown>) => {
+      const { pending } = await call(name, args) as Out & { pending: { request_id: string } };
+      app.owner.decide(pending.request_id, "allow_once");
+      const r = await client.callTool({ name: "check_request", arguments: { request_id: pending.request_id } });
+      expect(r.isError, name).not.toBe(true);
+      return r.structuredContent as Out;
+    };
     expect((await call("gdrive_search", { query: "budget" })).files.map((f) => f.name)).toContain("Budget 2026");
     expect((await call("gdrive_list_folder", { folder: "gdrive:folder:fldFinance" })).files.map((f) => f.uri)).toEqual(["gdrive:file:docBudget", "gdrive:file:sheetTrips"]);
     expect((await call("gdrive_get_file", { file: "gdrive:file:pdfScan" })).files).toHaveLength(1);
     expect((await call("gdrive_read_file", { file: "gdrive:file:docBudget" })).content?.text).toContain("Fictional line items");
-    expect((await call("gdrive_create_file", { name: "Plan", type: "document", content: "# Plan" })).written).toBe(true);
-    expect((await call("gdrive_upload_file", { name: "a.pdf", mime_type: "application/pdf", data_base64: Buffer.from("%PDF").toString("base64") })).written).toBe(true);
-    expect((await call("gdrive_update_file", { file: "gdrive:file:txtNotes", name: "renamed.txt" })).files[0]!.name).toBe("renamed.txt");
-    expect((await call("gdrive_move_file", { file: "gdrive:file:pdfScan", folder: "gdrive:folder:fldFinance" })).written).toBe(true);
+    expect((await change("gdrive_create_file", { name: "Plan", type: "document", content: "# Plan" })).written).toBe(true);
+    expect((await change("gdrive_upload_file", { name: "a.pdf", mime_type: "application/pdf", data_base64: Buffer.from("%PDF").toString("base64") })).written).toBe(true);
+    expect((await change("gdrive_update_file", { file: "gdrive:file:txtNotes", name: "renamed.txt" })).files[0]!.name).toBe("renamed.txt");
+    expect((await change("gdrive_move_file", { file: "gdrive:file:pdfScan", folder: "gdrive:folder:fldFinance" })).written).toBe(true);
   });
 
   it("a filtered search carries the notice, and the output still matches the schema", async () => {

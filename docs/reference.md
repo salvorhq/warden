@@ -37,7 +37,7 @@ warden service start
 Use `warden service serve` for a foreground process after `warden service stop`.
 `warden doctor` checks each source and shows how to fix problems.
 Use `warden doctor google` to check only Google.
-You can also select `granola`, `notion`, `superlist`, `whatsapp`, or `service`.
+You can also select `granola`, `notion`, `superlist`, `beeper`, `whatsapp`, or `service`.
 The command exits with code 1 if a check fails. A warning does not change the exit code.
 
 `warden doctor --fix` shows the full steps for each problem. It does not apply the fixes.
@@ -48,12 +48,15 @@ You can put the source before or after the options.
 The report includes `status` (`ok`, `warn` or `fail`), `counts` and `checks`.
 Each check includes `source`, `status`, `detail` and a `fix` if one exists.
 
+The full report also shows the last recorded result of the [purpose check](#purpose-check-status) as `purpose-check`.
+Before the first check, the text report ends with "no check has run yet", and the JSON report has no `purpose-check` row.
+
 `warden service restart` restarts the server, proxy and funnel, the WhatsApp reader, and the bridge to Hosted Warden if this Mac has one. Add `--no-reader` to leave the reader running.
 Use `warden update` to pull, build and install new commits from `main`, then restart the running services of this install. `warden update --check` shows the new commits and does not install them. For a global install, it builds in a temporary folder and keeps `dist/` and `node_modules/` in the checkout. It stops when it cannot confirm where the data of a Warden service is. See [Upgrade](install.md#upgrade).
 Use `warden setup` to update the build and services after a code change.
 Use `--no-service` to omit launchd.
 Use `--agent <id>` to create another agent during setup.
-Add `--owner-approval` to turn chat approval off for that agent, new or existing. It works in both setups. Each request still shows in the owner queue, and a client that supports forms also shows a form.
+Add `--owner-approval` to turn chat approval off for that agent, new or existing. It works in both setups. Each request still shows in the owner queue, and a client that supports forms also shows a form for a read.
 Use `--api-key-file <file> --name <name> --no-prompt` for setup without prompts.
 Use `--home <dir>`, or set `WARDEN_HOME` before setup, to choose a different runtime directory.
 
@@ -158,7 +161,7 @@ Warden checks the folder again after the prompt. If the folder becomes shared, i
 Warden recognizes these entries.
 
 - `config.yaml`, `.env`, `warden.db`, `warden.db-wal`, `warden.db-shm` and `warden.db-journal`
-- The folders `tokens/`, `google/`, `granola/`, `notion/`, `superlist/`, `bin/`, `build/`, `logs/`, `tmp/` and `run/`, with their contents
+- The folders `tokens/`, `google/`, `granola/`, `notion/`, `superlist/`, `beeper/`, `bin/`, `build/`, `logs/`, `tmp/` and `run/`, with their contents
 - On macOS, the folder `bridge/`, only if each entry in it is a file that Warden knows. See [Files](bridge.md#files). One other entry makes the data folder shared.
 - `web-token`, `web-session-key` and `web-sessions.json`
 - `funnel.json`, `funnel-token`, `funnel-upstream-token` and `funnel-watchdog.json`
@@ -397,9 +400,24 @@ http_headers = { Authorization = "Bearer <codex-agent-token>" }
 
 Run the [Codex setup command](install.md#codex-setup-command) to update `~/.codex/config.toml` safely.
 
-If Warden has no tool timeout, the command sets it to 150 seconds. This permits a resolver retry and the 120-second approval wait.
+If Warden has no tool timeout, the command sets it to 150 seconds. This permits a resolver retry and the 120-second approval wait of a read. A change does not wait.
 When the timeout of your client is shorter, set `sync_wait_seconds` below it. The client then gets the request ID before it stops.
 See the [official OpenAI documentation](https://learn.chatgpt.com/docs/extend/mcp#streamable-http-servers).
+
+For a client that starts a local stdio server, or that sends only POST requests, use the relay of Warden:
+
+```sh
+WARDEN_MCP_TOKEN=<agent-token> warden mcp stdio --url http://<tailscale-ip>:7410/mcp
+```
+
+- The relay reads the token only from `WARDEN_MCP_TOKEN`. It never prints the token, and it opens no port.
+- It accepts HTTPS. It accepts HTTP only for this computer or a Tailscale address.
+- It passes each message on, with `notifications/tools/list_changed` from the standalone GET stream.
+- It gives each request of Warden, such as a form, its own ID. An answer goes only to the session that asked. When that session ends, the relay cancels the form, and a later answer goes nowhere.
+- After a restart of Warden, it opens a new session and sends `notifications/tools/list_changed` to the client.
+- If Warden stops during a call, or the answer of the call is lost, the client gets an error for that call. The call can have run. Check for a pending request before you send a change again.
+- It never sends a call again after such an error. It never follows a redirect.
+- It does not send a call that the client cancelled before the call left the relay. For a later cancellation, it tells Warden and closes the response of the call. When the client stops, it sends no more calls and ends its session at Warden.
 
 ## Client support
 
@@ -413,9 +431,9 @@ Each session writes a line with the agent, client, version, and form capability:
 ```
 
 Each request that needs approval goes to the owner first. See [Approve a request](#approve-a-request).
-When the client also declares form support, Warden shows the same request in a form of that client. An agent that had the old native mode gets no form.
+When the client also declares form support, Warden shows a request to read in a form of that client. A change shows no form. An agent that had the old native mode gets no form.
 The legacy `elicitation: {}` capability also means form support.
-A URL-only capability does not mean form support. Warden then shows no form. A read of an agent with chat approval returns the pending answer at once, and each other call waits for the owner.
+A URL-only capability does not mean form support. Warden then shows no form. A read of an agent with chat approval returns the pending answer at once, a change also returns it at once, and each other call waits for the owner.
 See the [MCP elicitation specification](https://modelcontextprotocol.io/specification/2025-11-25/client/elicitation).
 
 Every approval offers only Allow once and Deny. An agent cannot create a permanent rule.
@@ -424,8 +442,24 @@ Cloud clients that require OAuth on the MCP endpoint are not supported yet.
 
 ## Approve a request
 
-The owner can answer in three places: the web app, the local command, and a form of the client.
+The owner can answer in three places: the web app, the local command, and, for a read, a form of the client.
 You do not select one of them. The first answer wins.
+
+A change of Google Calendar, Google Drive, Gmail, Notion, Superlist or Beeper does not wait and shows no form.
+The call returns `pending` with a request ID and a link as soon as Warden saves the request. Nothing changes before your approval.
+After your answer, the client calls `check_request`. Warden then makes the change one time.
+If the client stops such a call, the audit log shows the request as pending.
+
+If the same agent repeats the same change while its request still waits for you, it gets the same request, with the purpose of the first call.
+This protection has limits:
+
+- It ends when you answer the request, or when the request expires. If the agent repeats the call after your approval, Warden can make another request. If you approve that request too, Warden can make the change two times.
+- It does not cover a change that a rule allows. If the agent repeats such a call, Warden can make the change again.
+
+This version has no duplicate protection that stays after your answer. That is a separate follow-up.
+After your answer, the agent must call `check_request`. It must not send the change again.
+
+The steps for a read:
 
 1. Warden saves the request. It shows at once in **Approvals** and in `warden approval list`.
 2. When the client supports forms, Warden opens a form for `prompt_wait_seconds` (default 45). `sync_wait_seconds` also limits the form, unless it is 0. A form never stays open after the request expires.
@@ -480,7 +514,7 @@ It is on for each agent, new or existing, unless you turned it off. Only an agen
 - Each request is also in the owner queue. The first answer wins.
 
 Warden trusts the agent to report the answer. It cannot verify it. The audit log records `approval_path: chat` and `weak: true`.
-Chat approval cannot approve a change, such as a new calendar event. Only your own answer can. A decline or a cancel in the form of a change is a denial.
+Chat approval cannot approve a change, such as a new calendar event. Only your own answer in Warden can.
 
 To turn chat approval off, run this command. Then reconnect the client:
 
@@ -520,6 +554,12 @@ Warden still sends no form to such an agent, also when you turn chat approval of
 | `superlist_get_task` | `task_uuid`, `purpose` | Read one task and its notes. |
 | `superlist_search` | `query`, `purpose` | Search the names of tasks and lists. |
 | `superlist_create_task` | `title`, `purpose` | Add one task. Optional: `notes`, `list_uuid`, `due_date`. Every new task asks, unless an exact rule allows it. |
+| `beeper_list_chats` | `purpose` | List Beeper chats and their participants. No messages. |
+| `beeper_search_messages` | `query`, `purpose` | Search Beeper messages. |
+| `beeper_read_messages` | `chat`, `purpose` | Read one page of one Beeper chat. |
+| `beeper_create_draft` | `chat`, `text`, `purpose` | Write a new text draft in one Beeper chat. It needs no approval, unless an Ask rule for drafts covers it. It never overwrites a draft. |
+| `beeper_send_draft` | `draft_id`, `purpose` | Send a draft that Warden wrote. The owner approves every send. |
+| `beeper_send_message` | `chat`, `text`, `purpose` | Send a text message in one Beeper chat. The owner approves every send. |
 
 `ask` and `request_data` also accept `task_id`.
 Each result has the same JSON in `structuredContent` and text.
@@ -810,6 +850,7 @@ Run `warden help` to see the same commands in groups by task, from setup to serv
 | `agent list` | Show agents without tokens. |
 | `agent remove <id>` | Revoke the agent token. |
 | `agent rename <old-id> <new-id>` | Keep the token, rules, and pending requests under a new name. Reconnect the client. |
+| `mcp stdio --url <address>` | Relay a local stdio client to Warden. It reads the agent token from `WARDEN_MCP_TOKEN` only. |
 
 **Approval**
 
@@ -834,18 +875,32 @@ Use `-f` or `--follow` to show new entries as Warden adds them. Press Ctrl+C to 
 With `--json` or a pipe, Warden prints one JSON object per line.
 JSON and pipe output keep the stored timestamps, even with `--utc`.
 
+**Beeper**
+
+| Command | Result |
+|---|---|
+| `beeper accounts [<id>...] [--none]` | Choose the Beeper accounts that agents can use. |
+| `beeper connect [--url <address>]` | Connect Warden to Beeper on this machine. It asks for the token. |
+| `beeper disconnect` | Delete the Beeper token and each Allow rule for Beeper, and end each open Beeper request. |
+| `beeper resolve <id> --sent\|--not-sent` | Close a send whose result is not known. |
+| `beeper status [--json]` | Show the connection, the accounts and the open sends. |
+
 **Bridge (Hosted Warden)**
 
 | Command | Result |
 |---|---|
+| `bridge beeper accounts [<id>... \| --none]` | Show the Beeper accounts. With IDs, choose the accounts that agents can read. This replaces the choice. `--none` turns all accounts off. |
+| `bridge beeper chats [<words>]` | Show the ID of each chat of the chosen accounts, for the local limits. |
+| `bridge beeper connect [--url <origin>]` | Connect the local Beeper API. The command asks for the token. |
+| `bridge beeper disconnect` | Remove the Beeper token from this Mac, and turn all accounts off. |
 | `bridge disconnect [--local-only]` | Stop the background service and each bridge process of this Warden folder, revoke this Mac in Hosted Warden, remove the service, then remove the token and the local status from this Mac. `--local-only` does not revoke the token in Hosted Warden. Hosted Warden can then still accept the token until you revoke the device in Integrations. |
 | `bridge pair [--url <origin>] [--label <name>]` | Pair this Mac, then install and start its background service. The command asks for the token. On macOS, the service starts again when you log in. `--label` sets the name that Hosted Warden shows. |
 | `bridge pause` | Stop all bridge access to this Mac. |
 | `bridge resume` | Remove the pause. |
 | `bridge start` | Run the bridge in this terminal, without the background service. |
-| `bridge status [--json]` | Show the state, the server, the reader, the last connection and the last error. |
+| `bridge status [--json]` | Show the state, the server, the reader, Beeper if it is connected, the last connection and the last error. |
 
-See [Connect WhatsApp to Hosted Warden](bridge.md).
+See [Connect WhatsApp and Beeper to Hosted Warden](bridge.md).
 
 **Chat and label**
 
@@ -938,8 +993,8 @@ See [Connect WhatsApp to Hosted Warden](bridge.md).
 | Command | Result |
 |---|---|
 | `--version` | Show the Warden version. |
-| `connect [google\|granola\|notion\|superlist\|whatsapp] [args...]` | Choose a source in a terminal or give its name and arguments. |
-| `doctor [service\|google\|granola\|notion\|superlist\|whatsapp] [--fix] [--json]` | Check each source. `--fix` shows the steps. It does not apply the fixes. `--json` prints the checks for a script. |
+| `connect [google\|granola\|notion\|superlist\|beeper\|whatsapp] [args...]` | Choose a source in a terminal or give its name and arguments. |
+| `doctor [service\|google\|granola\|notion\|superlist\|beeper\|whatsapp] [--fix] [--json]` | Check each source. `--fix` shows the steps. It does not apply the fixes. `--json` prints the checks for a script. |
 | `help` | Show the commands in groups, one group for each task. A narrow terminal shows each description below its command. |
 | `setup --name <name> [--alias <alias>]... [--no-tailscale] [--port 7410] [--home <dir>] [--funnel-port 10000]` | Scripted setup: create the config and the database, then build Warden and install the launchd services. Without a saved OpenRouter API key, it asks for one in a terminal. Give `--api-key-file <file>` or `--api-key-from-env` to avoid the question. `setup --help` shows all options. |
 | `setup [--interactive] [--defaults] [--home <dir>] [--skip <step>]...` | Set up Warden step by step. `--home` picks the data folder. `--defaults` asks nothing, and keeps the colors on a terminal. |
@@ -1003,6 +1058,32 @@ A grant takes priority over a deny rule for all agents.
 Use an agent-specific deny rule to override that agent's grant.
 The purpose check can make a decision stricter.
 It cannot relax the rule that applies.
+
+### Purpose check status
+
+When the purpose check gives no usable score, an allow becomes an ask.
+Warden then records why, so that you can fix it.
+For an HTTP error, Warden uses the status and the `WWW-Authenticate` header. It does not read the error body.
+
+- The server writes the latest result to `run/purpose-check.json` in the data folder. The file holds the result, one fixed reason and the times. It never holds the API key or text from OpenRouter.
+- While the check fails, **Needs attention** on the Dashboard shows a **Purpose check** item with the reason and the start time.
+- `warden doctor` shows the same state and the fix. It makes no network call for this.
+- The server log gets one line when the check starts to fail, changes its reason or works again.
+
+The warning goes away after the next check that succeeds.
+A vault check succeeds only when each resource gets a valid relevance score and a valid purpose score.
+
+| Reason | Meaning |
+| --- | --- |
+| `key_expired` | The OpenRouter API key expired. |
+| `key_invalid` | The OpenRouter API key is missing or not valid. |
+| `out_of_credit` | The OpenRouter account or API key is out of credit, or a budget limit is reached. |
+| `rate_limited` | OpenRouter limits the number of requests. |
+| `model_unavailable` | The checker model is not available, or OpenRouter has a server error. |
+| `timeout` | The checker did not answer in time. |
+| `network_error` | Warden could not reach OpenRouter. |
+| `request_refused` | OpenRouter refused the request for another reason. For HTTP 403, this can be a budget limit. For HTTP 400, this can be an unknown model. |
+| `bad_response` | The checker gave an answer that Warden cannot use. |
 
 ## Web app
 
@@ -1193,6 +1274,20 @@ The Gmail API path is the tested path. The Google MCP path is optional.
 Google's preview terms apply to the MCP path.
 A draft can change between the metadata check and the body read.
 
+### Google tools in the tool list
+
+Self-hosted Warden always lists its Google tools: the `gcal_*` tools, the `gdrive_*` tools and the Gmail change tools.
+The list does not depend on the scopes or the state of an account. It is the same when no Google account is connected.
+A listed tool gives no access. Each call still checks the account, the scope, the rules and the approval.
+If the sign-in must be renewed, a scope is missing or no account is connected, the call returns the reason and what the owner must do.
+
+The Granola, Notion, Superlist and Beeper tools still change with their connection. Warden then sends `notifications/tools/list_changed`.
+A client without a standalone GET stream gets it with its next tool call or ping.
+A client that uses a new session and does not ask for the tool list also gets it, because its list can be from before a restart.
+
+Some clients keep an old tool list and ignore `notifications/tools/list_changed`.
+If a Warden upgrade adds tools and a client does not show them, remove the Warden MCP server from that client and add it again.
+
 ### Gmail changes
 
 Agents can save drafts, send email, change labels and move email to Trash.
@@ -1211,11 +1306,11 @@ A sign-in with only `gmail.readonly` keeps working. It shows "Read-only", and it
 `warden google list` shows the Gmail access of each account in a terminal.
 For a script, `warden google list --extended` adds `gmail:on`, `gmail:read` or `gmail:off` as field 8. Without the option, the plain output has the same 7 fields as before.
 `gmail:off` also shows for an account that is not available. Run `warden google check <id>` for it.
-The tools below show in connected agent sessions only while one account can write.
+Warden always lists the tools below. See [Google tools in the tool list](#google-tools-in-the-tool-list).
 
 | Tool | Result | Can a rule allow it? |
 |---|---|---|
-| `gmail_create_draft` | One new draft: a new email, a reply or a forward. | Yes, "Adding" |
+| `gmail_create_draft` | One new draft: a new email, a reply or a forward. | [Needs no approval by default](#new-drafts). If an Ask rule for drafts covers it: yes, "Adding" |
 | `gmail_update_draft` | A new version of one draft. It replaces the whole draft. | Yes, "Changing", but only for [an own draft of the agent](#drafts-that-a-rule-can-change) |
 | `gmail_modify_labels` | Labels added to or removed from one email. | Yes, "Moving" |
 | `gmail_delete_draft` | One draft deleted. Gmail keeps no copy. | No |
@@ -1225,8 +1320,10 @@ The tools below show in connected agent sessions only while one account can writ
 
 `gmail_modify_labels` archives (remove `INBOX`), marks as read or unread (`UNREAD`) and sets the star (`STARRED`). It refuses `TRASH` and `SPAM`.
 A reply keeps the subject, the thread and the reply headers of its thread. Warden sets `In-Reply-To` and `References` only from the original message that it reads in Gmail. An agent cannot give them: it names the message (`replyToMessageId`) or the thread (`threadId`).
-Warden refuses a reply or a forward when it cannot find the original message. This is also true when an agent sends, changes or deletes a saved draft of a reply or a forward. You can still delete such a draft in Gmail.
-Warden refuses a subject that does not match the thread. A draft always stays in its thread, and it keeps all of its reply headers, with `Reply-To`.
+Warden refuses a reply or a forward when it cannot find the original message. This is also true when an agent sends, changes or deletes a saved draft of a reply or a forward. For a saved draft, the original message can be in another thread. You can still delete such a draft in Gmail.
+Warden refuses a subject that does not match the thread. A forward draft of Warden can get another subject. A draft always stays in its thread, and it keeps all of its reply headers, with `Reply-To`.
+A new forward draft has the `Message-ID` of the original message in `References`. This hidden link has no email text. Gmail can show the draft in the conversation of the original message. After a send, the recipient's email app gets the link too.
+Warden refuses a new forward draft when the original message has no valid `Message-ID`. The agent can still ask you to send the forward directly.
 Warden refuses a reply when the original message has no valid `Message-ID` or has reply headers that are not valid, or when its subject with `Re:` has more than 500 characters.
 Warden refuses a draft update when it cannot keep `Reply-To` or the other reply headers as they are. The approval shows `Reply-To`.
 If a call names accounts in more than one place, such as two URIs, all of them must be the same account.
@@ -1234,16 +1331,16 @@ An email body is plain text. A forward has the text of the original message, wit
 
 How approval works:
 
-1. Without a rule, Warden asks you before each change.
+1. Without a rule, Warden asks you before each change, except [a new draft](#new-drafts).
 2. Four tools always ask you: both sends, the draft deletion and Trash. No rule can allow them.
 3. A rule can allow one of the other three tools, when Warden can show the whole text. It must name that exact change on one email account. A rule for all actions, a read rule, or a rule on an address, a domain, a label or all email never allows a Gmail change. For a draft update, the rule covers only [an own draft of the agent](#drafts-that-a-rule-can-change).
 4. A deny rule always wins, on the account, all email, an address, a domain or a label. No allow rule comes before it. A deny of reads counts too, and so does a deny for all agents. The seven tools use one check, [the same for each](#the-check-before-each-gmail-change).
 5. A rule for one change, such as "Adding", cannot deny a send. To stop sends, deny reads or all actions. When you remove such a deny, Warden names the changes that a rule can then allow without your approval.
-6. If an agent cannot read a message, it cannot reply to it or forward it.
+6. If a deny rule covers a person of a message, an agent cannot reply to it or forward it.
 
-Only you can approve a Gmail change: in the web app, with `warden approval`, or in an approval form of the agent's own app. `approve_request` cannot approve it.
-When you allow a request, Warden reads your rules again at the same moment. If a deny rule covers a person or the account of the request, Warden records a denial and closes the request. This is the same in the web app, the command and the form.
-If `check_request` finds such a deny rule while the request waits, Warden closes the request too, also for an agent app without approval forms. A closed request stays closed when you remove the deny rule. The agent must submit a new request.
+Only you can approve a Gmail change: in the web app or with `warden approval`. `approve_request` cannot approve it.
+When you allow a request, Warden reads your rules again at the same moment. If a deny rule covers a person or the account of the request, Warden records a denial and closes the request. This is the same in the web app and the command.
+If `check_request` finds such a deny rule while the request waits, Warden closes the request too. A closed request stays closed when you remove the deny rule. The agent must submit a new request.
 The approval shows the account, To, Cc, Bcc, the subject and the full body. Warden sends only the stored copy that you approved.
 For a label change, Trash and a draft deletion, it shows the body of that email or draft too. For a draft update, it shows the old To, Cc, Bcc and subject, and the old body below the new one.
 For a draft, Warden gets its Google token first. Then it reads the draft again with that token, right before it sends, changes or deletes the draft.
@@ -1252,6 +1349,51 @@ To send a draft, Warden gives Gmail the exact message that you approved. The app
 Warden also compares the draft with [the version that it saved](#drafts-that-warden-sends), before it asks you and again right before each try of the send.
 The Gmail API cannot make a draft send, change or deletion depend on the version of the draft (`drafts.send` has no `ETag` or `If-Match` check).
 If you edit the draft in the short time after the last check, while the request is on its way to Gmail, that edit can be lost. For a send, Gmail sends the approved message and deletes the draft with your edit.
+
+#### New drafts
+
+`gmail_create_draft` saves a new draft and sends nothing. Without a rule, it needs no approval. This is the same for a new email, a reply and a forward. To send the draft, the agent always needs your approval.
+The agent gets only the IDs of the draft. It does not get the text, the subject or the people of the original message. So a reply or a forward does not ask only because a read of that message would ask.
+All the checks of a Gmail change still apply, also right before the save. The audit log records the draft with the reason "a new draft needs no approval".
+
+Warden still asks you before it saves a new draft in these cases:
+
+1. **An Ask rule for new drafts covers it.** Its action is "Adding". It is on the email account, all email, an address or a domain, for the agent or for any agent. The rule counts for each person of the draft, its thread and its original message, and also for your own addresses. An "Adding" Allow rule on the account can come before an Ask rule on the account or on all email. It never comes before an Ask rule on a recipient, on a person of the original message or on your own address.
+2. **The purpose of the agent does not fit**, or Warden cannot check it.
+
+An Ask rule for any kind of request does not ask before a new draft. The **Ask me** choice for Gmail under **Default rules** is such a rule. An Ask rule for another action, such as "Opening and reading", does not count either.
+
+A Deny rule blocks a new draft as before. It counts for each person of the draft, its thread and its original message. A Deny rule for reads counts too. Warden still refuses a reply or a forward when it cannot read those people.
+
+**Later reads of a draft.** A draft is normal email. Each read, search and digest applies the query and your rules to the text, the subject, From, To, Cc and Bcc of the draft itself. The answer never shows Bcc. The Bcc of an email that is not a draft never counts.
+
+A reply or forward draft gets one more check at each read, because it can have text of its original email. Warden finds the original in Gmail. The agent must be able to read the original with the rules of that moment. If not, Warden holds the draft back. The strictest rule of the two emails wins. Warden keeps no list of drafts for this check.
+
+- **How Warden finds the original.** Warden uses the reply headers of the draft: each ID in `In-Reply-To`, and the last ID in `References`. It looks in the thread first. If the thread has no email with that ID, it looks in the whole account, with Spam and Trash. Each email that it finds must pass. If the search finds nothing for an ID, or if the draft has no usable header, each other email in the thread counts, but not the other drafts. An ID in a comment of a header does not count. An empty reply header is a header that Warden cannot read, not a missing header. An original that is a draft gets the same check.
+- **An original that needs your approval.** A read without an approval leaves the draft out. When you approve the read, the approval covers the draft and its original.
+- **A Deny rule** for a person of the draft or of the original always holds the draft back. This includes a person in the Bcc of the draft.
+- **An original that Warden cannot find.** If a draft has a reply header, and neither its ID nor its thread gives an original, Warden holds the draft back, also after your approval. Only a draft without a reply header, in a thread with only drafts, needs no original.
+- **An original with people that Warden cannot read.** The agent gets the draft only after you approve the read, and only if no Deny rule can apply to that read. The same is true when Warden finds one original, but the headers name one more that it cannot find.
+- **An original that is not clear**, such as more than 5 emails with the same ID, or a `Bcc` that Warden cannot read. This is also true when Gmail gives the draft without its headers. Warden holds the draft back, also after your approval. The other email arrives.
+- **Emails with the same ID.** The limit of 5 is for the place where Warden finds the ID: the thread of the draft, or else the whole account. If the thread has an email with the ID, Warden does not look for a copy in other threads.
+- **Gmail fails.** The agent gets the other email, without this draft. An approved read gives nothing then and keeps its approval, so the agent can try again.
+- **A limit for each call.** Warden uses at most 500 Gmail quota units for these checks, for all accounts together. A search for a name uses at most 250 of them. A forward usually costs 25 units. An original in the same thread usually costs nothing. The newest drafts come first. Warden holds the other drafts back.
+- **The note.** When Warden could not check a draft, the agent gets "Some drafts were not checked. Narrow the search." The note names no draft. When the limit was reached, the audit entry has `draft_checks: budget_reached`.
+- **Messages without labels.** Gmail can give a message without labels. Warden then reads the list of drafts. If the list does not prove that the message is normal email, Warden checks it as a draft. The message still counts as a possible original of another draft.
+- **The Google MCP path.** Google's MCP tools do not give the reply headers, and Google does not document a search for a Message-ID. So Warden does this check with the Gmail API and the same read access. The draft ID and one more fact must show that both paths have the same draft: the message ID, the thread ID or a recipient. A field that Google leaves out is no problem. If a field is different, also next to the same message ID, if Warden cannot read a field, if there is no such proof, or if the Gmail API refuses the check, Warden holds the draft back. A read with `around` of a draft without a recipient can have no such proof. `search_messages` gives the thread ID, so Warden can check the draft there. The account stays usable. Google's MCP tools can give an address without its name. So a search for a name reads such a draft in the Gmail API first, inside the limit for a name.
+- **A sent email is not a draft.** Its own people decide, as before.
+
+Warden cannot check these drafts against an original:
+
+- a draft with a pasted text and no link to the original;
+- a forward draft that lost its link in an edit, when its thread has no other email;
+- a forward draft that a test build of Warden saved before the link existed. Delete or send such a draft if it has protected text.
+
+Do not open a database that a HAR-130 test build used (schema version 7) with this version. This version refuses it.
+
+**Reply-To.** A reply draft without `to` goes to the sender of the original message. If its `Reply-To` has an address that is not in From, To or Cc, Warden uses From. A read does not show such an address, so the draft must not show it. To use another address, the agent gives `to`. A reply that goes out at once (`gmail_send_message`) uses `Reply-To`, because you see the address before you approve it.
+
+When the original text of a forward is too long, Warden cuts it and saves the draft without a question. The last line of the draft says that the text is cut. The draft does not have the attachments of the original message.
 
 #### Drafts that a rule can change
 
@@ -1274,16 +1416,16 @@ Warden checks this before it decides, and again right before each try of the upd
 
 #### The check before each Gmail change
 
-Warden does this check before the purpose check, again after it and before it asks you, and again before `check_request` shows the approval form again. It does the check again right before each try of a change, with the Google token of that try. This includes the second try after Google refuses a token (HTTP 401).
+Warden does this check before the purpose check, and again after it and before it asks you. `check_request` does not repeat it while the request waits. Warden does the check again right before each try of a change, with the Google token of that try. This includes the second try after Google refuses a token (HTTP 401).
 
 1. The account is still the same: its name, its address and the time when you connected it. It is available, uses the Gmail API path and has the `gmail.modify` scope.
 2. Warden finds every person of the change: the address of the account as the sender of a new email or a new draft text, the recipients that the agent gives, the people of the message or draft, the people of every message in its thread now, and the people of the original message of a reply or a forward. The people of a message are the addresses in `From`, `To`, `Cc`, `Bcc`, `Reply-To`, `Sender` and `Delivered-To`. Your own addresses count too.
 3. Warden applies every deny rule to all of these people.
 
-If a deny rule comes, a denied person joins the thread, or the draft of a send changes while Warden prepares the request, Warden makes no request and shows no form.
-Before the form comes back, a permitted change of the thread does not close the request. If a new person without a deny rule joins the thread, the request stays open and Warden shows the form again.
-Warden closes the request and shows no form when a deny rule applies, also to a person who joined the thread later, or when the draft of a send changed. It does the same when the thread or an original message is gone, or when Warden cannot read the people in it.
-If Gmail is not available at that time, Warden shows no form and keeps the request open.
+If a deny rule comes, a denied person joins the thread, or the draft of a send changes while Warden prepares the request, Warden makes no request.
+While the request waits, a permitted change of the thread does not close it. A new person without a deny rule can join the thread.
+After your approval, Warden refuses the change when a deny rule applies, also to a person who joined the thread later, or when the draft of a send changed. It does the same when the thread or an original message is gone, or when Warden cannot read the people in it.
+If Gmail is not available at that time, Warden makes no change, and the approval stays for the next `check_request`.
 Warden makes no change when a part of this check fails. It also makes no change when the thread or an original message is gone, or when the answer of Gmail about one of them is not complete.
 Each original message and each message of the thread must name at least one person. If one of them has no headers or no address, Warden makes no change. Only a draft that names nobody yet can have no person, and Warden never sends such a draft. The thread must name each person that the message or draft itself names.
 If Warden cannot read an address header of one of these messages, it makes no change. You can make the change in Gmail.
@@ -1307,7 +1449,7 @@ The approval has a "Not complete" line when it does not show the whole text. The
 - Warden cannot read the character set.
 - A part is missing, or Warden cannot show its type, such as a calendar text. A text with a file name is part of the body, unless the email marks it as an attachment.
 
-If Warden cannot show the whole text, no rule allows the change. Warden asks you, also when an exact allow rule exists. The same is true for a draft of a forward that Warden cut.
+If Warden cannot show the whole text, no rule allows the change. Warden asks you, also when an exact allow rule exists. This is not for a [new draft](#new-drafts), because the draft has all the text that Warden saves.
 Warden still refuses to send a draft, or to forward an email, when it cannot read all of the text. For a draft, this includes a text of more than 200,000 characters. It also refuses each change when Gmail gives no content for the email.
 
 If Gmail limits the number of requests, the agent gets the time to wait, and your approval stays valid. If Gmail refuses a change for good, such as with HTTP 400, 403, 404 or 413, Warden closes the request and tells the agent not to try again. The agent needs a new request and a new approval.
@@ -1320,7 +1462,7 @@ The audit stores a hash of the approved content, not addresses, subjects or text
 `gmail_send_draft` sends only a draft that Warden saved with `gmail_create_draft` or `gmail_update_draft`, and that nobody changed after that.
 
 1. After each save, Warden reads the raw draft from Gmail. It stores the SHA-256 of the raw draft in the audit.
-2. Before Warden asks you, before it shows the approval form again, and right before each try of the send, the raw draft must have the same SHA-256. This includes the second try after HTTP 401.
+2. Before Warden asks you, and right before each try of the send, the raw draft must have the same SHA-256. This includes the second try after HTTP 401.
 3. Warden refuses every other draft: one that was made outside Warden, one that was edited in Gmail, and one without a stored SHA-256. You can send these drafts directly from Gmail.
 
 Warden also refuses a send when it cannot read an address in the draft or its thread. The answer then says that you can send the draft directly from Gmail. This is also true when you have a deny rule. The deny rule still applies, and Warden closes the request.
@@ -1541,6 +1683,11 @@ The approval prompt shows the title, the parent page, the workspace and the size
 Warden caches page facts for 3 minutes and limits each agent to 60 Notion calls a minute.
 Change the limits under `notion:` in `config.yaml`.
 
+## Beeper
+
+Warden reads Beeper chats, writes drafts and sends messages through the local API of Beeper. A new draft needs no approval by default. Every send asks you.
+See [beeper.md](beeper.md) for the setup, the tools, the rules and the limits.
+
 ## Superlist
 
 Warden reads the owner's Superlist lists and tasks, and adds new tasks, through the hosted Superlist MCP server.
@@ -1712,8 +1859,7 @@ To connect:
 
 A new `warden google connect` asks for the calendar scopes and the Drive scopes at the same time. One `warden google reconsent <id>` turns on Calendar and Drive together.
 `warden google list` shows `calendar:on`, `calendar:read` or `calendar:off` for each account.
-The `gcal_*` read tools are always in the tool list.
-`gcal_create_event`, `gcal_update_event`, `gcal_delete_event` and `gcal_respond_event` show only while one account has the `calendar.events` scope.
+The `gcal_*` tools are always in the tool list, also without the `calendar.events` scope. See [Google tools in the tool list](#google-tools-in-the-tool-list).
 A `gcal_*` call without calendar access returns a tool error.
 If a token has the read scope only, reads work, but a new event on that account returns a read-only tool error.
 The error says that Google Calendar access is not connected.
@@ -1749,9 +1895,8 @@ If an agent asks for the same event again after you changed it, Warden adds no e
 
 Who can approve a new event (the same paths as Drive changes):
 
-- You, in the web app or with `warden approval list`.
-- You, in an approval form of the agent's own app.
-- Not the agent itself. `approve_request` cannot approve a new event, on the chat path or with a form-capable client. The agent needs your answer in a form, the owner queue, or a rule for the calendar.
+- You, in the web app or with `warden approval list`. The agent's own app shows no approval form for a change.
+- Not the agent itself. `approve_request` cannot approve a new event. The agent needs your answer in the owner queue, or a rule for the calendar.
 
 The audit stores a hash of each new event and of each change, not its title, text, time, place or guests.
 The update adds `'create'` to the rule operations. The first start rebuilds the rules table once and keeps every rule ID.
@@ -1855,7 +2000,7 @@ A new `warden google connect` asks for the Drive scopes and the calendar scopes 
 `warden google list` shows `drive:on`, `drive:read` or `drive:off` for each account.
 If a token has no Drive scope, the Drive tools return "Ask the owner to run: warden google reconsent <id>".
 Gmail keeps working with the old token.
-The `gdrive_*` tools show in connected agent sessions while an account holds a Drive scope. Warden sends `notifications/tools/list_changed` when they appear or go. A client that ignores the notification must reconnect.
+The `gdrive_*` tools are always in the tool list, also without a Drive scope. See [Google tools in the tool list](#google-tools-in-the-tool-list).
 
 Agent tools:
 
@@ -1889,7 +2034,8 @@ How access works:
 For example: "Always allow Claude Code to add to the Drive folder “Finance”".
 
 Each approval covers one call. A read of one file asks about that file. A search approval never gives file content.
-A repeat of the same new file finds the first file. Warden never makes it twice.
+When a rule allows a new file, a repeat of the same new file finds the first file in that folder, and Warden makes no second one.
+When you approve a second request for the same new file, Warden makes a second file. See [Approve a request](#approve-a-request).
 After a time-out, Warden does not retry the change. See "Changes to Drive, Calendar and Notion".
 The audit stores hashes and sizes, not file names or content.
 
@@ -1965,7 +2111,7 @@ Warden cannot see an item that Google hides from the owner's account.
 
 Warden checks the items again before each try to write, also after HTTP 401. If other items are blocked now, if a blocked item went to the trash or came back from it, or if Warden cannot check every item now, the approval does not count any more. This also applies when one list request or one read of a subfolder fails. The agent must submit a new request. A new item without a Deny rule does not end the approval.
 
-Only you can approve, in the web app, with `warden approval`, or, for a file, in a form of the agent's own app. `approve_request` cannot approve these changes.
+Only you can approve, in the web app or with `warden approval`. `approve_request` cannot approve these changes.
 
 The approval shows the name, the type, the folder, the owner, everybody with access, and the Google account. It also shows:
 

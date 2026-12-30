@@ -9,6 +9,7 @@ import { openDb } from "../db.js";
 import { isTailnetIPv4, startHttp } from "../http.js";
 import { WhatsAppSource } from "../messages/whatsapp.js";
 import { JevResolver } from "../resolver/jev.js";
+import { purposeCheckRecorder } from "../runtime/purpose-check-file.js";
 import { paths } from "../setup/paths.js";
 import { inspectBridge, startBridgeService, stopBridgeService, type BridgeService } from "../setup/bridge-service.js";
 import { launchdPlistPath, systemdOwnership } from "../setup/services.js";
@@ -248,6 +249,7 @@ async function serve({ io, apps }: Ctx): Promise<number> {
     model: config.jev.model,
     timeoutMs: config.jev.timeout_ms,
     subject: config.subject,
+    onResult: purposeCheckRecorder(paths.purposeCheck(), io.err),
   });
   const app = buildApp(config, openDb(paths.db(config)), resolver, undefined, { readTrust: liveTrust });
   apps.push(app);

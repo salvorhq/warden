@@ -60,7 +60,10 @@ export function daemonPause(daemon: LockOwner | null, live: SavedStatus | null):
 
 export interface PublicStatus {
   paired: boolean; device: string | null; origin: string | null; state: BridgeState; reader: "available" | "unavailable"; lastConnectedAt: string | null; lastError: BridgeErrorCode | null;
+  /** Only when the owner connected Beeper. `accounts`: the number of chosen accounts. */
+  beeper?: BeeperStatus;
 }
+export interface BeeperStatus { state: "available" | "unavailable"; accounts: number }
 
 /**
  * `daemon`: the owner of the daemon lock now, or null. Only that process and a fresh file can say "online". `pause`: the pause

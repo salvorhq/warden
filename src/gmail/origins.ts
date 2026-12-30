@@ -96,6 +96,10 @@ export function messageOrigins(db: SqlDatabase, messageId: string, threadId: str
   return chain(find, [...recordedFor(find, messageId), ...(threadId === null ? [] : recordedIn(find, threadId))]);
 }
 
+/** True when Warden saved this draft of this account as a forward. A draft keeps its ID, so an update does not change the answer. */
+export const isForward = (db: SqlDatabase, accountId: string, draftId: string): boolean => entriesIn(db)(draftId).some((args) =>
+  args.written === true && args.account === accountId && args.draft_id === draftId && typeof args.forward_message_id === "string");
+
 /** What a change names now: its draft, its thread, and its messages with every message of the thread. */
 export interface OriginQuery { draftId: string | null; threadId: string | null; messageIds: string[] }
 /**

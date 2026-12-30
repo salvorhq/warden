@@ -1,12 +1,13 @@
 import { safeName } from "../attachments.js";
 import type { AuditArgs, AuditEntry, AuditItem } from "../audit.js";
 import type { Connector } from "../application/connector.js";
-import { approvalPath, approved, intWithin, textWithin, type CallContext } from "../application/context.js";
+import { approvalPath, approved, changePath, intWithin, textWithin, type CallContext } from "../application/context.js";
 import type { Call, CallOpening, Lifecycle } from "../application/lifecycle.js";
 import { assertWholeRequestItem, ownerBase, wholeRequestReview } from "../application/owner.js";
 import type { Config } from "../config.js";
 import { WRITE_DONE_MESSAGE, WRITE_UNKNOWN_NOTE, WRITE_UNRECORDED_MESSAGE, writeUnknownMessage, type WriteExecution } from "../executions.js";
 import { eventIdOf, WARDEN_EVENT_ID } from "../event-id.js";
+import { GOOGLE_CONNECT } from "../google/account-id.js";
 import { NeedsReconnectError } from "../google/oauth.js";
 import { hostedConnectionOf, NO_CONNECTION_ID_MESSAGE, sameHostedConnection, type GoogleTokenSource } from "../ports/google-tokens.js";
 import type { EmailAccountRow, EmailAccountStore } from "../messages/email/accounts.js";
@@ -88,9 +89,9 @@ export const isCalendarNotConnected = (r: CalendarResponse): boolean => notConne
  * One message for every missing scope, missing token and missing account. It names the Connections page.
  * it never names the Google account ID. `account` true means that an account exists but lacks Calendar access.
  */
-export function calendarNotConnectedMessage(account = false): string {
+export function calendarNotConnectedMessage(account = false, hosted = false): string {
   if (!account) return "Google Calendar access is not connected. Tell the owner to connect a Google account and Google Calendar " +
-    "on the Connections page of the Warden web app, or to run: warden google connect. Then try again.";
+    "on the Connections page of the Warden web app, or to run: " + (hosted ? "warden google connect" : GOOGLE_CONNECT) + ". Then try again.";
   return "Google Calendar access is not connected for a Google account. " +
     "Tell the owner to connect Google Calendar again (sign in and allow the calendar permissions) on the Connections page of the Warden web app, " +
     "or to run: warden google reconsent <account>. Then try again.";
@@ -457,7 +458,7 @@ export class CalendarFlow {
     const usable = all.filter((a) => this.usable(a, op));
     if (!usable.length) {
       if (all.length) throw this.refuseAccess(all.find((a) => a.read) ?? all[0]!, op);
-      throw new Refusal("not_available", "no_account", calendarNotConnectedMessage());
+      throw new Refusal("not_available", "no_account", calendarNotConnectedMessage(false, this.deps.hosted));
     }
     return usable.map((a) => a.account);
   }
@@ -540,7 +541,8 @@ export class CalendarFlow {
     // The lifecycle runs the purpose check. The fit goes to the policy, which can only keep a rule result or make it stricter.
     op.purposeFit = await frame.call.purpose(op.need);
     if (!this.needsApproval(agent, op)) return this.execute(frame, false);
-    const request = frame.call.ask({ question: op.summary, items: [requestItem()], payload: op });
+    const request = frame.call.ask({ question: op.summary, items: [requestItem()], payload: op, reuse: op.op === "create" });
+    frame.op = frame.call.payloadOf<CalendarOperation>(request) ?? op;
     await this.prompt(frame, request);
     return this.complete(frame);
   }
@@ -596,8 +598,9 @@ export class CalendarFlow {
    * its own change. So chat covers reads only, and a new event waits for the owner's own answer (same rule as Drive).
    */
   private path(frame: Frame): ReturnType<typeof approvalPath> {
-    const path = approvalPath(frame.ctx);
-    return path === "chat" && (frame.op ?? frame.done)!.op === "create" ? "owner" : path;
+    const create = (frame.op ?? frame.done)!.op === "create";
+    const path = create ? changePath(frame.ctx) : approvalPath(frame.ctx);
+    return path === "chat" && create ? "owner" : path;
   }
 
   private request(frame: Frame): PendingRequest | undefined {

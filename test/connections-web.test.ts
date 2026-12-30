@@ -17,7 +17,8 @@ import { makeApp } from "./helpers.js";
 
 const NOW = Date.parse("2026-10-27T12:00:00Z");
 const NO_NOTION = { state: "not_connected" as const, workspace: null, tools: 0, hidden: [], changed: [], reviewedAt: null };
-const EMPTY: ConnectionsView = { whatsapp: { ok: false, cause: "not_configured", detail: "x" }, accounts: [], calendar: [], drive: [], notion: NO_NOTION, superlist: { state: "not_connected" }, agents: [] };
+const NO_BEEPER = { state: "not_connected" as const, accounts: [], app: null, version: null, url: null, connectedAt: null, drafts: false };
+const EMPTY: ConnectionsView = { beeper: NO_BEEPER, whatsapp: { ok: false, cause: "not_configured", detail: "x" }, accounts: [], calendar: [], drive: [], notion: NO_NOTION, superlist: { state: "not_connected" }, agents: [] };
 const ALL = [GMAIL_READONLY, CALENDAR_READONLY, CALENDAR_EVENTS, DRIVE_READONLY, DRIVE].join(" ");
 const READ = [GMAIL_READONLY, CALENDAR_READONLY, DRIVE_READONLY].join(" ");
 
@@ -52,7 +53,7 @@ const occurrences = (page: string, text: string) => page.split(text).length - 1;
 
 describe("Connections page connectors", () => {
   it("lists only the services that Warden supports, in a fixed order", () => {
-    expect(connectors(EMPTY, NOW).map((c) => c.id)).toEqual(["gmail", "google-calendar", "google-drive", "notion", "granola", "superlist", "whatsapp"]);
+    expect(connectors(EMPTY, NOW).map((c) => c.id)).toEqual(["gmail", "google-calendar", "google-drive", "notion", "granola", "superlist", "beeper", "whatsapp"]);
     const page = connectionsPage(EMPTY, NOW).html;
     const order = CONNECTOR_IDS.map((id) => page.indexOf(`id="${id}"`));
     expect(order.every((n) => n > 0)).toBe(true);
@@ -61,7 +62,7 @@ describe("Connections page connectors", () => {
   });
 
   it("shows a fresh install as not connected, with Connect, and never as needing attention", () => {
-    const page = connectionsPage(EMPTY, NOW).html;
+    const page = connectionsPage(EMPTY, NOW, "csrf").html;
     for (const id of CONNECTOR_IDS) expect(stateOf(page, id), id).toBeUndefined();
     expect(rowOf(page, "whatsapp")).toContain('aria-label="Connect WhatsApp">Connect</a>');
     for (const id of CONNECTOR_IDS) {
@@ -137,7 +138,7 @@ describe("Connections page connectors", () => {
     for (const id of ["gmail", "google-calendar", "google-drive"]) expect(rowOf(page, id)).not.toContain(".example");
     expect(page).toContain('<p class="account-name">sam@home.example</p>\n<ul class="chips" aria-label="On for this account"><li>Gmail</li><li>Calendar</li><li>Drive</li></ul>');
     expect(page).toContain('<p class="account-name">sam@mail.example</p>\n<ul class="chips" aria-label="On for this account"><li>Gmail</li></ul>');
-    expect(page).toContain('<summary class="button small" aria-label="Add a Google account">Add account</summary>');
+    expect(page).toContain('<summary class="button small ghost" aria-label="Add a Google account">Add account</summary>');
     expect(page).not.toContain("secret-fictional");
   });
 
@@ -146,23 +147,70 @@ describe("Connections page connectors", () => {
     const page = connectionsPage(viewOf(app, {
       notion: { state: "ok", workspace: "Example Co", tools: 12, hidden: [], changed: [], reviewedAt: null },
       granola: { state: "ok" },
+      beeper: { ...NO_BEEPER, state: "ok", accounts: [{ id: "telegram", network: "Telegram", user: "Alex Example" }], app: "Beeper Desktop", url: "http://127.0.0.1:23373", drafts: true },
       whatsapp: { ok: true, chats: 7, textMessages: 0, lastMessageAt: null },
     }), NOW).html;
-    expect(activeCount(page)).toBe(6);
+    expect(activeCount(page)).toBe(7);
     for (const id of CONNECTOR_IDS) expect(rowOf(page, id), id).not.toMatch(/is connected\.|Warden can read 7 chats|tools for agents/);
     expect(page).not.toContain('<ul class="problems">');
     for (const id of CONNECTOR_IDS) expect(rowOf(page, id), id).not.toContain('class="problem');
-    expect(countOf(page, "notion")).toBe("12 tools");
-    expect(countOf(page, "whatsapp")).toBe("7 chats");
+    for (const id of CONNECTOR_IDS) expect(rowOf(page, id), id).not.toContain('class="count"');
+  });
+
+  it("shows the number of accounts only for more than one, and keeps the other facts in Details", () => {
+    const labels = (page: string) => Object.fromEntries([...page.matchAll(/<tr class="svc[^"]*" id="([^"]+)"[\s\S]*?<\/h3>(?:<p>(.*?)<\/p>)?/g)].map((m) => [m[1]!, m[2]?.replace(/<[^>]+>/g, "") ?? null]));
+    const google = (n: string | null) => ({ gmail: n, "google-calendar": n, "google-drive": n });
+    const notion = { state: "ok" as const, workspace: "Example Co", tools: 12, hidden: [], changed: [], reviewedAt: null };
+    const telegram = { id: "telegram", network: "Telegram", user: "Alex Example" };
+    const beeper = (accounts: Array<typeof telegram>) => ({ ...NO_BEEPER, state: "ok" as const, accounts });
+    const none = { ...google(null), notion: null, granola: null, superlist: null, beeper: null, whatsapp: null };
+    const app = googleApp([{ id: "home", scope: ALL }]);
+    const one = connectionsPage(viewOf(app, { notion, granola: { state: "ok" }, superlist: { state: "ok" }, beeper: beeper([telegram]),
+      whatsapp: { ok: true, chats: 881, textMessages: 0, lastMessageAt: null } }), NOW, "csrf").html;
+    expect(labels(one)).toEqual(none);
+    expect(activeCount(one)).toBe(8);
+    expect(dialogOf(one, "google-details")).toContain("sam@home.example");
+    expect(dialogOf(one, "notion-details")).toContain("<dt>Workspace</dt><dd>Example Co</dd><dt>Tools that agents can use</dt><dd>12</dd>");
+    expect(dialogOf(one, "beeper-details")).toContain("<dt>Accounts</dt><dd>Telegram (Alex Example)</dd>");
+    expect(dialogOf(one, "whatsapp-details")).toContain("<dt>Chats</dt><dd>881</dd>");
+    app.close();
+
+    const two = googleApp([{ id: "home", scope: ALL }, { id: "work", scope: ALL }]);
+    expect(labels(connectionsPage(viewOf(two, { beeper: beeper([telegram, { id: "signal", network: "Signal", user: "Alex Example" }]) }), NOW).html))
+      .toEqual({ ...none, ...google("2 accounts"), beeper: "2 accounts" });
+    two.close();
+
+    // A broken connection follows the same rule.
+    const broken = (app: ReturnType<typeof makeApp>, over: Partial<ConnectionsView>) => labels(connectionsPage(viewOf(app, { notion: { ...notion, state: "blocked" }, granola: { state: "not_checked" }, superlist: { state: "unreadable" },
+      whatsapp: { ok: false, cause: "permission", detail: "x" }, ...over }), NOW).html);
+    const old = googleApp([{ id: "old", scope: ALL, status: "needs_reconnect" }]);
+    expect(broken(old, { beeper: beeper([]) })).toEqual(none);
+    expect(broken(old, { beeper: { ...NO_BEEPER, state: "unreadable" } })).toEqual(none);
+    old.close();
+    const both = googleApp([{ id: "old", scope: ALL, status: "needs_reconnect" }, { id: "past", scope: ALL, status: "needs_reconnect" }]);
+    expect(broken(both, {})).toEqual({ ...none, ...google("2 accounts") });
+    both.close();
+
+    // Warden Cloud follows the same rule. Only the row that is not available there has a note.
+    const hosted = (ids: string[]) => {
+      const cloud = googleApp(ids.map((id) => ({ id, scope: ALL })));
+      const { gmail: _gmail, superlist: _superlist, beeper: _beeper, ...view } = viewOf(cloud, { notion, granola: { state: "ok" }, whatsappAvailable: false });
+      const html = connectionsPage(view, NOW, "csrf", undefined, true).html;
+      cloud.close();
+      return labels(html);
+    };
+    const cloudNone = { ...google(null), notion: null, granola: null, whatsapp: "Self-hosted macOS only" };
+    expect(hosted(["home"])).toEqual(cloudNone);
+    expect(hosted(["home", "work"])).toEqual({ ...cloudNone, ...google("2 accounts") });
   });
 
   it("puts details and secondary actions in a menu and connected services first", () => {
     const page = connectionsPage({ ...EMPTY, granola: { state: "ok" },
       notion: { state: "ok", workspace: "Example Co", tools: 12, hidden: [], changed: [], reviewedAt: null } }, NOW).html;
     expect([...page.matchAll(/<tr class="svc" id="([^"]+)"/g)].map((m) => m[1]))
-      .toEqual(["notion", "granola", "gmail", "google-calendar", "google-drive", "superlist", "whatsapp"]);
+      .toEqual(["notion", "granola", "gmail", "google-calendar", "google-drive", "superlist", "beeper", "whatsapp"]);
     const row = rowOf(page, "notion");
-    expect(row).toContain('<h3>Notion</h3><p>Example Co · <span class="count">12 tools</span></p>');
+    expect(row).toContain("</h3></div>");
     expect(row).toContain('aria-label="Actions for Notion"');
     expect(row).toContain('data-open="notion-details"');
     expect(row).toContain('data-open="disconnect-notion"');
@@ -202,15 +250,16 @@ describe("Connections page connectors", () => {
     const hosted = (paired: boolean) => connectionsPage({ ...EMPTY, granola: { state: "not_connected" }, whatsappBridge: { paired } }, NOW, "csrf", undefined, true).html;
     const before = hosted(false);
     const row = rowOf(before, "whatsapp");
-    expect(row).toContain("<p>Messages and attachments</p>");
+    expect(row).toContain("</h3></div>");
     expect(row).toContain("<td>Local bridge</td>");
-    expect(row).toContain('<a class="button connect-button" href="/connections#whatsapp" aria-label="Connect WhatsApp">Connect</a>');
+    expect(row).toContain('<a class="button ghost connect-button" href="/connections#whatsapp" aria-label="Connect WhatsApp">Connect</a>');
     expect(row).toContain("The bridge reads WhatsApp messages and attachments from your Mac. Your Mac opens the connection. You can pause or revoke access at any time.");
     expect(row).not.toMatch(/Not connected|gold|class="pill/);
     expect(before).toContain('<span class="total">0 connected</span>');
     const after = hosted(true);
     expect(after.indexOf('id="whatsapp"')).toBeLessThan(after.indexOf('id="gmail"'));
     expect(after).toContain('<span class="total">1 connected</span>');
+    expect(rowOf(after, "whatsapp")).toContain("</h3></div>");
     expect(rowOf(after, "whatsapp")).toContain("Read-only");
     expect(rowOf(after, "whatsapp")).toContain('href="/rules?connector=whatsapp"');
     // The hosted root owns the state and the revocation. This page has no form, no guess and no server command.
@@ -260,7 +309,7 @@ describe("Connections page connectors", () => {
       expect(modal).toContain("Disconnect Google?</h2>");
       expect(modal).toContain("<p>Gmail, Google Calendar and Google Drive share one sign-in. Your agents lose access to all three at once.</p>");
     }
-    expect(hosted).toContain('<button type="button" data-dismiss>Cancel</button><button class="danger">Disconnect</button>');
+    expect(hosted).toContain('<button type="button" class="ghost" data-dismiss>Cancel</button><button class="danger">Disconnect</button>');
     expect(local).toContain("<p>Run this on the server:</p><p><code>warden google disconnect home</code></p>");
     app.close();
   });
@@ -297,10 +346,10 @@ describe("Connections page connectors", () => {
       expect(rowOf(page, id), id).toContain('href="#google-details">Repair</a>');
     }
     expect(connectors(view, NOW).filter((s) => s.state === "ok").map((s) => s.id)).toEqual(["gmail", "google-calendar", "google-drive"]);
-    expect(rowOf(page, "gmail")).toContain("<p>sam@home.example</p>");
+    expect(rowOf(page, "gmail")).toContain("</h3></div>");
     const problems = page.slice(page.indexOf('<ul class="problems">'), page.indexOf('<ul class="accounts"'));
     expect(problems).toContain('<span class="problem-name">sam@old.example</span>');
-    expect(problems).toContain('<summary class="button small">Reauthenticate</summary>');
+    expect(problems).toContain('<summary class="button small ghost">Reauthenticate</summary>');
     expect(problems).toContain("warden google reconsent old");
     expect(needAttention(view, NOW)).toBe(1);
     app.close();

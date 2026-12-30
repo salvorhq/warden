@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { AuditArgs, AuditItem } from "../audit.js";
 import { canonicalJson } from "../audit.js";
 import { checkShape, NO_EXACT_RULE, type Connector } from "../application/connector.js";
-import { approvalPath, approved, type CallContext } from "../application/context.js";
+import { approvalPath, approved, changeFormWords, changePath, type CallContext } from "../application/context.js";
 import type { Call, Ledger, Lifecycle } from "../application/lifecycle.js";
 import { ownerBase, pendingItems } from "../application/owner.js";
 import { RateLimit } from "../application/rate-limit.js";
@@ -221,7 +221,7 @@ export class NotionFlow {
       // a chat answer is the agent's word, not the owner's. It cannot approve a change.
       if (isChat && op.write && answer === "allow_once") {
         entry.note = "write_needs_owner";
-        return done(handle, this.reply({ message: "A Notion change needs the owner's own answer in Warden or in a form, or an exact rule. Chat approval cannot approve it." }));
+        return done(handle, this.reply({ message: `A Notion change needs the owner's own answer in Warden${changeFormWords(ctx)}, or an exact rule. Chat approval cannot approve it.` }));
       }
       handle.adopt(request);
       Object.assign(entry, { purpose: request.purpose, task_id: request.task_id, args: op.args });
@@ -230,6 +230,12 @@ export class NotionFlow {
       // A retry of a write reads the first result. It does not claim again and it does not call Notion.
       const receipt = op.write ? this.receipt(handle, request) : null;
       if (receipt) return done(handle, receipt);
+      // A change that still waits needs no new read of Notion while no rule of now can allow or deny it. Else it goes on below, with a fresh read.
+      if (op.write && !isChat && ctx.changesWait === false && request.items.every((i) => i.state === "pending") && this.asksAnywhere(ctx.agent.id, op)) {
+        entry.approval_path = "owner";
+        for (const i of request.items) entry.items.push({ resource: i.resource, rule: "approval", decision: "ask", outcome: "pending" });
+        return done(handle, this.reply({ status: "ok", pending: this.pendingOf(ctx, request, op) }));
+      }
       const answers = isChat ? Object.fromEntries(request.items.map((i) => [i.resource, answer])) : {};
       // A check without an answer shows the prompt again, as the vault flow does.
       const response = await this.settle(handle, op, request, answers, request.purpose, !isChat);
@@ -238,6 +244,15 @@ export class NotionFlow {
       if (ctx.signal?.aborted) throw this.gone(handle, error);
       return done(handle, this.failure(handle, error));
     }, unavailable: () => ({ ...this.reply({}), items: [] as [] }) });
+  }
+
+  /**
+   * The rules of now ask about this change wherever its page is. It only saves a read: false is no permission, because settle()
+   * then reads the parents again and decides. The parents that Warden stored with the request can be old, so they do not count here.
+   */
+  private asksAnywhere(agent: string, op: NotionOperation): boolean {
+    const rules = this.d.policy.snapshot();
+    return !rules.placeDecides(agent, op.op) && rules.write(agent, op.op, [], [], isDestructive(op.call)).kind === "ask";
   }
 
   // ---- input --------------------------------------------------------------------------------------
@@ -298,9 +313,11 @@ export class NotionFlow {
    * The caller is gone. It gets the error and no answer. A write that failed after its intent still gets its result entry first:
    * the lifecycle set the outcome, and an aborted call is outcome_unknown (the claim stays, and a retry is refused until the
    * owner reconciles it). When that entry cannot be written, the claim and the open command stay: still no success, and no retry.
+   * A change that still waits for the owner gets its entry too, and so does a caller that lost its authority.
    */
   private gone(handle: Call, error: unknown): unknown {
     if (error instanceof WriteFailure && !handle.settled) this.writeFailure(handle, error);
+    else handle.callerGone();
     return error;
   }
 
@@ -558,11 +575,12 @@ export class NotionFlow {
     const askItems = new Map<string, ApprovalItem>();
     for (const row of rows) if (row.decision.kind === "ask" && !askItems.has(row.item)) askItems.set(row.item, { uri: row.item, description: row.describe, reason: row.decision.reason });
     // The chat path is the agent's own word. It cannot approve a change, so a change waits for the owner's own answer.
-    const path = op.write && approvalPath(ctx) === "chat" ? "owner" : approvalPath(ctx);
+    const asked = op.write ? changePath(ctx) : approvalPath(ctx);
+    const path = op.write && asked === "chat" ? "owner" : asked;
 
     if (!request && askItems.size) {
       if (op.call.tool === "notion_search") op.shown = rows.filter((r) => r.decision.kind === "ask").map((r) => r.key);
-      request = handle.ask({ question: null, items: [...askItems.values()], payload: op });
+      request = handle.ask({ question: null, items: [...askItems.values()], payload: op, reuse: op.write });
     }
     if (request) {
       if (prompt) {
@@ -684,8 +702,7 @@ export class NotionFlow {
         }
 
         const open = after?.items.filter((i) => i.state === "pending" || approved(i.state)) ?? [];
-        const shown = (i: { resource: string; description: string }) => (relay(ctx, op) ? i.description : genericItem(op, i.resource));
-        const pending = after && open.length ? { request_id: after.id, expires_at: after.expires_at, items: open.map(shown), message: this.pendingText(ctx, after, op, open), ...this.d.lifecycle.pendingFields(after) } : null;
+        const pending = after && open.length ? this.pendingOf(ctx, after, op) : null;
 
         const results = (body.results ?? []).filter((r) => outKeys.has(uriOf({ id: r.id, kind: r.type })));
         const page = body.page && outKeys.has(uriOf({ id: body.page.id, kind: body.page.type })) ? body.page : null;
@@ -721,6 +738,11 @@ export class NotionFlow {
     });
   }
 
+  private pendingOf(ctx: CallContext, request: PendingRequest, op: NotionOperation): NonNullable<NotionResponse["pending"]> {
+    const open = request.items.filter((i) => i.state === "pending" || approved(i.state));
+    const shown = (i: { resource: string; description: string }) => (relay(ctx, op) ? i.description : genericItem(op, i.resource));
+    return { request_id: request.id, expires_at: request.expires_at, items: open.map(shown), message: this.pendingText(ctx, request, op, open), ...this.d.lifecycle.pendingFields(request) };
+  }
   /** The same instructions as a vault request, so every client behaves in one way. */
   private pendingText(ctx: CallContext, request: PendingRequest, op: NotionOperation, items: Array<{ resource: string; description: string; reason: string; state: string }>): string {
     if (items.every((i) => approved(i.state))) return "Approval is saved. Call check_request again to complete delivery.";

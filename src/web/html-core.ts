@@ -141,7 +141,7 @@ ${body}
 ${page.csrf ? html`<dialog id="confirmation" aria-labelledby="confirm-title" aria-describedby="confirm-message">
 <h2 id="confirm-title">Confirm action</h2>
 <p id="confirm-message"></p>
-<div class="actions"><button type="button" autofocus data-cancel>Cancel</button><button type="button" data-accept>Confirm</button></div>
+<div class="actions"><button type="button" class="ghost" autofocus data-cancel>Cancel</button><button type="button" data-accept>Confirm</button></div>
 </dialog>
 ` : ""}<div class="salvor-toasts"></div>
 </body></html>`.html;

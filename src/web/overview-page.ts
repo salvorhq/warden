@@ -4,19 +4,20 @@ import type { AgentIdentity } from "../agent-clients.js";
 import type { OwnerSummary } from "../application/connector.js";
 import type { AuditEntry } from "../audit.js";
 import { activityDecision, activityTag, approvedItem, entryAgents, GIVEN, itemDenial, majorEvent, type WaitLookup } from "./activity.js";
+import { PURPOSE_CHECK_WORDS, type PurposeCheckState } from "../resolver/purpose-check.js";
 import type { AssetUrls } from "./asset-urls.js";
 import { glyph, html, type Raw } from "./html-core.js";
 import { hostedConnect } from "./hosted.js";
 import { heroCard } from "./pages/approvals.js";
 import { CONNECTOR_ICON, icon, type AttentionItem, type State } from "./pages/connections-core.js";
-import { info, plural, queueState, who } from "./pages/shared.js";
+import { info, plural, queueState, serviceIcon, who } from "./pages/shared.js";
 import { CONNECTOR_NAME, type ConnectorId } from "./services.js";
 import { agentNames, clockTime, fullTime, todayAt, type AgentNamer } from "./words.js";
 
 /** The Dashboard reads Approvals, Activity and Integrations without applying expiry. */
 
 /** Entries that are not an agent request: the owner's own actions, rule changes, tool changes and historical GAIA entries. */
-const NOT_A_REQUEST = new Set(["rule_change", "owner_decision", "request_expired", "memory_capture", "memory_forget", "memory_correct", "memory_dedup"]);
+const NOT_A_REQUEST = new Set(["rule_change", "owner_decision", "request_expired", "beeper_draft_ended", "memory_capture", "memory_forget", "memory_correct", "memory_dedup"]);
 const agentRequest = (e: AuditEntry) => !NOT_A_REQUEST.has(e.tool) && !e.tool_change && !e.trust && e.agent !== "owner";
 /** How many entries the Dashboard shows. */
 const RECENT = 6;
@@ -44,6 +45,8 @@ export interface OverviewView {
   hosted?: boolean;
   /** true: the hosted service has the WhatsApp bridge (HostedWebOptions.whatsappBridge). */
   whatsappBridge?: boolean;
+  /** The latest result of the purpose check. A failing one is an item in Needs attention. */
+  purposeCheck?: PurposeCheckState | null;
 }
 
 /** WhatsApp needs the desktop app on the owner's Mac, so the hosted service offers it only through the bridge. */
@@ -63,7 +66,7 @@ function gettingStarted(v: OverviewView, assets: AssetUrls): Raw | "" {
   const called = v.approvals.length > 0 || v.audit.some(({ entry }) => agentRequest(entry));
   const steps = [connected, v.agents > 0, called];
   if (steps.every(Boolean)) return "";
-  const links = offered(v).map((c) => html`<a class="button" href="${(v.hosted && hostedConnect(c.id)) || `/connections#${c.id}`}">${icon(CONNECTOR_ICON[c.id], assets)}${CONNECTOR_NAME[c.id]}</a>`);
+  const links = offered(v).map((c) => html`<a class="button ghost" href="${(v.hosted && hostedConnect(c.id)) || `/connections#${c.id}`}">${icon(CONNECTOR_ICON[c.id], assets)}${CONNECTOR_NAME[c.id]}</a>`);
   return html`<section class="panel onboarding" id="getting-started" aria-labelledby="start-title">
 <div class="between"><div><h2 id="start-title">Getting started</h2><p>${steps.filter(Boolean).length} of 3 steps done</p></div>
 <button type="button" class="plain" data-dismiss-onboarding aria-label="Dismiss Getting started">${glyph("close")}</button></div>
@@ -71,20 +74,27 @@ function gettingStarted(v: OverviewView, assets: AssetUrls): Raw | "" {
 ${step(1, connected, "Connect your first integration", html`<p>Choose where your private data is. Your agents get nothing until you allow it.</p>
 <div class="connect-links">${links}</div>${v.hosted && !v.whatsappBridge ? html`<p class="hint">WhatsApp works only with self-hosted Warden on macOS.</p>` : ""}`)}
 ${step(2, v.agents > 0, "Connect your first AI agent", html`<p>Give Claude Code, Codex or another MCP client its own token.</p>
-<a class="button" href="/agents?add=1">Connect an agent</a>`)}
+<a class="button secondary" href="/agents?add=1">Connect an agent</a>`)}
 ${step(3, called, "See your first protected call", html`<p>Ask your agent to check your inbox or calendar. Warden pauses the call until you approve it. The request shows on this Dashboard. A client that supports forms also asks you there.</p>`)}
 </ol></section>`;
 }
 
 /* ---------- Needs attention ---------- */
 
-function attentionPanel(v: OverviewView, assets: AssetUrls): Raw {
-  const body = v.attention.length ? html`<ul class="attention">${v.attention.map((a) => html`<li>${icon(CONNECTOR_ICON[a.id], assets)}
+/** The purpose check while it fails. It has no link: no page of Warden repairs it, and the next successful check clears it. */
+function purposeCheckItem(state: OverviewView["purposeCheck"]): Raw | "" {
+  return state?.status === "failing" ? html`<li>${serviceIcon("warden")}
+<div class="attention-text"><strong>Purpose check</strong><p>Failing since ${fullTime(state.failing_since)}: ${PURPOSE_CHECK_WORDS[state.reason]}. Clears after the next successful check.</p></div></li>` : "";
+}
+
+function attentionPanel(v: OverviewView, assets: AssetUrls): Raw | "" {
+  const purposeCheck = purposeCheckItem(v.purposeCheck);
+  if (!v.attention.length && !purposeCheck) return "";
+  const body = html`<ul class="attention">${purposeCheck}${v.attention.map((a) => html`<li>${icon(CONNECTOR_ICON[a.id], assets)}
 <div class="attention-text"><strong>${a.name}</strong><p>${a.account ? html`<span class="attention-account">${a.account}</span> ` : ""}${a.text}</p></div>
-<a class="button small" href="${(v.hosted && a.reauth && hostedConnect(a.id)) || `/connections#${a.anchor}`}">${a.reauth ? "Reauthenticate" : "Review"}</a></li>`)}</ul>`
-    : "";
+<a class="button small ghost" href="${(v.hosted && a.reauth && hostedConnect(a.id)) || `/connections#${a.anchor}`}">${a.reauth ? "Reauthenticate" : "Review"}</a></li>`)}</ul>`;
   return html`<section class="panel needs-attention" aria-labelledby="attention-title">
-<h2 id="attention-title">${glyph(v.attention.length ? "alert" : "clock")}Needs attention</h2>
+<h2 id="attention-title">${glyph("alert")}Needs attention</h2>
 ${body}</section>`;
 }
 
@@ -204,7 +214,7 @@ export function overviewPage(v: OverviewView, now: number, assets: AssetUrls): R
 ${warning ? html`<p class="flash ${v.chain?.ok ? "warn" : "error"}" role="alert">${warning} <a href="/settings#audit-log">Check integrity</a></p>` : ""}
 ${dashboardPending(v, now, nameOf, healthy)}
 <div class="overview">
-${v.attention.length ? attentionPanel(v, assets) : ""}
+${attentionPanel(v, assets)}
 ${gettingStarted(v, assets)}
 <section class="panel events" aria-labelledby="recent-title">
 <div class="section-head"><h2 id="recent-title">Recent activity</h2><a href="/audit">View all ${glyph("arrow")}</a></div>

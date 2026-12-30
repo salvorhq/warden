@@ -1,8 +1,34 @@
 import type { Folder } from "../types.js";
+import type { DraftOriginSource } from "./draft-origins.js";
 import { parseAddressList } from "./uri.js";
 
 export interface Addr { address: string; name: string | null }
-export interface MessageMeta { id: string; threadId: string; from: Addr | null; to: Addr[]; cc: Addr[]; participantsValid: boolean; at: string; labelIds: string[] }
+/** The Gmail API path only: the headers for the check of the original email of a draft (draft-origins.ts). They never reach the agent. */
+export interface OriginHeaders {
+  /** The values as Gmail gives them. An absent header has none. */
+  messageId: string[]; inReplyTo: string[]; references: string[];
+  /** false: the answer of Gmail has no headers at all. Then the empty lists above do not say that the message has no reply headers. */
+  complete: boolean;
+  /** The people of this message when it is an original email, also with an unusual address. Without Bcc. null: it names nobody, or Warden cannot read one of them. */
+  people: Addr[] | null;
+  /** The same people with Bcc, for an original that is or can be a draft. */
+  draftPeople: Addr[] | null;
+}
+export interface MessageMeta {
+  id: string; threadId: string; from: Addr | null; to: Addr[]; cc: Addr[]; participantsValid: boolean; at: string; labelIds: string[];
+  /**
+   * Only for a message that can be a draft (mayBeDraft). Absent: it has no Bcc header. null: Warden cannot read it. A message without
+   * labels can still be ordinary email. Its Bcc never counts then (withoutBcc).
+   */
+  bcc?: Addr[] | null;
+  origin?: OriginHeaders;
+  /** A draft of the MCP path: the ID of its message. Google does not list this field for a metadata view, so it can be absent. */
+  draftMessageId?: string;
+}
+/** Gmail always labels a draft. A message without labels can be one: the label can be missing in the answer. */
+export const mayBeDraft = (m: Pick<MessageMeta, "labelIds">): boolean => !m.labelIds.length || m.labelIds.includes("DRAFT");
+/** An ordinary email for the rules and the query: only the Bcc of a draft counts. */
+export const withoutBcc = ({ bcc: _bcc, ...meta }: MessageMeta): MessageMeta => meta;
 export interface ThreadMeta { id: string; messages: MessageMeta[] }
 export interface MessageBody {
   id: string; subject: string; text: string; html: string | null; attachments: Array<{ name: string; type: string; size: number | null }>;
@@ -51,6 +77,8 @@ export interface GmailAdapter {
   thread(id: string): Promise<ThreadMeta | null>;
   body(messageId: string): Promise<MessageBody | null>;
   spamThreadIds?(q: string, maxPages: number): Promise<Set<string>>;
+  /** The Gmail API path: the lookups for the original email of a draft. */
+  origins?(): DraftOriginSource;
   /** only the Gmail API reads attachment bytes. null: the message or file is gone. */
   attachment?(messageId: string, ref: AttachmentRef, maxBytes: number): Promise<AttachmentBytes | null>;
   /** The Gmail API path: one current read of a message (format full). null: the message is gone. */
@@ -80,6 +108,13 @@ export function participantFields(fromRaw: string, toRaw: string[], ccRaw: strin
     && to.every((v) => v !== null) && cc.every((v) => v !== null);
   if (!valid) return { from: null, to: [], cc: [], participantsValid: false };
   return { from: from![0] ?? null, to: to.flat() as Addr[], cc: cc.flat() as Addr[], participantsValid: true };
+}
+
+/** The people of the Bcc headers. undefined: there is no Bcc header. null: Warden cannot read one of them. */
+export function bccField(raw: string[]): Addr[] | null | undefined {
+  if (!raw.length) return undefined;
+  const lists = raw.map(parseAddressList);
+  return lists.some((list) => list === null) ? null : lists.flat() as Addr[];
 }
 
 /** Spec §4.4: system labels decide the folder. */

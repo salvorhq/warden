@@ -1,4 +1,5 @@
 import { ResolverUnavailableError, type PurposeFit, type ResourceMeta, type ResourceScore, type Resolver } from "../types.js";
+import { classifyBody, classifyStatus, classifyThrown, type PurposeCheckReason, type PurposeCheckResult } from "./purpose-check.js";
 
 export interface JevOptions {
   apiKey: string;
@@ -8,6 +9,8 @@ export interface JevOptions {
   subject: { name: string; aliases: string[] };
   fetchImpl?: typeof fetch;
   retryDelayMs?: number;
+  /** Gets the result of each score() and checkPurpose() call, after the retry: ok, or one fixed reason. It cannot change a request. */
+  onResult?: (result: PurposeCheckResult) => void;
 }
 
 type Noul = { type: "noul"; instructions: string };
@@ -85,11 +88,23 @@ export class JevResolver implements Resolver {
 
   async score(input: { question: string; purpose: string }, catalog: ResourceMeta[]): Promise<ResourceScore[]> {
     if (catalog.length === 0) return [];
-    return parseJevAnswers(await this.post(JSON.stringify(buildJevRequest(this.opts, input, catalog))), catalog);
+    const body = await this.post(JSON.stringify(buildJevRequest(this.opts, input, catalog)), true);
+    const scores = parseJevAnswers(body, catalog);
+    // Each resource gets two questions. One missing or invalid answer hides a resource or turns an allow into an ask.
+    this.report(() => classifyBody(body, scores.every((s) => s.relevance !== null && s.purposeFit !== null)));
+    return scores;
   }
 
   async checkPurpose(input: { need: string; purpose: string }): Promise<PurposeFit> {
-    return parsePurposeAnswer(await this.post(JSON.stringify(buildPurposeRequest(this.opts, input))));
+    const body = await this.post(JSON.stringify(buildPurposeRequest(this.opts, input)), true);
+    const answer = parsePurposeAnswer(body);
+    this.report(() => classifyBody(body, answer.fit !== null));
+    return answer;
+  }
+
+  private report(result: () => PurposeCheckResult): void {
+    if (!this.opts.onResult) return;
+    try { this.opts.onResult(result()); } catch { /* The record of a check never changes the request. */ }
   }
 
   /** ask Jev a set of nouls about a state. Returns the probability of each question (null when invalid) and the model. */
@@ -106,8 +121,9 @@ export class JevResolver implements Resolver {
     };
   }
 
-  /** One retry on network errors, 408, 429 and 5xx. Every other failure is ResolverUnavailableError. */
-  private async post(body: string): Promise<unknown> {
+  /** One retry on network errors, 408, 429 and 5xx. Every other failure is ResolverUnavailableError. `reported`: the failure goes to onResult. */
+  private async post(body: string, reported = false): Promise<unknown> {
+    const failed = (reason: () => PurposeCheckReason) => { if (reported) this.report(() => ({ ok: false, reason: reason() })); };
     const doFetch = this.opts.fetchImpl ?? fetch;
     let lastError = "unknown";
     for (let attempt = 1; attempt <= 2; attempt++) {
@@ -125,18 +141,27 @@ export class JevResolver implements Resolver {
           await this.wait(null);
           continue;
         }
+        failed(() => classifyThrown(err));
         throw new ResolverUnavailableError(`Jev request failed: ${lastError}`, { cause: err });
       }
       if (res.ok) {
         try {
           return await res.json();
         } catch (err) {
+          failed(() => classifyThrown(err));
           throw new ResolverUnavailableError("Jev returned invalid JSON", { cause: err });
         }
       }
       lastError = `HTTP ${res.status}`;
-      await res.body?.cancel();
-      if (attempt === 1 && (res.status === 408 || res.status === 429 || res.status >= 500)) {
+      // Only the status and a header give the reason. A read of the body could change the result of cancel(), and so the request.
+      const reason = () => classifyStatus(res.status, { message: res.headers.get("www-authenticate") });
+      const retry = attempt === 1 && (res.status === 408 || res.status === 429 || res.status >= 500);
+      if (!retry) failed(reason);
+      try { await res.body?.cancel(); } catch (err) {
+        if (retry) failed(reason);
+        throw err;
+      }
+      if (retry) {
         await this.wait(res.headers.get("retry-after"));
         continue;
       }

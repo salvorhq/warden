@@ -36,7 +36,7 @@ function retryAfter(value: string | null): number | null {
 }
 
 const errorSchema = z.object({ error: z.object({ status: z.string().optional(), errors: z.array(z.object({ reason: z.string().optional() })).optional() }) });
-async function httpError(res: Response): Promise<GmailHttpError> {
+export async function httpError(res: Response): Promise<GmailHttpError> {
   let limited = res.status === 429;
   if (res.status === 403) {
     const parsed = errorSchema.safeParse(await res.json().catch(() => null));
@@ -76,6 +76,8 @@ const savedDraftSchema = z.object({ id, message: z.object({ id, threadId: id }) 
 export type MailBody = { kind: "text" | "html"; value: string } | { kind: "sequence" | "alternatives"; parts: MailBody[] };
 /** The approval shows each version of a body in full. A message with more versions than this is not a usual email. */
 export const MAX_VERSIONS = 10;
+/** More emails than this with one Message-ID: Warden cannot tell which one is the original. */
+export const MAX_MATCHES = 5;
 const versionCount = (body: MailBody): number => "value" in body ? 1
   : body.parts.map(versionCount).reduce((a, b) => body.kind === "alternatives" ? a + b : Math.max(a, b), 0);
 
@@ -123,6 +125,8 @@ export interface WriteReads {
   message: (messageId: string) => Promise<MailView | null>;
   draft: (draftId: string) => Promise<MailView | null>; rawDraft: (draftId: string) => Promise<RawDraft | null>;
   thread: (threadId: string) => Promise<ThreadMessage[] | null>;
+  /** The IDs of the emails that Gmail finds for a Message-ID, also in Spam and Trash. The caller compares the Message-ID again. null: too many. */
+  byMessageId: (messageId: string) => Promise<string[] | null>;
 }
 export type WriteCheck<T> = (reads: WriteReads) => Promise<T>;
 export interface SavedDraft { id: string; messageId: string; threadId: string }
@@ -145,7 +149,7 @@ export function headerAddresses(raw: string): string[] | null {
  * The people in one header, for the rules only. Also an address that is valid but unusual, such as "user name"@example.org. No
  * address rule can name it, but the rules for its domain apply, so it must count. null: Warden cannot read the header.
  */
-function headerPeople(raw: string): string[] | null {
+export function headerPeople(raw: string): string[] | null {
   if (!raw.trim()) return [];
   const parsed = emailAddresses.parseAddressList({ input: raw, partial: false, strict: false, rfc6532: true });
   if (!parsed) return null;
@@ -369,7 +373,8 @@ export class GmailWriteApi {
 
   /** `token`: the token of a write. Without it, each read gets its own one. */
   reads(token?: string): WriteReads {
-    return { message: (id) => this.message(id, token), draft: (id) => this.draft(id, token), rawDraft: (id) => this.rawDraft(id, token), thread: (id) => this.thread(id, token) };
+    return { message: (id) => this.message(id, token), draft: (id) => this.draft(id, token), rawDraft: (id) => this.rawDraft(id, token), thread: (id) => this.thread(id, token),
+      byMessageId: (id) => this.byMessageId(id, token) };
   }
   async message(messageId: string, token?: string): Promise<MailView | null> {
     const json = await this.find(`/messages/${encodeURIComponent(messageId)}?format=full`, token);
@@ -408,6 +413,13 @@ export class GmailWriteApi {
       const { people, addressed, messageId } = viewOf(m);
       return { id: m.id, labelIds: m.labelIds ?? [], people, addressed, messageId };
     });
+  }
+  async byMessageId(messageId: string, token?: string): Promise<string[] | null> {
+    const query = new URLSearchParams({ q: `rfc822msgid:${messageId.slice(1, -1)}`, includeSpamTrash: "true", maxResults: String(MAX_MATCHES + 1) });
+    const list = parse(z.object({ messages: z.array(z.object({ id })).optional(), nextPageToken: z.string().optional() }),
+      await this.request("GET", `/messages?${query}`, undefined, undefined, undefined, token));
+    const ids = (list.messages ?? []).map((message) => message.id);
+    return list.nextPageToken || ids.length > MAX_MATCHES ? null : ids;
   }
   async labels(): Promise<GmailLabel[]> {
     return parse(z.object({ labels: z.array(z.object({ id: z.string().min(1), name: z.string(), type: z.string().default("user") })) }),

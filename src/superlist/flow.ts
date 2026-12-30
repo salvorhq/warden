@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { canonicalJson, type AuditArgs, type AuditItem } from "../audit.js";
 import { checkShape, NO_EXACT_RULE, type Connector } from "../application/connector.js";
-import { approvalPath, approved, type CallContext } from "../application/context.js";
+import { approvalPath, approved, changeFormWords, changePath, type CallContext } from "../application/context.js";
 import type { Call, Ledger, Lifecycle } from "../application/lifecycle.js";
 import { assertWholeRequestItem, ownerBase, pendingItems } from "../application/owner.js";
 import { RateLimit } from "../application/rate-limit.js";
@@ -18,7 +18,7 @@ import { SuperlistFormatError, SuperlistRefusedError } from "./parse.js";
 import type { SuperlistPolicy } from "./policy.js";
 import { SuperlistConnectionError, SuperlistNeedsReconnectError } from "./provider.js";
 import { reasonOf, refusedCreate, SuperlistBlockedError, type SuperlistReader, type SuperlistSource } from "./source.js";
-import { CREATE_HEADLINE, createWords, MAX_QUERY, normalizeCreate, readWords, type CreateInput } from "./summary.js";
+import { CREATE_HEADLINE, createWords, MAX_QUERY, normalizeCreate, readWords, withListId, type CreateInput } from "./summary.js";
 import {
   INBOX, INBOX_PLACE, LISTS_ITEM, listUri, normalizeUuid, SEARCH_ITEM, taskUri, UNKNOWN_PLACE,
   type CreateCall, type Place, type SuperlistCall, type SuperlistData, type SuperlistOperation, type SuperlistResponse, type SuperlistTool,
@@ -36,12 +36,21 @@ const PAYLOAD_VERSION = 1;
 const FINISHED = " (Warden removed the text when the request finished)";
 const sha = (value: unknown) => createHash("sha256").update(typeof value === "string" ? value : canonicalJson(value)).digest("hex");
 
+/**
+ * What a new task does: the exact call, the connection and the name of its list. The words come from these, only for the owner, and
+ * another version of Warden can write them in another way. So an open request from before an update still matches a repeated call.
+ */
+const changeOf = (payload: unknown): unknown => {
+  const op = payload as SuperlistOperation;
+  return { ...op, content: op.content && { ...op.content, words: null } };
+};
+
 /** What one call found. It stays in memory for this call only. */
 interface Seen {
   item: string;
   words: string;
   places: Place[];
-  /** The name of the list of a new task. */
+  /** The name of the list of a new task, or of the list to read. */
   list: string | null;
   /** The decision and the data by the given rules, for each row no looser than before in this call. The data leaves only when the call may deliver. */
   judge(rules: SuperlistPolicy): { decision: Decision; data: SuperlistData | null };
@@ -139,7 +148,9 @@ export class SuperlistFlow {
   }
 
   private ownerWords(op: SuperlistOperation): string {
-    return op.content?.words ?? `${op.write ? CREATE_HEADLINE : generic[op.tool]}${FINISHED}`;
+    if (!op.content) return `${op.write ? CREATE_HEADLINE : generic[op.tool]}${FINISHED}`;
+    const { call, list, words } = op.content;
+    return (call.tool === "superlist_get_list" || call.tool === "superlist_create_task") && call.list !== null ? withListId(words, call.list, list) : words;
   }
 
   /** The one entry for every Superlist tool. */
@@ -180,7 +191,7 @@ export class SuperlistFlow {
       // A chat answer is the word of the agent, not of the owner. It cannot approve a change.
       if (op.write && answer === "allow_once") {
         entry.note = "write_needs_owner";
-        return done(handle, this.reply({ message: "A new Superlist task needs the owner's own answer in Warden or in a form, or an exact rule. Chat approval cannot approve it." }));
+        return done(handle, this.reply({ message: `A new Superlist task needs the owner's own answer in Warden${changeFormWords(ctx)}, or an exact rule. Chat approval cannot approve it.` }));
       }
       handle.adopt(request);
       Object.assign(entry, { purpose: request.purpose, task_id: request.task_id, args: op.args });
@@ -349,7 +360,8 @@ export class SuperlistFlow {
   /** The caller is gone. A create that failed after its intent still gets its result entry first. */
   private gone(handle: Call, error: unknown): unknown {
     if (error instanceof WriteFailure) { if (!handle.settled) this.writeFailure(handle, error); }
-    else this.ended(handle);
+    // A create that still waits for the owner gets its entry too, and so does a caller that lost its authority.
+    else if (!this.ended(handle)) handle.callerGone();
     return error;
   }
 
@@ -429,7 +441,7 @@ export class SuperlistFlow {
       case "superlist_get_list": return this.d.source.read(connection, async (read) => {
         const detail = await read.list(call.list);
         const at = await place(read, call.list, needsParents());
-        return { item: listUri(call.list), words: readWords.list(detail.list.title), places: [at], list: null, judge: (rules) => {
+        return { item: listUri(call.list), words: readWords.list(detail.list.title, call.list), places: [at], list: detail.list.title, judge: (rules) => {
           const inside = detail.sublists.map((list) => ({ list, decision: rows.tighten(list.uuid, rules.read(agent, "read", { own: list.uuid, above: at.above && [call.list, ...at.above] })) }));
           const sublists = inside.filter((s) => s.decision.kind !== "deny").map((s) => s.list);
           const own = rules.read(agent, "read", at);
@@ -486,16 +498,17 @@ export class SuperlistFlow {
       // the requests in one transaction too, so no request with its text can appear after that cleanup.
       request = handle.intent(() => {
         if (!this.connected(op)) throw new SuperlistConnectionError();
-        return handle.ask({ question: null, items: [{ uri: item, description: generic[op.tool], reason }], payload: op });
+        return handle.ask({ question: null, items: [{ uri: item, description: generic[op.tool], reason }], payload: op, reuse: op.write && changeOf });
       });
     }
     // No form opens for a request that the shared check closes below.
     if (request && prompt && decision.kind === "ask" && !this.misfit(op, seen.list) && handle.request()?.items[0]?.state === "pending") {
       // Chat cannot approve a change, so a change waits for the owner's own answer.
-      const path = op.write && approvalPath(ctx) === "chat" ? "owner" : approvalPath(ctx);
+      const asked = op.write ? changePath(ctx) : approvalPath(ctx);
+      const path = op.write && asked === "chat" ? "owner" : asked;
       entry.approval_path = path;
       entry.weak = path === "chat";
-      const result = await handle.prompt({ question: content.words, purpose: request.purpose, superlist: { write: op.write },
+      const result = await handle.prompt({ question: this.ownerWords(op), purpose: request.purpose, superlist: { write: op.write },
         items: [{ uri: item, description: generic[op.tool], reason: decision.reason }] });
       if (result.kind === "answered") answer = result.answers[item];
     }
@@ -607,7 +620,7 @@ export class SuperlistFlow {
 
   /** The agent gets the names only when it must show the request to the owner itself: a read on the chat path. */
   private agentWords(ctx: CallContext, op: SuperlistOperation): string {
-    return approvalPath(ctx) === "chat" && !op.write ? op.content!.words : generic[op.tool];
+    return approvalPath(ctx) === "chat" && !op.write ? this.ownerWords(op) : generic[op.tool];
   }
 
   private pendingText(ctx: CallContext, request: PendingRequest, op: SuperlistOperation): string {

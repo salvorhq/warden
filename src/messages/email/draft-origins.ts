@@ -26,15 +26,15 @@ export interface DraftOriginSource {
   drafts(pageToken: string | null, spend: Spend): Promise<{ drafts: Array<{ id: string; threadId: string }>; next: string | null }>;
   /**
    * Only the source of Warden Cloud has it (GmailMcpAdapter.origins). Its headers() cannot give the reply headers, and its thread() leaves
-   * drafts out, so no message of thread() is a draft. This reads the reply headers of a simple draft. null: Google gives them for no draft
-   * of this type, such as one with an attachment.
+   * drafts out, so no message of thread() is a draft. This reads the reply headers of a simple draft. A draft without them, such as one with
+   * an attachment, throws OriginUnresolvedError.
    */
-  replyHeaders?(draft: MessageMeta, spend: Spend): Promise<ReplyHeaders | null>;
+  replyHeaders?(draft: MessageMeta, spend: Spend): Promise<ReplyHeaders>;
   /**
-   * Only next to replyHeaders(). Each thread with an email that has one of these Message-IDs. The answer does not say which email that is,
-   * and it can have only some emails of the thread. []: the search found nothing. An answer that is not complete throws OriginUnresolvedError.
+   * Only next to replyHeaders(). Each thread with an email that has this Message-ID. The answer does not say which email that is, and it can
+   * have only some emails of the thread. []: the search found nothing. An answer that is not complete throws OriginUnresolvedError.
    */
-  search?(messageIds: readonly string[], spend: Spend): Promise<Array<{ id: string; messages: MessageMeta[] }>>;
+  search?(messageId: string, spend: Spend): Promise<Array<{ id: string; messages: MessageMeta[] }>>;
 }
 
 /** The quota units of Google for one request (developers.google.com/workspace/gmail/api/reference/quota). */
@@ -42,8 +42,8 @@ export const UNITS = { list: 5, message: 20, thread: 40 } as const;
 /** The query cost of Google for one MCP call (developers.google.com/workspace/gmail/api/guides/quotas). */
 export const MCP_UNITS = { draft: 45, thread: 110, search: 700 } as const;
 /** The most units of one agent call, and the most for its search for a name. Each path has its own budget, so one path never uses the units of the other. */
-export const CALL_UNITS = { api: 500, mcp: 1500 } as const;
-export const NAME_SEARCH_UNITS = { api: 250, mcp: 750 } as const;
+export const CALL_UNITS = { api: 500, mcp: 3000 } as const;
+export const NAME_SEARCH_UNITS = { api: 250, mcp: 1500 } as const;
 /** The list of drafts has up to 500 drafts on a page. After these pages the list counts as incomplete. */
 const MAX_DRAFT_PAGES = 4;
 
@@ -199,10 +199,9 @@ export class DraftOrigins {
         // An absent thread does not show that the draft has no original. An answer without messages does.
         if (!given) throw new OriginUnresolvedError();
         const others = given.filter((m) => !m.labelIds.includes("DRAFT") && !isItself(m, draft));
-        // The reply headers can name an email outside the thread. Without them, the draft keeps its unknown link, so each other email of the
-        // thread counts, and there must be one.
+        // The reply headers can name an email outside the thread. Without them, the thread alone never releases the draft.
         const reply = await source.replyHeaders(draft, spend);
-        if (reply && draft.origin) draft = { ...draft, origin: { ...draft.origin, ...reply } };
+        if (draft.origin) draft = { ...draft, origin: { ...draft.origin, ...reply } };
         threads.set(draft.threadId, [...others, draft]);
       }
       await this.trace(account, source, draft, threads, result, []);
@@ -217,8 +216,8 @@ export class DraftOrigins {
    * Adds the people of each original of `draft`. Each ID of its headers has its own lookup. For an ID that no email has, and for a header
    * that Warden cannot read, the other emails of the thread count. A draft with a reply header must get an original from one of the two.
    * Only a draft without a reply header, in a complete thread with only drafts, has no original.
-   * In Warden Cloud, each other email of the thread counts too, next to the ones that the headers name. One search looks for all IDs that no
-   * email of the thread is known to have, and each email of a thread that it finds counts.
+   * In Warden Cloud, each ID must have an original that Warden can check, or the draft stays back. An ID that no email of the thread is
+   * known to have gets its own search, and each email of a thread that it finds counts. Each other email of the thread counts too.
    * `path`: the messages from the first draft to this one, and `named` says that the headers of the message before it name it.
    */
   private async trace(account: Owner, source: DraftOriginSource, draft: MessageMeta, threads: Map<string, readonly MessageMeta[]>, result: DraftCheck,
@@ -240,34 +239,25 @@ export class DraftOrigins {
       await this.trace(account, source, original, threads, result, steps, seen, byHeader);
     };
     const { ids, linked, malformed } = parentsOf(draft.origin);
+    // In Warden Cloud, the thread never takes the place of an original that the headers name.
+    if (source.replyHeaders && linked && (malformed || !ids.length)) throw new OriginUnresolvedError();
     let wholeThread = malformed || !ids.length;
     /** The emails that the lookups of the IDs gave. */
     const byId = new Set<string>();
-    /** The ones of them that only came with a found thread. Nobody knows if they have the ID. */
-    const guessed = new Set<string>();
-    const open: string[] = [];
     const spend = this.spendOf(source);
     for (const id of ids) {
       const near = (threads.get(draft.threadId) ?? []).filter((m) => m.id !== draft.id && m.origin?.messageId.some((value) => messageIds(value).includes(id)));
-      if (!near.length && source.search) { open.push(id); continue; }
+      if (source.search) {
+        if (near.some((m) => !m.origin?.people)) throw new OriginUnresolvedError();
+        if (!near.length) await this.searched(account, source, draft, id, result);
+        else for (const original of near) await visit(original, true);
+        continue;
+      }
       const matches = near.length ? near : await this.once(`id ${account.id} ${id}`, () => source.byMessageId(id, spend));
       if (!matches || matches.length > MAX_MATCHES) throw new OriginUnresolvedError();
       const originals = matches.filter((m) => m.id !== draft.id);
       if (!originals.length) wholeThread = true;
       for (const original of originals) { byId.add(original.id); await visit(original, true); }
-    }
-    if (open.length && source.search) {
-      const found = await this.once(`search ${account.id} ${[...open].sort().join(" ")}`, () => source.search!(open, spend));
-      // The answer for more IDs does not say if each one has an email.
-      if (!found.length || open.length > 1) wholeThread = true;
-      for (const { id, messages } of found) {
-        const whole = id === draft.threadId ? threads.get(id) : await this.once(`thread ${account.id} ${id}`, () => source.thread(id, spend));
-        const all = [...new Map([...messages, ...(whole ?? [])].map((m) => [m.id, m])).values()]
-          .filter((m) => m.id !== draft.id && !m.labelIds.includes("DRAFT") && !(id === draft.threadId && isItself(m, draft)));
-        // Gmail found the thread, so an answer without its emails is not complete.
-        if (!whole || !all.length) throw new OriginUnresolvedError();
-        for (const original of all) { byId.add(original.id); guessed.add(original.id); await visit(original, true); }
-      }
     }
     if (!wholeThread && !source.replyHeaders) return;
     let thread = threads.get(draft.threadId);
@@ -281,11 +271,33 @@ export class DraftOrigins {
     for (const m of thread) {
       if (m.id === draft.id || await this.kindOf(account, source, m, thread) === "confirmed") continue;
       // An email that another ID names already does not explain the missing one.
-      if (!byId.has(m.id) || guessed.has(m.id)) others = true;
+      if (!byId.has(m.id)) others = true;
       await visit(m, false);
     }
     if (!wholeThread || !linked || others) return;
     if (!byId.size) throw new OriginUnresolvedError();
     result.unknown = true;
+  }
+
+  /**
+   * Warden Cloud: adds the people of each email that can have this ID. Nobody knows which email of a found thread has it, so Warden must be
+   * able to read the people of each one. The search and get_thread can give one email with different people, so both answers count.
+   */
+  private async searched(account: Owner, source: DraftOriginSource, draft: MessageMeta, id: string, result: DraftCheck): Promise<void> {
+    const spend = this.spendOf(source);
+    const found = await this.once(`search ${account.id} ${id}`, () => source.search!(id, spend));
+    if (!found.length) throw new OriginUnresolvedError();
+    for (const { id: threadId, messages } of found) {
+      const whole = await this.once(`thread ${account.id} ${threadId}`, () => source.thread(threadId, spend));
+      const all = [...messages, ...(whole ?? [])];
+      const drafts = new Set(all.filter((m) => m.labelIds.includes("DRAFT")).map((m) => m.id));
+      const emails = all.filter((m) => !m.labelIds.includes("DRAFT") && !(threadId === draft.threadId && isItself(m, draft)));
+      // Gmail found the thread, so an answer without its emails is not complete. One email is a draft in both answers or in none.
+      if (!whole || !emails.length || emails.some((m) => drafts.has(m.id))) throw new OriginUnresolvedError();
+      for (const { origin } of emails) {
+        if (!origin?.people) throw new OriginUnresolvedError();
+        result.originals.push(origin.people);
+      }
+    }
   }
 }

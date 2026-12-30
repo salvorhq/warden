@@ -27,8 +27,7 @@ const lookupSchema = z.object({ threads: z.array(threadSchema).optional(), nextP
 /** An answer with the format RAW. Google documents only `raw`. */
 const rawSchema = z.object({ id: z.string().optional(), raw: z.string().optional() });
 /**
- * A link that Warden did not read, as an empty reply header. An empty header names no email, so each other email of the thread counts.
- * Without one, Warden holds the draft back.
+ * A link that Warden did not read yet, as an empty reply header. replyHeaders() gives the real headers. Without them, Warden holds the draft back.
  */
 const UNREAD_LINK = { messageId: [], inReplyTo: [""], references: [], complete: true, people: null, draftPeople: null };
 /** An email of the thread of a draft. No tool of Google documents its Message-ID. An answer that has one lets Warden compare it with the reply headers. */
@@ -176,17 +175,14 @@ export class GmailMcpAdapter implements GmailAdapter {
       },
       replyHeaders: async (draft, spend) => {
         let response: Record<string, unknown> | null;
+        // Google gives INVALID_ARGUMENT for a draft that has no RAW, such as one with an attachment.
         try { response = await read("get_draft", { draftId: draft.id.slice(2), messageFormat: "RAW" }, MCP_UNITS.draft, spend); }
-        catch (error) {
-          // Google gives INVALID_ARGUMENT for a draft that has no RAW, such as one with an attachment.
-          if (refused(error)) return null;
-          throw error;
-        }
+        catch (error) { throw refused(error) ? new OriginUnresolvedError() : error; }
         const found = rawSchema.safeParse(response);
-        // Another draft, no raw text or a broken structure: nobody knows if the draft names an email outside its thread.
+        // Another draft, no raw text, a file or a broken structure: nobody knows if the draft names an email outside its thread.
         const headers = found.success && found.data.raw && (found.data.id ?? draft.id.slice(2)) === draft.id.slice(2) ? rawReplyHeaders(found.data.raw) : "malformed";
-        if (headers === "malformed") throw new OriginUnresolvedError();
-        return headers === "unsupported" ? null : headers;
+        if (typeof headers === "string") throw new OriginUnresolvedError();
+        return headers;
       },
       thread: async (threadId, spend) => {
         const response = await read("get_thread", { threadId, messageFormat: "METADATA_ONLY" }, MCP_UNITS.thread, spend);
@@ -198,22 +194,21 @@ export class GmailMcpAdapter implements GmailAdapter {
         if ((found.messageCount ?? 0) > messages.length + 1) throw new OriginUnresolvedError();
         return messages.map(originalMeta);
       },
-      search: async (ids, spend) => {
+      search: async (id, spend) => {
         // Such an ID can change the meaning of the search, and the answer has no Message-ID to compare.
-        if (ids.some((id) => SEARCH_CHARACTERS.test(id))) throw new OriginUnresolvedError();
-        const terms = ids.map((id) => `rfc822msgid:${id.slice(1, -1)}`);
+        if (SEARCH_CHARACTERS.test(id)) throw new OriginUnresolvedError();
         let response: Record<string, unknown> | null;
         try {
-          response = await read("search_threads", { query: `in:anywhere ${terms.length > 1 ? `(${terms.join(" OR ")})` : terms[0]}`, pageSize: MAX_MATCHES,
+          response = await read("search_threads", { query: `in:anywhere rfc822msgid:${id.slice(1, -1)}`, pageSize: MAX_MATCHES,
             includeTrash: true, view: "THREAD_VIEW_METADATA_ONLY" }, MCP_UNITS.search, spend);
         } catch (error) { throw refused(error) ? new OriginUnresolvedError() : error; }
         const found = parse(lookupSchema, response);
         const threads = found.threads ?? [];
-        // An answer that leaves a thread out is no empty result. Another page costs more than the budget has.
+        // An answer that leaves a thread out is no empty result. More than MAX_MATCHES threads is not a clear original.
         if (found.omittedContent != null || found.nextPageToken || threads.length > MAX_MATCHES || !threads.length && Number(found.resultCountEstimate ?? 0) !== 0) throw new OriginUnresolvedError();
         return threads.map((t) => ({ id: t.id, messages: (t.messages ?? []).map(originalMeta) }));
       },
-      // search() does this for all IDs of a draft together.
+      // search() does this.
       byMessageId: async () => null,
       // get_thread leaves drafts out, so nothing needs the list.
       drafts: async () => { throw new OriginUnresolvedError(); },

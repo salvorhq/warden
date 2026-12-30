@@ -128,17 +128,23 @@ describe("a reply or forward draft: get_thread gives the original", () => {
     expect(fake.api.calls).toEqual([]);
   });
 
-  it("a draft with an attachment passes when its thread has the original", async () => {
+  it("a draft with an attachment stays back, also when its thread has an email that the rules allow", async () => {
     const s = await setup([message("bank"), draft({ attachments: FILE })]);
     s.rule("email://domain/bank.example", "allow");
-    expect(subjects(await s.read())).toEqual(["Draft", "Plain"]);
+    await heldBack(s);
     // Google gives no RAW for it, so nothing can look for its Message-ID.
     expect(s.lookups()).toEqual([]);
-    expect(fake.api.calls).toEqual([]);
   });
 
-  it("an original with a sender that MCP does not give: only an approval gives the draft", async () => {
+  it("a named original with a sender that MCP does not give is not checked, so the draft stays back", async () => {
     const s = await setup([message("bank", { from: "" }), draft()]);
+    s.rule("email:salvor:*", "allow");
+    await heldBack(s);
+    expect(s.lookups()).not.toEqual([]);
+  });
+
+  it("another email of the thread with a sender that MCP does not give: only an approval gives a draft that is no reply", async () => {
+    const s = await setup([message("bank", { from: "" }), draft({ headers: { "Message-ID": "<fwd@drafts.example>" } })]);
     s.rule("email:salvor:*", "allow");
     expect(subjects(await s.read())).toEqual(["Plain"]);
     expect(subjects(await s.read(true))).toEqual(["Draft", "Plain"]);
@@ -245,26 +251,77 @@ describe("an original outside the thread of the draft: a search for its Message-
     expect(subjects(await s.read(true))).toEqual(["Plain"]);
   });
 
-  it("a search that finds nothing: the thread decides, as before", async () => {
+  it("a search that finds nothing holds the draft back, also when its thread has an email that the rules allow", async () => {
     const s = await setup([message("bank"), draft({ headers: { "In-Reply-To": "<gone@bank.example>" } })]);
     s.rule("email://domain/bank.example", "allow");
+    await heldBack(s);
+    expect(s.lookups()).toEqual(["in:anywhere rfc822msgid:gone@bank.example", "in:anywhere rfc822msgid:gone@bank.example"]);
+  });
+
+  it("each named ID gets its own search", async () => {
+    const s = await setup(elsewhere({ "In-Reply-To": "<bank@bank.example>", References: "<other@bank.example>" }));
+    allowBoth(s);
     expect(subjects(await s.read())).toEqual(["Draft", "Plain"]);
-    expect(s.lookups()).toHaveLength(1);
-    s.rule("email://domain/bank.example", "deny");
+    expect(s.lookups()).toEqual(["in:anywhere rfc822msgid:bank@bank.example", "in:anywhere rfc822msgid:other@bank.example"]);
+    expect(costOf(s.sent)).toBe(45 + 110 + 45 + 700 + 700 + 110);
+    s.rule("email://domain/denied.example", "deny");
     expect(subjects(await s.read(true))).toEqual(["Plain"]);
   });
 
-  it("two IDs get one search. When the thread has no email, only an approval gives the draft, because one ID can be missing", async () => {
-    const headers = { "In-Reply-To": "<bank@bank.example>", References: "<other@bank.example>" };
-    const s = await setup(elsewhere(headers));
-    allowBoth(s);
-    expect(subjects(await s.read())).toEqual(["Draft", "Plain"]);
-    expect(s.lookups()).toEqual(["in:anywhere (rfc822msgid:bank@bank.example OR rfc822msgid:other@bank.example)"]);
-    await fake.close();
-    const t = await setup([message("other", { threadId: "t-else" }), alone({ headers: { "In-Reply-To": "<gone@bank.example>", References: "<other@bank.example>" } })]);
-    t.rule("email://domain/bank.example", "allow");
-    expect(subjects(await t.read())).toEqual(["Plain"]);
-    expect(subjects(await t.read(true))).toEqual(["Draft", "Plain"]);
+  it.each([
+    ["In-Reply-To", { "In-Reply-To": "<gone@bank.example>", References: "<bank@bank.example>" }],
+    ["References", { "In-Reply-To": "<bank@bank.example>", References: "<gone@bank.example>" }],
+    ["one of two IDs in In-Reply-To", { "In-Reply-To": "<bank@bank.example> <gone@bank.example>" }],
+  ] as Array<[string, Record<string, string>]>)("one original that the search finds does not release the draft when %s names another one", async (_name, headers) => {
+    const s = await setup([message("bank"), message("more"), draft({ headers })]);
+    s.rule("email://domain/bank.example", "allow");
+    await heldBack(s);
+  });
+
+  it.each([
+    ["an empty In-Reply-To", { "In-Reply-To": " " }], ["an empty References", { References: " " }],
+    ["an empty In-Reply-To next to a References that Gmail can find", { "In-Reply-To": " ", References: "<bank@bank.example>" }],
+    ["a header with text that is no ID", { "In-Reply-To": "<bank@bank.example> and more" }],
+    ["a header that names the draft itself", { "In-Reply-To": "<fwd@drafts.example>" }],
+  ] as Array<[string, Record<string, string>]>)("%s holds the draft back without a search, also when its thread has an email", async (_name, headers) => {
+    const s = await setup([message("bank"), draft({ headers: { "Message-ID": "<fwd@drafts.example>", ...headers } })]);
+    s.rule("email://domain/bank.example", "allow");
+    await heldBack(s);
+    expect(s.lookups()).toEqual([]);
+  });
+
+  /** One email of get_thread or search_threads. */
+  const wire = (over: Record<string, unknown> = {}) => ({ id: "other", sender: "x@denied.example", toRecipients: ["alex@salvor.example"], date: "2026-10-13T08:00:00Z", ...over });
+  const answers = (search: Record<string, unknown>, thread: Record<string, unknown>, id = "t-else"): Fault => ({ tool, query }) =>
+    query ? rpc({ content: [], structuredContent: { threads: [{ id, messages: [search] }] } })
+      : tool === "get_thread" ? rpc({ content: [], structuredContent: { id, messages: [thread] } }) : undefined;
+  const HIDDEN = { ccRecipients: ["z@hidden.example"] };
+  it.each([
+    ["only the search", wire(HIDDEN), wire()], ["only get_thread", wire(), wire(HIDDEN)],
+    ["only the search, as the sender", wire({ sender: "z@hidden.example" }), wire()],
+  ])("the same message ID in both answers: a person that %s names counts", async (_name, search, thread) => {
+    for (const own of [false, true]) {
+      // The found thread is another one, or the thread of the draft.
+      const s = await setup([message("other", { threadId: "t-own" }), draft({ threadId: own ? "t-own" : "t-else", headers: { "In-Reply-To": "<other@bank.example>" } })]);
+      s.network.fault = answers(search, thread, own ? "t-own" : "t-else");
+      s.rule("email://domain/denied.example", "allow");
+      expect(subjects(await s.read())).toEqual(["Plain"]);
+      s.rule("email://domain/hidden.example", "allow");
+      expect(subjects(await s.read())).toEqual(["Draft", "Plain"]);
+      s.rule("email://domain/hidden.example", "deny");
+      expect(subjects(await s.read(true))).toEqual(["Plain"]);
+      await fake.close();
+    }
+  });
+
+  it.each([
+    ["has no sender", wire({ sender: undefined }), wire()], ["has a sender that Warden cannot read", wire(), wire({ sender: "nobody" })],
+    ["says that it is a draft", wire({ labelIds: ["DRAFT"], ...HIDDEN }), wire()],
+  ])("the same message ID in both answers, and one %s: the draft stays back", async (_name, search, thread) => {
+    const s = await setup([draft({ threadId: "t-else", headers: { "In-Reply-To": "<other@bank.example>" } })]);
+    s.rule("email:salvor:*", "allow");
+    s.network.fault = answers(search, thread);
+    await heldBack(s);
   });
 
   it("two drafts with the same original share the search and the threads", async () => {
@@ -319,17 +376,21 @@ describe("an original outside the thread of the draft: a search for its Message-
     expect(subjects(await s.read(true))).toEqual(["Plain"]);
   });
 
-  it("without a readable RAW: the thread decides for another type of draft, and a broken structure holds the draft back", async () => {
-    const s = await setup(elsewhere(undefined, { attachments: FILE }));
-    s.rule("email://domain/bank.example", "allow");
-    s.rule("email://domain/denied.example", "deny");
-    expect(subjects(await s.read())).toEqual(["Draft", "Plain"]);
-    expect(s.lookups()).toEqual([]);
-    await fake.close();
-    const t = await setup([message("bank"), draft()], { rawContent: "multipart/alternative; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nWords\r\n" });
-    t.rule("email://domain/bank.example", "allow");
-    await heldBack(t);
-  });
+  it.each([
+    ["an attachment", { attachments: FILE }, {}],
+    ["a refusal of Google", {}, { raw: "refused" }],
+    ["no raw field", {}, { raw: "missing" }],
+    ["an unsupported part", {}, { rawContent: "multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nWords\r\n--b--\r\n" }],
+    ["a broken structure", {}, { rawContent: "multipart/alternative; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nWords\r\n" }],
+    ["a type without a subtype", {}, { rawContent: "text\r\n\r\nWords\r\n" }],
+    ["a part with a type without a subtype", {}, { rawContent: "multipart/alternative; boundary=b\r\n\r\n--b\r\nContent-Type: text\r\n\r\nWords\r\n--b\r\nContent-Type: text/html\r\n\r\nWords\r\n--b--\r\n" }],
+  ] as Array<[string, Partial<FixtureMessage>, { raw?: "refused" | "missing"; rawContent?: string }]>)(
+    "%s: no readable RAW, so the draft stays back, also when the rules allow each email", async (_name, over, opts) => {
+      const s = await setup(elsewhere(undefined, over), opts);
+      allowBoth(s);
+      await heldBack(s);
+      expect(s.lookups()).toEqual([]);
+    });
 });
 
 describe("RAW of a simple draft", () => {
@@ -406,88 +467,91 @@ describe("RAW of a simple draft", () => {
 });
 
 describe("the limits of the check", () => {
-  /** Replies with a file: Google gives no RAW for them, so each one costs 45 + 110 + 45 = 200. The last one is the newest. */
-  const files = (n: number, over: Partial<FixtureMessage> = {}) => Array.from({ length: n }, (_, i) => [message(`o${i}`, { threadId: `t${i}` }),
-    draft({ id: `f${i}`, threadId: `t${i}`, date: `2026-10-13T09:0${i}:00Z`, subject: `File ${i}`, attachments: FILE, ...over })]).flat();
+  /** Drafts without a reply header, each one with an email in its thread. Each one costs 45 + 110 + 45 = 200. The last one is the newest. */
+  const cheap = (n: number, over: Partial<FixtureMessage> = {}) => Array.from({ length: n }, (_, i) => [message(`o${i}`, { threadId: `t${i}` }),
+    draft({ id: `f${i}`, threadId: `t${i}`, date: `2026-10-13T09:${String(i).padStart(2, "0")}:00Z`, subject: `Cheap ${i}`, headers: { "Message-ID": `<f${i}@drafts.example>` }, ...over })]).flat();
+  /** Replies with the original in their thread. Each one costs 900. They are newer than the ones of cheap(). */
+  const replies = (n: number) => Array.from({ length: n }, (_, i) => [message(`ro${i}`, { threadId: `rt${i}` }),
+    draft({ id: `r${i}`, threadId: `rt${i}`, date: `2026-10-13T10:0${i}:00Z`, subject: `Reply ${i}`, headers: { "In-Reply-To": `<ro${i}@bank.example>` } })]).flat();
+  /** The subjects of cheap(), from this one to the last one. */
+  const newest = (from: number, n: number) => Array.from({ length: n - from }, (_, i) => `Cheap ${from + i}`);
   const allow = (s: Setup) => s.rule("email://domain/bank.example", "allow");
   const limited = (status: number) => new Response("", { status, headers: { "retry-after": "0" } });
 
-  it("counts each MCP call with the cost that Google gives, up to 1,500 units, and holds the drafts over the limit back", async () => {
-    const s = await setup(files(9));
+  it("counts each MCP call with the cost that Google gives, up to 3,000 units, and holds the drafts over the limit back", async () => {
+    const s = await setup(cheap(16));
     allow(s);
-    const r = await s.read();
-    expect(subjects(r)).toEqual(["File 2", "File 3", "File 4", "File 5", "File 6", "File 7", "File 8", "Plain"]);
+    const r = await s.flow.read(s.ctx(), { chat: NEW, limit: 100, ...P });
+    expect(subjects(r)).toEqual([...newest(1, 16), "Plain"].sort());
     expect(r.message).toBe(NOTE);
-    // 7 drafts, and get_draft of the next one. Then its get_thread does not fit.
-    expect(costOf(s.sent)).toBe(1445);
+    expect(costOf(s.sent)).toBe(3000);
     expect(fake.calls.filter((c) => c === "list_drafts")).toHaveLength(1);
   });
 
-  it("one call has units for one search. The next reply stays back, and nothing takes it for a draft without an original", async () => {
-    const s = await setup([0, 1].flatMap((i) => [message(`o${i}`, { threadId: `t${i}` }), draft({ id: `f${i}`, threadId: `t${i}`, date: `2026-10-13T09:0${i}:00Z`, subject: `Draft ${i}`, headers: { "In-Reply-To": `<o${i}@bank.example>` } })]));
+  it("one call has units for three searches. The next reply stays back, and nothing takes it for a draft without an original", async () => {
+    const s = await setup(replies(4));
     allow(s);
     const r = await s.read();
-    expect(subjects(r)).toEqual(["Draft 1", "Plain"]);
+    expect(subjects(r)).toEqual(["Plain", "Reply 1", "Reply 2", "Reply 3"]);
     expect(r.message).toBe(NOTE);
-    expect(s.lookups()).toHaveLength(1);
-    expect(costOf(s.sent)).toBe(900 + 200);
+    expect(s.lookups()).toHaveLength(3);
+    expect(costOf(s.sent)).toBe(2700 + 200);
   });
 
   it.each([401, 429])("a retry of the search after HTTP %i counts too, so it does not fit", async (status) => {
-    const s = await setup([message("bank"), draft()]);
+    const s = await setup(replies(3));
     allow(s);
-    s.network.fault = ({ query }, nth) => query && nth === 1 ? limited(status) : undefined;
+    s.network.fault = ({ query }, nth) => query && nth === 3 ? limited(status) : undefined;
     const r = await s.read(true);
     expect(r).toMatchObject({ status: "ok", message: NOTE, pending: null });
-    expect(subjects(r)).toEqual(["Plain"]);
-    expect(costOf(s.sent)).toBe(900);
-    // No session opened for a retry that does not fit.
-    expect(s.network.sessions).toBe(s.sent.length);
+    expect(subjects(r)).toEqual(["Plain", "Reply 1", "Reply 2"]);
+    expect(costOf(s.sent)).toBe(2700);
   });
 
-  it.each([401, 429])("a retry after HTTP %i counts in the limit of 1,500 units", async (status) => {
-    const s = await setup(files(8));
+  it.each([401, 429])("a retry after HTTP %i counts in the limit of 3,000 units", async (status) => {
+    const s = await setup(cheap(16));
     allow(s);
-    // The requests before cost 1,355. The retry of the seventh get_thread fits, and then nothing else of the eighth draft does.
-    s.network.fault = ({ tool }, nth) => tool === "get_thread" && nth === 7 ? limited(status) : undefined;
-    const r = await s.read(true);
+    // The requests before cost 2,755. The retry of get_thread number 14 fits, and then get_thread of the next draft does not.
+    s.network.fault = ({ tool }, nth) => tool === "get_thread" && nth === 14 ? limited(status) : undefined;
+    s.rule(`email://addr/${NEW}`, "ask");
+    const r = await s.flow.read(s.ctx(true), { chat: NEW, limit: 100, ...P });
     expect(r).toMatchObject({ status: "ok", message: NOTE, pending: null });
-    expect(subjects(r)).toEqual(["File 2", "File 3", "File 4", "File 5", "File 6", "File 7", "Plain"]);
-    expect(costOf(s.sent)).toBe(1465);
+    expect(subjects(r)).toEqual([...newest(2, 16), "Plain"].sort());
+    expect(costOf(s.sent)).toBe(2955);
     expect(s.accounts.get("salvor")!.status).toBe("ok");
   });
 
   it.each([401, 429])("a retry after HTTP %i that fits counts one time", async (status) => {
-    const s = await setup(files(1));
+    const s = await setup(cheap(1));
     allow(s);
     s.network.fault = ({ tool }, nth) => tool === "get_thread" && nth === 1 ? limited(status) : undefined;
-    expect(subjects(await s.read())).toEqual(["File 0", "Plain"]);
+    expect(subjects(await s.read())).toEqual(["Cheap 0", "Plain"]);
     expect(costOf(s.sent)).toBe(310);
   });
 
-  it.each([null, 401, 429])("a search for a name uses at most 750 units (a limit of Google: %s)", async (status) => {
-    const s = await setup(files(6, { headers: { Bcc: "quiet@hidden.example" } }));
+  it.each([null, 401, 429])("a search for a name uses at most 1,500 units (a limit of Google: %s)", async (status) => {
+    const s = await setup(cheap(9, { headers: { Bcc: "quiet@hidden.example" } }));
     s.rule("email:salvor:*", "allow");
     s.network.fault = ({ tool }, nth) => status && tool === "get_thread" && nth === 1 ? limited(status) : undefined;
     await s.flow.read(s.ctx(), { chat: "quiet", ...P });
-    // Without a retry: 3 drafts, and get_draft of the fourth. With one: the third draft has no units for its RAW.
-    expect(costOf(s.sent)).toBe(status ? 710 : 645);
+    // Without a retry: 7 drafts, and get_draft of the next one. With one: draft number 7 has no units for its RAW.
+    expect(costOf(s.sent)).toBe(status ? 1465 : 1445);
   });
 
   it("without units for the next request, no session opens: the check says over the limit, also when a session would fail", async () => {
-    // 900 for the reply and 600 for 3 drafts with a file: nothing is left for the last draft.
-    const s = await setup([...files(4), message("bank"), draft({ date: "2026-10-13T10:00:00Z" })]);
+    // 1,800 for 2 replies and 1,200 for 6 other drafts: nothing is left for the last draft.
+    const s = await setup([...cheap(7), ...replies(2)]);
     const account = s.accounts.get("salvor")!;
     const drafts = (await s.source.collect(account, "", { withSpam: false })).messages.filter((m) => m.labelIds.includes("DRAFT"));
-    expect(drafts).toHaveLength(5);
+    expect(drafts).toHaveLength(9);
     s.sent.length = 0; s.network.sessions = 0;
     const origins = new DraftOrigins(() => s.source.origins(account), () => s.source.owners());
-    for (const each of drafts.slice(0, 4)) expect((await origins.check(account, each, [])).stop).toBeNull();
-    expect(costOf(s.sent)).toBe(1500);
+    for (const each of drafts.slice(0, 8)) expect((await origins.check(account, each, [])).stop).toBeNull();
+    expect(costOf(s.sent)).toBe(3000);
     expect(origins.overBudget).toBe(false);
     expect(s.network.sessions).toBe(s.sent.length);
     s.network.open = new Error("No session.");
-    expect((await origins.check(account, drafts[4]!, [])).stop).toBe("over_budget");
+    expect((await origins.check(account, drafts[8]!, [])).stop).toBe("over_budget");
     expect(origins.overBudget).toBe(true);
     expect(s.network.sessions).toBe(s.sent.length);
   });
@@ -498,13 +562,13 @@ describe("the limits of the check", () => {
     const forwards = Array.from({ length: 25 }, (_, i) => { const n = String(i).padStart(2, "0"); return [
       personal({ id: `p${n}`, threadId: `tp${n}` }),
       personal({ id: `q${n}`, threadId: `tq${n}`, from: "alex@gmail.example", to: [NEW], labels: ["DRAFT"], subject: `Api ${n}`, date: `2026-10-13T10:${n}:00Z`, headers: { "Message-ID": `<q${n}@drafts.example>`, References: `<p${n}@bank.example>` } })]; }).flat();
-    const s = await setup([...files(9), ...forwards]);
+    const s = await setup([...cheap(16), ...forwards]);
     s.accounts.add("personal", "alex@gmail.example", "api"); s.accounts.setStatus("personal", "ok");
     allow(s);
     const r = await s.flow.read(s.ctx(), { chat: NEW, limit: 100, ...P });
-    // 20 forwards of 25 units in the Gmail API, and 7 drafts of 200 units with MCP.
+    // 20 forwards of 25 units in the Gmail API, and 15 drafts of 200 units with MCP.
     expect(subjects(r).filter((each) => each!.startsWith("Api"))).toHaveLength(20);
-    expect(subjects(r).filter((each) => each!.startsWith("File"))).toHaveLength(7);
+    expect(subjects(r).filter((each) => each!.startsWith("Cheap"))).toHaveLength(15);
     expect(r.message).toBe(NOTE);
   });
 
@@ -566,13 +630,13 @@ describe("a search for a name: MCP gives no names for the people of a draft", ()
   });
 
   it("a draft that has no units for its check still leaves the name open", async () => {
-    const s = await setup([other, message("bank"), named({ threadId: "t-b", to: ["morgan@two.example", "Morgan Example <m1@one.example>"], headers: { "In-Reply-To": "<bank@bank.example>" } })]);
+    const s = await setup([other, message("bank"), named({ threadId: "t-b", to: ["morgan@two.example", "Morgan Example <m1@one.example>"], headers: { "In-Reply-To": "<bank@bank.example>", References: "<morgan@bank.example>" } })]);
     all(s);
-    // 900 units for a reply do not fit in the 750 of the search for a name.
+    // 1,600 units for a reply with two IDs do not fit in the 1,500 of the search for a name.
     const r = await find(s);
     expect(r).toMatchObject({ status: "clarify", chats: [], candidates: [{ chat: "email://addr/morgan@two.example" }] });
     expect(r.message).toContain(NOTE);
-    expect(costOf(s.sent)).toBe(200);
+    expect(costOf(s.sent)).toBe(900);
   });
 
   it("the target of around is a draft: its people count too", async () => {
@@ -614,6 +678,15 @@ describe("rawReplyHeaders", () => {
     ["a text file", mime("Content-Type: text/plain", "Content-Disposition: attachment; filename=a.txt"), "unsupported"],
     ["two content types", mime("Content-Type: text/plain", "Content-Type: multipart/mixed"), "malformed"],
     ["headers without an end", "From: alex@salvor.example\r\nSubject: Cut", "malformed"],
+    ["a type without a subtype", mime("Content-Type: text"), "malformed"],
+    ["a type with an empty subtype", mime("Content-Type: text/"), "malformed"],
+    ["a type with a broken parameter", mime("Content-Type: text/plain; charset"), "malformed"],
+    ["a file name in the type", mime("Content-Type: text/plain; name=a.eml"), "unsupported"],
+    ["a file name in the disposition", mime("Content-Disposition: inline; filename=a.eml"), "unsupported"],
+    ["an inline disposition", mime("Content-Type: text/plain; charset=UTF-8; format=flowed", "Content-Disposition: inline"), none],
+    ["a disposition with a subtype", mime("Content-Disposition: inline/plain"), "malformed"],
+    ["two dispositions", mime("Content-Disposition: inline", "Content-Disposition: inline"), "malformed"],
+    ["an empty disposition", mime("Content-Disposition:"), "malformed"],
     ["a line that is no header", mime("broken"), "malformed"],
     ["no sender", "Subject: Words\r\n\r\nText", "malformed"],
     ["another encoding", "%%%", "malformed"],
@@ -646,6 +719,16 @@ describe("rawReplyHeaders", () => {
     ["two text parts", multi([TEXT, TEXT]), "unsupported"],
     ["two HTML parts", multi([TEXT, HTML, HTML]), "unsupported"],
     ["multipart/mixed", multi([TEXT, HTML], { type: "multipart/mixed; boundary=000b1" }), "unsupported"],
+    ["an inline disposition for the whole", multi([TEXT, HTML], { headers: ["Content-Disposition: inline"] }), LINK],
+    ["a file name in the type of the whole", multi([TEXT, HTML], { type: "multipart/alternative; boundary=000b1; name=draft.eml" }), "unsupported"],
+    ["a split file name in the type of the whole", multi([TEXT, HTML], { type: "multipart/alternative; boundary=000b1; name*0=draft" }), "unsupported"],
+    ["a file name in the disposition of the whole", multi([TEXT, HTML], { headers: ["Content-Disposition: inline; filename=draft.eml"] }), "unsupported"],
+    ["the whole as an attachment", multi([TEXT, HTML], { headers: ["Content-Disposition: attachment"] }), "unsupported"],
+    ["two dispositions for the whole", multi([TEXT, HTML], { headers: ["Content-Disposition: inline", "Content-Disposition: inline"] }), "malformed"],
+    ["a broken disposition for the whole", multi([TEXT, HTML], { headers: ["Content-Disposition: inline; filename"] }), "malformed"],
+    ["a whole without a subtype", multi([TEXT, HTML], { type: "multipart; boundary=000b1" }), "malformed"],
+    ["a part without a subtype", multi([["Content-Type: text", "", "Words"], HTML]), "malformed"],
+    ["a part with a subtype in its disposition", multi([["Content-Disposition: inline/plain", ...TEXT], HTML]), "malformed"],
     ["no boundary", multi([TEXT, HTML], { type: "multipart/alternative" }), "malformed"],
     ["two boundaries", multi([TEXT, HTML], { type: "multipart/alternative; boundary=000b1; boundary=x" }), "malformed"],
     ["an invalid boundary", multi([TEXT, HTML], { type: 'multipart/alternative; boundary="000b1 "' }), "malformed"],

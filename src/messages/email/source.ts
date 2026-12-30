@@ -188,7 +188,7 @@ export class EmailSource {
       return { headers: (draft, spend) => priced(MCP_UNITS.draft, spend, () => source.headers(draft, spend)),
         replyHeaders: (draft, spend) => priced(MCP_UNITS.draft, spend, () => replyHeaders(draft, spend)),
         thread: (id, spend) => priced(MCP_UNITS.thread, spend, () => source.thread(id, spend)),
-        ...(search ? { search: (ids, spend) => priced(MCP_UNITS.search, spend, () => search(ids, spend)) } : {}),
+        ...(search ? { search: (id, spend) => priced(MCP_UNITS.search, spend, () => search(id, spend)) } : {}),
         byMessageId: (id, spend) => run(() => source.byMessageId(id, spend)), drafts: (page, spend) => run(() => source.drafts(page, spend)) };
     }
     return { headers: (draft, spend) => run(() => source.headers(draft, spend)), byMessageId: (id, spend) => run(() => source.byMessageId(id, spend)),

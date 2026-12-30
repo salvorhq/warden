@@ -8,7 +8,9 @@ const BASE64 = /^[A-Za-z0-9+/_=\s-]+$/;
 const HEADER = /^([!-9;-~]+)[ \t]*:([^]*)$/;
 /** RFC 2045, 5.1: the characters of a type and of a parameter without quotes. */
 const TOKEN = "[!#$%&'*+.^_`|~0-9A-Za-z-]+";
-const TYPE = new RegExp(`^${TOKEN}(?:/${TOKEN})?`);
+/** RFC 2045, 5.1: a Content-Type always has a subtype. RFC 2183, 2: a Content-Disposition never has one. */
+const TYPE = new RegExp(`^${TOKEN}/${TOKEN}`);
+const DISPOSITION = new RegExp(`^${TOKEN}`);
 const PARAMETER = `[ \\t]*;[ \\t]*(${TOKEN})=(${TOKEN}|"(?:[^"\\\\]|\\\\[^])*")`;
 /** RFC 2046, 5.1.1: 1 to 70 characters, without a space at the end. */
 const BOUNDARY = /^[0-9A-Za-z'()+_,\-./:=? ]{0,69}[0-9A-Za-z'()+_,\-./:=?]$/;
@@ -29,9 +31,10 @@ function headerBlock(text: string): Block | null {
   return { values: (name) => headers.filter((h) => h.name === name).map((h) => h.value), body: text.slice(end.index + end[0].length) };
 }
 
-/** A Content-Type or a Content-Disposition with its parameters. null: it has other text, or a parameter comes two times. */
-function parameters(value: string): { type: string; params: Map<string, string> } | null {
-  const type = TYPE.exec(value)?.[0];
+interface Typed { type: string; params: Map<string, string> }
+/** A Content-Type (TYPE) or a Content-Disposition (DISPOSITION) with its parameters. null: it has other text, or a parameter comes two times. */
+function parameters(value: string, syntax: RegExp): Typed | null {
+  const type = syntax.exec(value)?.[0];
   if (type === undefined) return null;
   const params = new Map<string, string>();
   const next = new RegExp(PARAMETER, "y");
@@ -49,6 +52,15 @@ function parameters(value: string): { type: string; params: Map<string, string> 
 }
 /** RFC 2231 can split a name into `name*0` and more. */
 const namesFile = (params: Map<string, string>, name: string): boolean => [...params.keys()].some((key) => key === name || key.startsWith(`${name}*`));
+
+/** The Content-Type of the whole draft or of one part. undefined: it has none. "unsupported": it is a file, or it has a file name. */
+function contentType({ values }: Block): Typed | undefined | "unsupported" | "malformed" {
+  const [types, places] = [values("content-type"), values("content-disposition")];
+  const type = types.length ? parameters(types[0]!, TYPE) : undefined;
+  const place = places.length ? parameters(places[0]!, DISPOSITION) : undefined;
+  if (type === null || place === null || types.length > 1 || places.length > 1) return "malformed";
+  return place && (place.type !== "inline" || namesFile(place.params, "filename")) || type && namesFile(type.params, "name") ? "unsupported" : type;
+}
 
 /** The parts between the delimiters. null: the structure is not complete, or text follows its end. RFC 2046 lets a reader ignore the text before the first part. */
 function partsOf(body: string, boundary: string): string[] | null {
@@ -70,11 +82,10 @@ function partsOf(body: string, boundary: string): string[] | null {
 function textPart(text: string): "text/plain" | "text/html" | "unsupported" | "malformed" {
   const block = headerBlock(text);
   if (!block) return "malformed";
-  const [types, places, encodings] = [block.values("content-type"), block.values("content-disposition"), block.values("content-transfer-encoding")];
-  const type = types.length === 1 ? parameters(types[0]!) : null;
-  const place = places.length ? parameters(places[0]!) : undefined;
-  if (!type || place === null || places.length > 1 || encodings.length > 1 || !encodings.every((value) => ENCODING.test(value))) return "malformed";
-  if (place && (place.type !== "inline" || namesFile(place.params, "filename")) || namesFile(type.params, "name")) return "unsupported";
+  const encodings = block.values("content-transfer-encoding");
+  const type = contentType(block);
+  if (!type || encodings.length > 1 || !encodings.every((value) => ENCODING.test(value))) return "malformed";
+  if (typeof type === "string") return type;
   return type.type === "text/plain" || type.type === "text/html" ? type.type : "unsupported";
 }
 
@@ -97,12 +108,10 @@ export function rawReplyHeaders(raw: string): ReplyHeaders | "unsupported" | "ma
   const block = headerBlock(BASE64.test(raw) ? Buffer.from(raw, "base64").toString("utf8") : raw);
   if (!block) return "malformed";
   const { values } = block;
-  const types = values("content-type");
-  if (!values("from").length || types.length > 1) return "malformed";
-  if (!values("content-disposition").every((place) => /^inline\s*(?:;|$)/i.test(place))) return "unsupported";
-  if (types.length && !/^text\/(?:plain|html)\s*(?:;|$)/i.test(types[0]!)) {
-    const type = parameters(types[0]!);
-    if (!type) return "malformed";
+  const type = contentType(block);
+  if (!values("from").length) return "malformed";
+  if (typeof type === "string") return type;
+  if (type && type.type !== "text/plain" && type.type !== "text/html") {
     const result = type.type === "multipart/alternative" ? alternative(block, type.params) : "unsupported";
     if (result !== "ok") return result;
   }

@@ -3,7 +3,7 @@
  * own audit log says that Warden created this draft as a new email. Each draft here comes from the real write path. All data is synthetic.
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createdAlone } from "../src/gmail/origins.js";
+import { createdAlone, recordedOriginals } from "../src/gmail/origins.js";
 import { GMAIL_MODIFY } from "../src/google/oauth.js";
 import type { EmailInput, GmailResponse } from "../src/gmail/flow.js";
 import { MESSAGE_QUERY_ITEM } from "../src/messages/types.js";
@@ -186,14 +186,82 @@ describe("the audit log does not release", () => {
     await asksOwner(t);
   });
 
-  it.each([["a reply", { replyToMessageId: "msg1" }], ["a draft in a thread", { threadId: "thr1" }], ["a forward", { forwardMessageId: "msg1" }]] as Array<[string, Partial<EmailInput>]>)(
-    "%s of Warden", async (_name, input) => {
-      const { t, mailbox } = await world();
-      t.show(await t.create(input)); t.mcp();
-      // The thread of the draft has an email that the rules allow.
-      mailbox.push(mail("orig", { threadId: "thr1" }));
-      await asksOwner(t);
-    });
+  const RECORDED = [["a reply", { replyToMessageId: "msg1" }], ["a draft in a thread", { threadId: "thr1" }], ["a forward", { forwardMessageId: "msg1" }]] as Array<[string, Partial<EmailInput>]>;
+  /** The original email of the write path, as Google's MCP tools give it now. */
+  const original = (over: Partial<FixtureMessage> = {}) => mail("msg1", { threadId: "thr1", ...over });
+  /** The owner approves the request of a read, and the agent checks it. */
+  const approve = async (t: Tenant, r: Awaited<ReturnType<Tenant["read"]>>) => {
+    expect(r.pending!.message).toContain("couldn't verify");
+    t.app.owner.decide(r.pending!.request_id, "allow_once");
+    return t.app.emailMessages.resume(t.ctx(), r.pending!.request_id);
+  };
+  it.each(RECORDED)("%s of Warden. An approval gives it when the rules allow its original", async (_name, input) => {
+    const { t, mailbox, fake } = await world();
+    t.show(await t.create(input)); t.mcp();
+    mailbox.push(original());
+    await asksOwner(t);
+    t.rule("email:work:*", "allow");
+    expect(drafts(await approve(t, await t.read()))).toBe(1);
+    expect(fake.api.calls).toEqual([]);
+    expect([...t.network.urls]).toEqual([fake.mcpUrl]);
+  });
+
+  it.each(RECORDED)("%s of Warden, and an approval does not go past a Deny rule on its original", async (_name, input) => {
+    const { t, mailbox } = await world();
+    t.show(await t.create(input)); t.mcp();
+    mailbox.push(original());
+    const r = await t.read();
+    // The rule comes after the question.
+    t.rule("email://domain/bank.example", "deny");
+    const after = await approve(t, r);
+    expect(drafts(after)).toBe(0);
+    expect(after.pending).toBeNull();
+    // With the rule, Warden does not ask.
+    expect(await t.read()).toMatchObject({ pending: null, message: null });
+    expect(drafts(await t.read())).toBe(0);
+  });
+
+  it("a forward whose original is gone: Warden holds it back, before and after an approval", async () => {
+    const { t, mailbox } = await world();
+    t.show(await t.create({ forwardMessageId: "msg1" })); t.mcp();
+    await heldBack(t);
+    t.rule("email:work:*", "allow");
+    mailbox.push(original());
+    const r = await t.read();
+    mailbox.pop();
+    expect(await approve(t, r)).toMatchObject({ pending: null, message: NOTE });
+  });
+
+  it.each<[string, Record<string, unknown>]>([
+    ["Warden cannot read its people", { content: [], structuredContent: { id: "msg1", threadId: "thr1", date: "2026-12-14T08:00:00Z", sender: "nobody" } }],
+    ["it names no sender", { content: [], structuredContent: { id: "msg1", threadId: "thr1", date: "2026-12-14T08:00:00Z" } }],
+    ["it is a draft", { content: [], structuredContent: { id: "msg1", threadId: "thr1", date: "2026-12-14T08:00:00Z", sender: "teller@bank.example", labelIds: ["DRAFT"] } }],
+  ])("a forward of Warden stays back when Google gives its original, but %s", async (_name, answer) => {
+    const { t, mailbox } = await world();
+    t.show(await t.create({ forwardMessageId: "msg1" })); t.mcp();
+    mailbox.push(original());
+    t.network.fault = (tool, args) => tool === "get_message" && args.messageFormat === "METADATA_ONLY" ? answer : undefined;
+    await heldBack(t);
+  });
+
+  it("a forward with another draft ID in the same thread: a Deny rule on its original still blocks it", async () => {
+    const { t, mailbox } = await world();
+    t.show(await t.create({ forwardMessageId: "msg1" }), { draftId: "another" }); t.mcp();
+    mailbox.push(original());
+    await asksOwner(t);
+    t.rule("email:work:*", "allow");
+    t.rule("email://domain/bank.example", "deny");
+    expect(await t.read()).toMatchObject({ pending: null });
+  });
+
+  it("a forward when Warden cannot read an entry of the log that names it", async () => {
+    const { t, mailbox } = await world();
+    const made = await t.create({ forwardMessageId: "msg1" });
+    t.show(made); t.mcp();
+    mailbox.push(original());
+    t.db.prepare("INSERT INTO audit (seq, ts, entry, prev_hash, hash) VALUES (9999, ?, ?, '', '')").run(NOW.toISOString(), `{"draft_id":"${made.draft_id}"`);
+    await heldBack(t);
+  });
 
   it("a draft with the same ID in another account", async () => {
     const { t } = await world();
@@ -311,5 +379,29 @@ describe("createdAlone", () => {
     const db = tempDb();
     entries.forEach((entry, i) => db.prepare("INSERT INTO audit (seq, ts, entry, prev_hash, hash) VALUES (?, ?, ?, '', '')").run(i + 1, NOW.toISOString(), typeof entry === "string" ? entry : JSON.stringify(entry)));
     expect(createdAlone(db, ACCOUNT, "d1", "t1")).toBe(expected);
+  });
+});
+
+describe("recordedOriginals", () => {
+  const forward = { source: "gmail", args: { account: "work", draft_id: "d1", thread_id: "t1", forward_message_id: "m1", written: true } };
+  const entry = (args: Record<string, unknown>) => ({ source: "gmail", args });
+  it.each<[string, unknown[], string[] | null]>([
+    ["no entry", [], []],
+    ["a new email", [entry({ draft_id: "d1", thread_id: "t1" })], []],
+    ["a forward", [forward], ["m1"]],
+    ["a reply without a known result", [entry({ draft_id: "d1", reply_to_message_id: "m1" })], ["m1"]],
+    ["a forward of another draft in the thread", [entry({ draft_id: "d2", thread_id: "t1", forward_message_id: "m1" })], ["m1"]],
+    ["another draft in another thread", [entry({ draft_id: "d2", thread_id: "t2", forward_message_id: "m1" })], []],
+    ["an original that Warden sent as a forward", [forward, entry({ draft_id: "d0", thread_id: "t0", forward_message_id: "m0" }), entry({ draft_id: "d0", message_id: "m1" })], ["m1", "m0"]],
+    ["an original that is not readable", [entry({ draft_id: "d1", forward_message_id: null })], null],
+    ["an earlier original that is not readable", [forward, entry({ draft_id: "d0", forward_message_id: "" }), entry({ draft_id: "d0", message_id: "m1" })], null],
+    ["an entry of the draft that is not readable", ['{"draft_id":"d1"'], null],
+    ["an entry of the thread that is not readable", ['{"thread_id":"t1"'], null],
+    ["an entry of an original that is not readable", [forward, '{"message_id":"m1","draft_id":"d0"'], null],
+    ["an entry of another draft that is not readable", [forward, '{"draft_id":"d7"'], ["m1"]],
+  ])("%s", (_name, entries, expected) => {
+    const db = tempDb();
+    entries.forEach((each, i) => db.prepare("INSERT INTO audit (seq, ts, entry, prev_hash, hash) VALUES (?, ?, ?, '', '')").run(i + 1, NOW.toISOString(), typeof each === "string" ? each : JSON.stringify(each)));
+    expect(recordedOriginals(db, "d1", "t1")).toEqual(expected);
   });
 });

@@ -74,7 +74,8 @@ export interface GmailAdapter {
   readonly path: "mcp" | "api";
   /** false: labelIds can miss SPAM, so the source tags spam with spamThreadIds(). */
   readonly marksSpam: boolean;
-  search(q: string, opts: { pageToken?: string; pageSize: number }): Promise<{ threads: ThreadMeta[]; next: string | null }>;
+  /** `draftQuery`: another query for the list of drafts. Only the MCP path has a separate list. Absent: `q`. */
+  search(q: string, opts: { pageToken?: string; pageSize: number; draftQuery?: string }): Promise<{ threads: ThreadMeta[]; next: string | null }>;
   threadOf(messageId: string): Promise<string | null>;
   thread(id: string): Promise<ThreadMeta | null>;
   body(messageId: string): Promise<MessageBody | null>;

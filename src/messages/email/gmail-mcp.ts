@@ -54,6 +54,13 @@ function draftMeta(d: McpMessage): MessageMeta {
   const bcc = bccField(d.bccRecipients ?? []);
   return { ...meta, labelIds: [...new Set([...meta.labelIds, "DRAFT"])], ...(bcc !== undefined ? { bcc } : {}), ...(d.messageId ? { draftMessageId: d.messageId } : {}) };
 }
+/** The content of an email or a draft, from an answer with the format FULL_CONTENT. */
+function bodyOf(messageId: string, response: unknown): MessageBody {
+  const m = parse(messageSchema, response);
+  if (m.id !== (messageId.startsWith("d-") ? messageId.slice(2) : messageId)) throw new SourceUnavailableError("Gmail MCP returned another message.");
+  return { id: messageId, subject: m.subject ?? "", text: m.plaintextBody ?? "", html: m.htmlBody || null,
+    attachments: (m.attachments ?? []).map((a) => ({ name: a.filename ?? "attachment", type: a.mimeType ?? "application/octet-stream", size: null })) };
+}
 const sameAddresses = (a: Addr[], b: Addr[]): boolean => JSON.stringify([...new Set(a.map((x) => x.address))].sort()) === JSON.stringify([...new Set(b.map((x) => x.address))].sort());
 /**
  * The check of the original email on the MCP path of self-hosted Warden. Warden Cloud uses GmailMcpAdapter.origins().
@@ -106,7 +113,7 @@ export class GmailMcpAdapter implements GmailAdapter {
     }
   }
 
-  async search(q: string, opts: { pageToken?: string; pageSize: number }): Promise<{ threads: ThreadMeta[]; next: string | null }> {
+  async search(q: string, opts: { pageToken?: string; pageSize: number; draftQuery?: string }): Promise<{ threads: ThreadMeta[]; next: string | null }> {
     let cursor = { t: "" as string | null, d: "" as string | null };
     if (opts.pageToken) {
       try { cursor = parse(cursorSchema, JSON.parse(Buffer.from(opts.pageToken, "base64url").toString())); }
@@ -125,7 +132,7 @@ export class GmailMcpAdapter implements GmailAdapter {
     }
     const remaining = size - threads.length;
     if (cursor.d !== null && remaining > 0) {
-      const response = await this.call("list_drafts", { query: q, pageSize: remaining, view: "DRAFT_VIEW_METADATA_ONLY",
+      const response = await this.call("list_drafts", { query: opts.draftQuery ?? q, pageSize: remaining, view: "DRAFT_VIEW_METADATA_ONLY",
         ...(cursor.d ? { pageToken: cursor.d } : {}) });
       const r = parse(z.object({ drafts: z.array(messageSchema).optional(), nextPageToken: z.string().optional() }), response);
       if ((r.drafts?.length ?? 0) > remaining) throw new SourceUnavailableError("Gmail exceeded the requested page size.");
@@ -158,7 +165,7 @@ export class GmailMcpAdapter implements GmailAdapter {
    * search() uses the operator `rfc822msgid:` that Google documents for search_threads. Nobody checked it with a live Gmail account yet.
    */
   origins(): DraftOriginSource {
-    const read = async (name: "get_draft" | "get_thread" | "search_threads", args: Record<string, unknown>, units: number, spend: Spend) =>
+    const read = async (name: "get_draft" | "get_message" | "get_thread" | "search_threads", args: Record<string, unknown>, units: number, spend: Spend) =>
       this.call(name, args, true, { open: () => spend(units, true), send: () => spend(units) });
     /** INVALID_ARGUMENT: a retry gives the same answer. Each other error can be temporary. */
     const refused = (error: unknown) => error instanceof SourceUnavailableError && error.cause instanceof UpstreamToolRefusedError;
@@ -189,6 +196,17 @@ export class GmailMcpAdapter implements GmailAdapter {
         const headers = same && found.data.raw && !draft.listsFiles ? rawReplyHeaders(found.data.raw) : "malformed";
         if (typeof headers === "string") throw new OriginUnresolvedError();
         return headers;
+      },
+      message: async (id, spend) => {
+        const response = await read("get_message", { messageId: id, messageFormat: "METADATA_ONLY" }, MCP_UNITS.message, spend);
+        if (response === null) return null;
+        const found = parse(messageSchema, response);
+        if (found.id !== id) throw new SourceUnavailableError("Gmail MCP returned another message.");
+        return originalMeta(found);
+      },
+      content: async (draft, spend) => {
+        const response = await read("get_draft", { draftId: draft.id.slice(2), messageFormat: "FULL_CONTENT" }, MCP_UNITS.draft, spend);
+        return response === null ? null : bodyOf(draft.id, response);
       },
       thread: async (threadId, spend) => {
         const response = await read("get_thread", { threadId, messageFormat: "METADATA_ONLY" }, MCP_UNITS.thread, spend);
@@ -237,11 +255,7 @@ export class GmailMcpAdapter implements GmailAdapter {
     const response = messageId.startsWith("d-")
       ? await this.call("get_draft", { draftId: messageId.slice(2), messageFormat: "FULL_CONTENT" }, true)
       : await this.call("get_message", { messageId, messageFormat: "FULL_CONTENT" }, true);
-    if (response === null) return null;
-    const m = parse(messageSchema, response);
-    if (m.id !== (messageId.startsWith("d-") ? messageId.slice(2) : messageId)) throw new SourceUnavailableError("Gmail MCP returned another message.");
-    return { id: messageId, subject: m.subject ?? "", text: m.plaintextBody ?? "", html: m.htmlBody || null,
-      attachments: (m.attachments ?? []).map((a) => ({ name: a.filename ?? "attachment", type: a.mimeType ?? "application/octet-stream", size: null })) };
+    return response === null ? null : bodyOf(messageId, response);
   }
 
   async spamThreadIds(q: string, maxPages: number): Promise<Set<string>> {

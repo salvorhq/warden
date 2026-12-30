@@ -134,6 +134,27 @@ export function messageOrigins(db: SqlDatabase, messageId: string, threadId: str
   return chain(find, [...recordedFor(find, messageId), ...(threadId === null ? [] : recordedIn(find, threadId))]);
 }
 
+/**
+ * The original messages that the audit log records for a draft of Warden Cloud whose origin the draft itself does not show (HAR-130): of the draft,
+ * and of each forward in its thread, with each earlier original. []: the log records none, so the origin is unknown.
+ * null: an entry that names one of them is not readable, so nobody knows if there are more.
+ */
+export function recordedOriginals(db: SqlDatabase, draftId: string, threadId: string): string[] | null {
+  const rows = statement(db, "SELECT entry FROM audit WHERE instr(entry, '\"draft_id\"') > 0 OR instr(entry, '\"reply_to_message_id\"') > 0 OR instr(entry, '\"forward_message_id\"') > 0 OR instr(entry, ?) > 0 OR instr(entry, ?) > 0")
+    .all(JSON.stringify(draftId), JSON.stringify(threadId)) as Array<{ entry: string }>;
+  const entries = argsOf(rows);
+  const find: Find = () => entries;
+  const origins = chain(find, [...recorded(find, draftId), ...recordedIn(find, threadId)]);
+  // An original that Warden sent from a draft: the entries of that draft count too.
+  const names = new Set([draftId, threadId, ...origins]);
+  for (const args of entries) if (typeof args.message_id === "string" && origins.includes(args.message_id) && typeof args.draft_id === "string") names.add(args.draft_id);
+  const named = (args: Args) => [args.draft_id, args.message_id, args.thread_id].some((id) => typeof id === "string" && names.has(id));
+  const bad = (value: unknown) => typeof value !== "string" || !value;
+  if (entries.some((args) => named(args) && ["reply_to_message_id", "forward_message_id"].some((key) => key in args && bad(args[key])))) return null;
+  const readable = (entry: string) => { try { JSON.parse(entry); return true; } catch { return false; } };
+  return rows.some(({ entry }) => !readable(entry) && [...names].some((id) => entry.includes(JSON.stringify(id)))) ? null : origins;
+}
+
 /** True when Warden saved this draft of this account as a forward. A draft keeps its ID, so an update does not change the answer. */
 export const isForward = (db: SqlDatabase, accountId: string, draftId: string): boolean => entriesIn(db)(draftId).some((args) =>
   args.written === true && args.account === accountId && args.draft_id === draftId && typeof args.forward_message_id === "string");

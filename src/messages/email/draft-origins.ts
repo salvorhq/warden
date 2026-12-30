@@ -1,7 +1,7 @@
 import { MAX_MATCHES } from "../../gmail/api.js";
 import { exactMessageIds, messageIds } from "../../gmail/mime.js";
 import { SourceUnavailableError } from "../types.js";
-import { mayBeDraft, type Addr, type MessageMeta, type OriginHeaders } from "./adapter.js";
+import { mayBeDraft, type Addr, type MessageBody, type MessageMeta, type OriginHeaders } from "./adapter.js";
 import type { ReplyHeaders } from "./raw-draft.js";
 
 /**
@@ -41,12 +41,24 @@ export interface DraftOriginSource {
    * not as a reply or a forward. It counts only when Google gives no RAW. It reads no email and uses no units. Absent: nothing proves it.
    */
   createdAlone?(draft: MessageMeta): boolean;
+  /**
+   * Only next to replyHeaders(). The original emails that the audit log of this owner records for this draft. []: it records none.
+   * null: Warden cannot read the log. It uses no units.
+   */
+  recordedOriginals?(draft: MessageMeta): string[] | null;
+  /** Only next to replyHeaders(). One email that is not a draft, by its ID. null: Google does not have it. */
+  message?(id: string, spend: Spend): Promise<MessageMeta | null>;
+  /** Only next to replyHeaders(). The content of a draft, for the proof of an approval. null: Google does not have it. */
+  content?(draft: MessageMeta, spend: Spend): Promise<MessageBody | null>;
 }
 
 /** The quota units of Google for one request (developers.google.com/workspace/gmail/api/reference/quota). */
 export const UNITS = { list: 5, message: 20, thread: 40 } as const;
-/** The query cost of Google for one MCP call (developers.google.com/workspace/gmail/api/guides/quotas). */
-export const MCP_UNITS = { draft: 45, thread: 110, search: 700 } as const;
+/**
+ * The query cost of Google for one MCP call (developers.google.com/workspace/gmail/api/guides/quotas). `message`: nobody confirmed the cost of
+ * get_message for this check, so it counts as much as a whole thread.
+ */
+export const MCP_UNITS = { draft: 45, message: 110, thread: 110, search: 700 } as const;
 /** The most units of one agent call, and the most for its search for a name. Each path has its own budget, so one path never uses the units of the other. */
 export const CALL_UNITS = { api: 500, mcp: 3000 } as const;
 export const NAME_SEARCH_UNITS = { api: 250, mcp: 1500 } as const;
@@ -103,9 +115,12 @@ export interface DraftCheck {
   nameless: boolean;
   /**
    * Only in Warden Cloud: this draft, when Google gives no complete RAW of it and the audit log does not prove that it is a new email. So nobody
-   * knows if it is a reply or a forward. The people of its thread are in `originals`. Only an approval that says this releases it (EmailFlow).
+   * knows if it is a reply or a forward. The people of its thread are in `originals`, also of the other drafts that this call knows, and of each
+   * original that the audit log records. Only an approval that says this releases it (EmailFlow).
    */
   unverified: MessageMeta | null;
+  /** The other drafts of its thread that the caller gave to this check. */
+  siblings: ReadonlySet<string>;
   stop: CheckStop | null;
   error: unknown;
 }
@@ -197,9 +212,45 @@ export class DraftOrigins {
     return (list.threads.get(m.threadId) ?? []).some((id) => !near.some((each) => each.id === id)) ? "possible" : "normal";
   }
 
-  /** `thread`: every message of the thread of `meta` that this call already has, also the ones that Warden cannot deliver. */
-  async check(account: Owner, meta: MessageMeta, thread: readonly MessageMeta[]): Promise<DraftCheck> {
-    const result: DraftCheck = { draft: true, own: [], originals: [], unknown: false, nameless: false, unverified: null, stop: null, error: undefined };
+  /** The metadata of a draft of the MCP path in Warden Cloud, one time for the call. */
+  private draftOf(account: Owner, source: DraftOriginSource, draft: MessageMeta): Promise<MessageMeta | null> {
+    return this.once(`draft ${account.id} ${draft.id}`, () => source.headers(draft, this.spendOf(source)));
+  }
+
+  /** The content of an unverified draft. It uses the units of the call, as each other lookup. */
+  async content(account: Owner, draft: MessageMeta): Promise<MessageBody | null> {
+    const source = this.sourceFor(account.id);
+    if (!source?.content) throw new OriginUnresolvedError();
+    return this.once(`content ${account.id} ${draft.id}`, () => source.content!(draft, this.spendOf(source)));
+  }
+
+  /**
+   * For an unverified draft: the people of each other draft that this call knows in its thread, because get_thread leaves drafts out. The list of
+   * drafts and get_draft can give different people, so both count. Then the people of each original that the audit log records.
+   */
+  private async knownPeople(account: Owner, source: DraftOriginSource, draft: MessageMeta, siblings: readonly MessageMeta[], result: DraftCheck): Promise<void> {
+    for (const other of siblings) {
+      const read = await this.draftOf(account, source, other);
+      for (const m of [other, read]) {
+        if (!m?.participantsValid || m.bcc === null) throw new OriginUnresolvedError();
+        result.originals.push([m.from, ...m.to, ...m.cc, ...(m.bcc ?? [])].filter((a): a is Addr => a !== null));
+      }
+    }
+    const recorded = source.recordedOriginals ? source.recordedOriginals(draft) : [];
+    if (!recorded) throw new OriginUnresolvedError();
+    for (const id of recorded) {
+      const original = source.message ? await this.once(`message ${account.id} ${id}`, () => source.message!(id, this.spendOf(source))) : null;
+      if (!original?.origin?.people || original.labelIds.includes("DRAFT")) throw new OriginUnresolvedError();
+      result.originals.push(original.origin.people);
+    }
+  }
+
+  /**
+   * `thread`: every message of the thread of `meta` that this call already has, also the ones that Warden cannot deliver.
+   * `siblings`: the other drafts of the thread that this call knows from the list of drafts. Only the check of an unverified draft uses them.
+   */
+  async check(account: Owner, meta: MessageMeta, thread: readonly MessageMeta[], siblings: readonly MessageMeta[] = []): Promise<DraftCheck> {
+    const result: DraftCheck = { draft: true, own: [], originals: [], unknown: false, nameless: false, unverified: null, siblings: new Set(siblings.map((m) => m.id)), stop: null, error: undefined };
     const source = this.sourceFor(account.id);
     if (await this.kindOf(account, source, meta, thread) === "normal") return { ...result, draft: false };
     try {
@@ -209,7 +260,7 @@ export class DraftOrigins {
       let draft = meta;
       let unverified = false;
       if (!meta.origin) {
-        const read = await source.headers(meta, spend);
+        const read = await (source.replyHeaders ? this.draftOf(account, source, meta) : source.headers(meta, spend));
         if (!read?.origin || !read.participantsValid) throw new OriginUnresolvedError();
         // No RAW of this draft can release it. So without the proof in the audit log, only the owner can.
         unverified = read.listsFiles === true && !source.createdAlone?.(read);
@@ -225,7 +276,8 @@ export class DraftOrigins {
         const others = given.filter((m) => !m.labelIds.includes("DRAFT") && !isItself(m, draft));
         // The reply headers can name an email outside the thread. Without them, the thread alone never releases the draft.
         // Without a RAW, only the audit log can say that the draft has none. Each other email of the thread still counts.
-        const reply = unverified ? NO_LINKS : await source.replyHeaders(draft, spend).catch((error: unknown): ReplyHeaders => {
+        const named = draft;
+        const reply = unverified ? NO_LINKS : await this.once(`raw ${account.id} ${draft.id}`, () => source.replyHeaders!(named, spend)).catch((error: unknown): ReplyHeaders => {
           if (!(error instanceof RawUnavailableError || error instanceof RawListsFilesError)) throw error;
           const alone = source.createdAlone?.(draft) === true;
           if (alone && error instanceof RawListsFilesError) throw error;
@@ -238,6 +290,7 @@ export class DraftOrigins {
           if (!m.origin?.draftPeople) throw new OriginUnresolvedError();
           result.originals.push(m.origin.draftPeople);
         }
+        if (unverified) await this.knownPeople(account, source, draft, siblings, result);
         if (draft.origin) draft = { ...draft, origin: { ...draft.origin, ...reply } };
         threads.set(draft.threadId, [...others, draft]);
       }

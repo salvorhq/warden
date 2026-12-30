@@ -40,10 +40,16 @@ async function world(messages: FixtureMessage[], opts: FakeOptions = {}) {
   const clock = { now: NOW };
   const ports = { ...hostedPorts(new Tokens(new Map([["work", ALL_SCOPES]]), new Map([["work", "g1"]]))), clock: clockFrom(() => clock.now) };
   ports.config.email.google.gmail_mcp = fake.mcpUrl; ports.config.email.google.gmail_api = fake.restBase;
-  const network: { fault: Fault | null; urls: Set<string> } = { fault: null, urls: new Set() };
+  const network: { fault: Fault | null; limited: ((tool: string, args: Record<string, string>) => boolean) | null; urls: Set<string>; sent: Array<{ tool: string; format: string | undefined; draft: string | undefined }> } =
+    { fault: null, limited: null, urls: new Set(), sent: [] };
   const googleFetch: typeof fetch = async (input, init) => {
     network.urls.add(String(input instanceof Request ? input.url : input));
     const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+    if (body?.method === "tools/call") {
+      const { name, arguments: args } = body.params;
+      network.sent.push({ tool: name, format: args.messageFormat, draft: args.draftId });
+      if (network.limited?.(name, args)) return new Response("", { status: 429, headers: { "retry-after": "0" } });
+    }
     const result = body?.method === "tools/call" ? network.fault?.(body.params.name, body.params.arguments) : undefined;
     return result ? Response.json({ jsonrpc: "2.0", id: body.id, result }) : real(input, init);
   };
@@ -357,11 +363,115 @@ describe("the question and the records", () => {
     expect(JSON.stringify(r)).toHaveLength(size);
   });
 
-  it("the check stays in the limit of 3,000 units", async () => {
-    // Each draft costs 200 units: two times get_draft and one time get_thread.
-    const w = await world(Array.from({ length: 16 }, (_, i) => draft({ id: `m${i}`, draftId: `dr${i}`, threadId: `t-${i}` })));
+  /** The units of the requests for the checks. */
+  const cost = (w: World) => w.network.sent.reduce((sum, { tool }) => sum + ({ get_draft: 45, get_thread: 110, get_message: 110 }[tool] ?? 0), 0);
+  const many = (n: number) => Array.from({ length: n }, (_, i) => draft({ id: `m${i}`, draftId: `dr${i}`, threadId: `t-${i}`, date: `2026-12-14T09:${String(i).padStart(2, "0")}:00Z` }));
+  const isProof = (tool: string, args: Record<string, string>) => tool === "get_draft" && args.messageFormat === "FULL_CONTENT";
+
+  it("the check and the read for the hash stay in the limit of 3,000 units", async () => {
+    // Each draft costs 245 units: three times get_draft and one time get_thread.
+    const w = await world(many(16));
     const r = await w.read({ limit: 50 });
-    expect(w.app.owner.show(idOf(r)).question).toContain("these 15 drafts");
+    expect(w.app.owner.show(idOf(r)).question).toContain("these 12 drafts");
     expect(r.message).toBe(NOTE);
+    // 12 drafts, and the first read of the next one.
+    expect(cost(w)).toBe(12 * 245 + 45);
+    expect(w.network.sent.filter((each) => each.format === "FULL_CONTENT")).toHaveLength(12);
+  });
+
+  it("a retry of the read for the hash counts too", async () => {
+    const w = await world(many(16));
+    let failed = 0;
+    // The retry of draft number 11 fits. After the first try of draft number 12, 15 units are left, so its retry does not fit.
+    w.network.limited = (tool, args) => isProof(tool, args) && ["dr4", "dr5"].includes(args.draftId!) && failed < 2 && w.network.sent.filter((each) => each.draft === args.draftId && each.format === "FULL_CONTENT").length === 1 && ++failed > 0;
+    const r = await w.read({ limit: 50 });
+    expect(failed).toBe(2);
+    expect(w.app.owner.show(idOf(r)).question).toContain("these 11 drafts");
+    expect(cost(w)).toBe(12 * 245 + 45);
+    expect(r.message).toBe(NOTE);
+  });
+
+  it("a search for a name uses at most 1,500 units, with the read for the hash", async () => {
+    const w = await world(many(9));
+    // The name finds two people, so there is no read of the answer after this search.
+    w.mailbox.push(mail("kim2", { from: "kim@other.example", threadId: "t-kim2" }));
+    const r = await w.app.emailMessages.read(w.ctx(), { chat: "kim", ...P });
+    expect(r.status).toBe("clarify");
+    expect(cost(w)).toBe(6 * 245);
+    expect(w.app.owner.show(idOf(r)).question).toContain("these 6 drafts");
+  });
+});
+
+describe("other drafts of the same thread, when get_thread leaves drafts out as Google documents", () => {
+  const LAWYER = "counsel@law.example";
+  const other = (over: Partial<FixtureMessage> = {}) => draft({ id: "m2", draftId: "dr2", subject: "Second", date: "2026-12-14T08:30:00Z", to: ["ok@fine.example"], ...over });
+  const people: Array<[string, Partial<FixtureMessage>]> = [["To", { to: [LAWYER] }], ["Cc", { cc: [LAWYER] }], ["Bcc", { headers: { Bcc: LAWYER } }]];
+
+  it.each(people.flatMap(([name, over]) => [[name, "older", over], [name, "newer", { ...over, date: "2026-12-14T09:30:00Z" }]] as Array<[string, string, Partial<FixtureMessage>]>))(
+    "a denied person in %s of the %s one blocks the draft, before and after an approval", async (_name, _age, over) => {
+      const w = await world([draft(), other(over)]);
+      const r = await w.read();
+      expect(w.app.owner.show(idOf(r)).question).toContain("these 2 drafts");
+      w.rule(`email://addr/${LAWYER}`, "deny");
+      expect(await w.answered(r)).toMatchObject({ chats: [], pending: null });
+      heldBack(await w.read(), null);
+      expect(w.fake.api.calls).toEqual([]);
+    });
+
+  it("the list of drafts does not leave out a denied person, and the search for email does", async () => {
+    const w = await world([draft(), other({ to: [LAWYER] })]);
+    const queries: Record<string, string> = {};
+    w.network.fault = (tool, args) => { if (args.query !== undefined) queries[tool] ??= args.query; return undefined; };
+    w.rule(`email://addr/${LAWYER}`, "deny");
+    await w.read();
+    expect(queries.search_threads).toContain(`-to:${LAWYER}`);
+    expect(queries.list_drafts).not.toContain(LAWYER);
+  });
+
+  it("the Bcc counts when only get_draft gives it", async () => {
+    const w = await world([draft(), other({ headers: { Bcc: LAWYER } })]);
+    w.network.fault = (tool) => tool === "list_drafts" ? { content: [], structuredContent: { drafts: [
+      { id: "dr1", threadId: "t-draft", toRecipients: [KIM], date: "2026-12-14T09:00:00Z" }, { id: "dr2", threadId: "t-draft", toRecipients: ["ok@fine.example"], date: "2026-12-14T08:30:00Z" }] } } : undefined;
+    w.rule(`email://addr/${LAWYER}`, "deny");
+    heldBack(await w.read(), null);
+  });
+
+  it("a denied person in a draft of another thread blocks only that draft", async () => {
+    const w = await world([draft(), other({ threadId: "t-2", to: [LAWYER] })]);
+    w.rule(`email://addr/${LAWYER}`, "deny");
+    const r = await w.read();
+    asks(w, r);
+    expect(subjects(await w.answered(r))).toEqual(["Draft secret title"]);
+  });
+
+  it("a draft that comes into the thread after the question counts too", async () => {
+    const w = await world([draft()]);
+    w.rule(`email://addr/${LAWYER}`, "deny");
+    const r = await w.read();
+    asks(w, r);
+    w.mailbox.push(other({ to: [LAWYER] }));
+    expect(await w.answered(r)).toMatchObject({ chats: [], pending: null });
+  });
+
+  it("two drafts of a thread that the rules allow go out together", async () => {
+    const w = await world([draft(), other()]);
+    const r = await w.read();
+    expect(w.app.owner.show(idOf(r)).question).toContain("these 2 drafts");
+    // Each lookup runs one time: get_thread, and for each draft its metadata, its RAW and its content.
+    expect(w.network.sent.filter((each) => each.tool === "get_thread")).toHaveLength(1);
+    expect(w.network.sent.filter((each) => each.tool === "get_draft")).toHaveLength(6);
+    expect(subjects(await w.answered(r))).toEqual(["Draft secret title", "Second"]);
+  });
+
+  it.each<[string, Record<string, unknown>]>([
+    ["Google does not find it", { isError: true, content: [], structuredContent: { error: { code: 404, status: "NOT_FOUND" } } }],
+    ["Warden cannot read its people", { content: [], structuredContent: { id: "dr2", date: "2026-12-14T08:30:00Z", toRecipients: ["nobody"] } }],
+    ["Warden cannot read its Bcc", { content: [], structuredContent: { id: "dr2", date: "2026-12-14T08:30:00Z", bccRecipients: ["nobody"] } }],
+    ["Google fails for it", { isError: true, content: [], structuredContent: { error: { code: 503, status: "UNAVAILABLE" } } }],
+  ])("the draft stays back when %s", async (_name, answer) => {
+    const w = await world([draft(), other()]);
+    w.network.fault = (tool, args) => tool === "get_draft" && args.draftId === "dr2" ? answer : undefined;
+    const r = await w.read();
+    expect(r).toMatchObject({ chats: [], pending: null });
   });
 });

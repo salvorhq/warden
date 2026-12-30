@@ -20,7 +20,7 @@ import { CATEGORIES, HOSTED_OPERATION_FORMAT, IS_DRAFT, MAX_CANDIDATES, MESSAGE_
 import type { EmailAccountRow } from "./accounts.js";
 import { folderOf, mayBeDraft, withoutBcc, type Addr, type MessageBody, type MessageMeta, type ReadBudget, type SnapshotPart } from "./adapter.js";
 import { bodyText } from "./body.js";
-import { DraftOrigins, type DraftCheck } from "./draft-origins.js";
+import { DraftOrigins, OriginUnresolvedError, OverBudgetError, type DraftCheck } from "./draft-origins.js";
 import type { EmailPolicy } from "./policy.js";
 import { buildGmailQuery } from "./query.js";
 import { AccountFailure, type EmailSource } from "./source.js";
@@ -130,6 +130,11 @@ interface Frame {
   asks: Set<string>;
   /** Every message of each thread that this call read, by account and thread ID, also the ones that Warden cannot deliver. */
   threads: Map<string, readonly MessageMeta[]>;
+  /**
+   * The MCP path: each draft that this call got, by account and thread ID, then by its ID. The list of drafts gives each draft alone, so `threads`
+   * keeps only one draft of a thread.
+   */
+  threadDrafts: Map<string, Map<string, MessageMeta>>;
   resolvedAddress?: string; queries: Record<string, string[]>;
   /** Hosted: the bytes that the issuance reads of this call may still read (ISSUANCE_READ_FACTOR). */
   readBudget?: ReadBudget;
@@ -210,7 +215,7 @@ export class EmailFlow {
     let frame: Frame | undefined;
     const of = (call: Call): Frame => frame ??= { call, ctx: call.ctx, entry: call.entry, purposeFit: null, direct: false, preparedApproval: false, started: false,
       checkedAccounts: [], answers: Object.create(null), accounts: new Map(), metadataSuccess: new Set(), lookupSuccess: new Set(), unreadFailures: new Set(),
-      failed: new Map(), prepared: [], candidates: [], nameResult: "none", queries: {}, checks: new Map(), drafts: new Map(), asks: new Set(), threads: new Map(),
+      failed: new Map(), prepared: [], candidates: [], nameResult: "none", queries: {}, checks: new Map(), drafts: new Map(), asks: new Set(), threads: new Map(), threadDrafts: new Map(),
       origins: new DraftOrigins((id) => { const account = this.deps.source.accountsInScope([id])[0]; return account ? this.deps.source.origins(account) : null; }, () => this.deps.source.owners()) };
     return this.deps.lifecycle.run(ctx, this.connector, opening, { work: (call) => work(of(call)), failure: (call) => this.failed(of(call)), unavailable: () => this.empty() });
   }
@@ -407,17 +412,27 @@ export class EmailFlow {
     if (!(error instanceof AccountFailure)) throw error;
     const failures = frame.failed.get(account) ?? new Set<string>(); failures.add(error.kind); frame.failed.set(account, failures);
   }
+  /**
+   * Warden Cloud, the MCP path: the list of drafts must also give a draft that a Deny rule blocks, because it can block another draft of its
+   * thread. So its query does not leave out the denied people. The rules still decide each draft after the search.
+   */
+  private draftQuery(frame: Frame, account: EmailAccountRow, name?: string): { draftQuery?: string } {
+    return this.deps.hosted && account.path === "mcp" ? { draftQuery: this.buildQuery(frame, account.id, name, false) } : {};
+  }
   private query(frame: Frame, account: string, name?: string): string {
+    const q = this.buildQuery(frame, account, name, true);
+    (frame.queries[account] ??= []).push(q); return q;
+  }
+  private buildQuery(frame: Frame, account: string, name: string | undefined, exclude: boolean): string {
     const op = frame.op!; const q = op.query;
     const selector = name ? { kind: "name" as const, name } : frame.resolvedAddress ? { kind: "addr" as const, address: frame.resolvedAddress } :
       op.selector ? parseSelector(op.selector) : null;
-    const wrapped = buildGmailQuery({ query: !name && q.op === "search" ? q.query : null, selector,
+    return buildGmailQuery({ query: !name && q.op === "search" ? q.query : null, selector,
       from: !name && q.op === "search" ? q.from : null, since: name ? null : q.since,
       until: !name && q.op !== "digest" ? q.until : null, categories: name ? null : q.categories,
       inboxOnly: !name && q.op === "digest" && !q.include_archived,
-      excludes: this.deps.policy.deniedTargets(frame.ctx.agent.id, op.op, account).filter((target) =>
-        ![...this.deps.source.owners()].some((owner) => target.includes("@") ? owner === target : domainOf(owner) === target)), maxExcludes: this.deps.config.email.max_query_excludes });
-    (frame.queries[account] ??= []).push(wrapped.q); return wrapped.q;
+      excludes: !exclude ? [] : this.deps.policy.deniedTargets(frame.ctx.agent.id, op.op, account).filter((target) =>
+        ![...this.deps.source.owners()].some((owner) => target.includes("@") ? owner === target : domainOf(owner) === target)), maxExcludes: this.deps.config.email.max_query_excludes }).q;
   }
   /** The rules for these people alone. */
   private peopleDecision(frame: Frame, account: string, participants: string[]) {
@@ -454,20 +469,31 @@ export class EmailFlow {
   }
   /** Keeps the whole threads of an answer for the check of their drafts. */
   private keepThreads(frame: Frame, account: string, threads: ReadonlyArray<{ id: string; messages: readonly MessageMeta[] }>): void {
-    for (const thread of threads) frame.threads.set(messageKey(account, thread.id), thread.messages);
+    for (const thread of threads) {
+      frame.threads.set(messageKey(account, thread.id), thread.messages);
+      for (const m of thread.messages) {
+        if (!m.id.startsWith("d-")) continue;
+        const key = messageKey(account, m.threadId);
+        const drafts = frame.threadDrafts.get(key) ?? new Map<string, MessageMeta>();
+        frame.threadDrafts.set(key, drafts.set(m.id, m));
+      }
+    }
   }
   /**
    * Finds the original emails of a message that is or can be a draft. A draft that its own people hold back already needs no lookup.
-   * A draft over the budget gets another try, because a later part of the call can have units.
+   * A draft over the budget gets another try, because a later part of the call can have units. An unverified draft gets another check when the call
+   * knows one more draft of its thread by then. The lookups that ran already do not run again.
    */
   private async checkDraft(frame: Frame, account: EmailAccountRow, meta: MessageMeta): Promise<DraftCheck | undefined> {
     const known = this.checkOf(frame, account.id, meta);
-    if (!mayBeDraft(meta) || !meta.participantsValid || known && known.stop !== "over_budget") return known;
+    const siblings = [...frame.threadDrafts.get(messageKey(account.id, meta.threadId))?.values() ?? []].filter((m) => m.id !== meta.id);
+    const more = !!known?.unverified && siblings.some((m) => !known.siblings.has(m.id));
+    if (!mayBeDraft(meta) || !meta.participantsValid || known && known.stop !== "over_budget" && !more) return known;
     // Before the check, a message without labels has no type. Its Bcc can be the only person that a rule allows, so the check runs when the
     // rules could give it as a draft or as ordinary email. After the check, only the rules for its type count.
     const views = known || meta.labelIds.includes("DRAFT") ? [this.judged(frame, account.id, meta)] : [meta, withoutBcc(meta)];
     if (!views.some((view) => this.peopleDecision(frame, account.id, this.deps.source.participants(view)).verdict === "deliver")) return known;
-    const result = await frame.origins.check(account, meta, frame.threads.get(messageKey(account.id, meta.threadId)) ?? []);
+    const result = await frame.origins.check(account, meta, frame.threads.get(messageKey(account.id, meta.threadId)) ?? [], siblings);
     if (result.stop === "failed" && !(result.error instanceof AccountFailure)) {
       if (!(result.error instanceof SourceUnavailableError)) throw result.error;
       result.error = new AccountFailure(account.id, "transient", "upstream failure");
@@ -479,15 +505,18 @@ export class EmailFlow {
   /** Reads the content of an unverified draft, to bind a question to it or to compare it with an approval. No content, no question. */
   private async readUnverified(frame: Frame, account: EmailAccountRow, check: DraftCheck, draft: MessageMeta): Promise<void> {
     try {
-      const body = await this.deps.source.body(account, draft.id);
+      const body = await frame.origins.content(account, draft);
       if (!body) { check.stop = "unresolved"; return; }
       const asked = frame.op!.drafts?.find((one) => one.account === account.id && one.draft === draft.id);
       const approved = asked !== undefined && draftProof(asked.proof.split(".")[0]!, account.id, draft, body) === asked.proof;
       frame.drafts.set(messageKey(account.id, draft.id), { accountId: account.id, body, approved,
         bound: { account: account.id, draft: draft.id, proof: draftProof(proofSalt(), account.id, draft, body) } });
     } catch (error) {
-      if (!(error instanceof AccountFailure)) throw error;
-      check.stop = "failed"; check.error = error;
+      if (error instanceof OverBudgetError) check.stop = "over_budget";
+      else if (error instanceof OriginUnresolvedError) check.stop = "unresolved";
+      else if (error instanceof AccountFailure) check.stop = "failed";
+      else throw error;
+      check.error = error;
     }
   }
   /** True for an unverified draft that only the owner can release: no rule denies it, and this call has no approval for it. */
@@ -626,7 +655,7 @@ export class EmailFlow {
     const found = await accountStages(accounts, async (original) => {
       const account = this.currentAccounts(frame).find((a) => a.id === original.id); if (!account) return null;
       try {
-        const answer = await this.deps.source.collect(account, this.query(frame, account.id, name), { withSpam: false });
+        const answer = await this.deps.source.collect(account, this.query(frame, account.id, name), { withSpam: false, ...this.draftQuery(frame, account, name) });
         this.keepThreads(frame, account.id, answer.threads);
         return { account, messages: answer.messages };
       } catch (error) { this.fail(frame, account.id, error); return null; }
@@ -738,7 +767,7 @@ export class EmailFlow {
           }
           if (thread) spam = await this.deps.source.spamThreadIds(account, this.query(frame, account.id));
         } else {
-          const found = await this.deps.source.collect(account, this.query(frame, account.id), { withSpam: true });
+          const found = await this.deps.source.collect(account, this.query(frame, account.id), { withSpam: true, ...this.draftQuery(frame, account) });
           messages = found.messages; spam = found.spam;
           this.keepThreads(frame, account.id, found.threads);
         }

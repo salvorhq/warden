@@ -16,7 +16,7 @@ import { DrivePolicy } from "./drive/policy.js";
 import { GMAIL_WRITE_TOOLS, gmailAccess } from "./gmail/accounts.js";
 import { GmailWriteApi } from "./gmail/api.js";
 import { GmailFlow } from "./gmail/flow.js";
-import { createdAlone, currentOrigins, draftOrigins, isForward, messageOrigins, ownDraftHash, savedDraftHash } from "./gmail/origins.js";
+import { createdAlone, currentOrigins, draftOrigins, isForward, messageOrigins, ownDraftHash, recordedOriginals, savedDraftHash } from "./gmail/origins.js";
 import { GmailWritePolicy } from "./gmail/policy.js";
 import { FeedbackStore } from "./feedback.js";
 import { GMAIL_READONLY, grantedScopes } from "./google/oauth.js";
@@ -442,7 +442,8 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
     ownerAliases: () => config.email.owner_aliases, config: config.email,
     ...(profile.hosted ? { gmailScope, tokenFailure: (error: unknown) => tokenFailureOf(tokens, error), mcpOnly: true,
       // The database of this context only, so a tenant never reads the audit log of another one.
-      createdAlone: (account: EmailAccountRow, draftId: string, threadId: string) => createdAlone(db, account, draftId, threadId) } : {}) });
+      createdAlone: (account: EmailAccountRow, draftId: string, threadId: string) => createdAlone(db, account, draftId, threadId),
+      recordedOriginals: (draftId: string, threadId: string) => recordedOriginals(db, draftId, threadId) } : {}) });
   const emailPolicy = new EmailPolicy(rules, labels, config.thresholds.purpose_fit_min);
   // Hosted: requests and handles bind the connection ID of the token port (GoogleTokenInfo.generation, review round 1, M5).
   const connection = (id: string) => connectionOf(tokens, id);

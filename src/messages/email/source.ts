@@ -59,6 +59,11 @@ export class EmailSource {
      * (createdAlone in src/gmail/origins.ts). Absent: nothing proves it, so a draft without a RAW needs the owner.
      */
     createdAlone?: (account: EmailAccountRow, draftId: string, threadId: string) => boolean;
+    /**
+     * The hosted profile: the original emails that the audit log of this owner records for a draft (recordedOriginals in src/gmail/origins.ts).
+     * null: the log is not readable. Absent: there is no log.
+     */
+    recordedOriginals?: (draftId: string, threadId: string) => string[] | null;
   }) {}
 
   private usable(a: EmailAccountRow): boolean {
@@ -123,7 +128,8 @@ export class EmailSource {
     }
   }
 
-  async collect(account: EmailAccountRow, q: string, opts: { withSpam: boolean }): Promise<Collected> {
+  /** `draftQuery`: the query for the list of drafts of the MCP path, when it is another one. */
+  async collect(account: EmailAccountRow, q: string, opts: { withSpam: boolean; draftQuery?: string }): Promise<Collected> {
     return this.guard(account, async () => {
       const adapter = this.d.adapterFor(account);
       const messages: MessageMeta[] = [];
@@ -131,7 +137,7 @@ export class EmailSource {
       let threads = 0;
       let pageToken: string | undefined;
       for (let page = 0; page < this.d.config.max_pages && threads < this.d.config.max_threads; page++) {
-        const r = await adapter.search(q, { pageSize: Math.min(50, this.d.config.max_threads - threads), ...(pageToken ? { pageToken } : {}) });
+        const r = await adapter.search(q, { pageSize: Math.min(50, this.d.config.max_threads - threads), ...(opts.draftQuery === undefined ? {} : { draftQuery: opts.draftQuery }), ...(pageToken ? { pageToken } : {}) });
         threads += r.threads.length; all.push(...r.threads);
         for (const t of r.threads) messages.push(...t.messages.filter((m) => m.participantsValid));
         if (!r.next) break;
@@ -186,7 +192,7 @@ export class EmailSource {
       if ("ended" in answer) throw answer.ended;
       return answer.value;
     };
-    const { replyHeaders, search } = source;
+    const { replyHeaders, search, message, content } = source;
     if (replyHeaders) {
       // The guard can open a session for its check of the tools. So the units are checked before it too.
       const priced = async <T>(units: number, spend: Spend, work: () => Promise<T>): Promise<T> => { spend(units, true); return run(work); };
@@ -197,6 +203,12 @@ export class EmailSource {
           // A log that Warden cannot read proves nothing.
           try { return draft.id.startsWith("d-") && this.d.createdAlone?.(account, draft.id.slice(2), draft.threadId) === true; } catch { return false; }
         },
+        recordedOriginals: (draft) => {
+          // A log that Warden cannot read can record an original.
+          try { return this.d.recordedOriginals ? draft.id.startsWith("d-") ? this.d.recordedOriginals(draft.id.slice(2), draft.threadId) : null : []; } catch { return null; }
+        },
+        ...(message ? { message: (id, spend) => priced(MCP_UNITS.message, spend, () => message(id, spend)) } : {}),
+        ...(content ? { content: (draft, spend) => priced(MCP_UNITS.draft, spend, () => content(draft, spend)) } : {}),
         ...(search ? { search: (id, spend) => priced(MCP_UNITS.search, spend, () => search(id, spend)) } : {}),
         byMessageId: (id, spend) => run(() => source.byMessageId(id, spend)), drafts: (page, spend) => run(() => source.drafts(page, spend)) };
     }

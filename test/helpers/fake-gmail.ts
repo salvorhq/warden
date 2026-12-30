@@ -75,6 +75,8 @@ export async function startFakeGmail(opts: { failSpamLookup?: boolean; profileAd
   mcpDraft?: Record<string, unknown>;
   /** The `raw` field of get_draft with the format RAW. Google does not document its encoding. Default: base64url. "refused": Google refuses each draft. "missing": the answer has no such field. */
   raw?: "base64url" | "mime" | "refused" | "missing";
+  /** The Content-Type and the rest of the raw draft after it, in place of the ones of the fixture. */
+  rawContent?: string;
   /** The RFC 5322 Message-ID of each message in the answer of get_thread, as `messageId`. Google does not document such a field. */
   threadMessageIds?: boolean;
   /** Fields of the answer of get_thread. */
@@ -233,8 +235,10 @@ export async function startFakeGmail(opts: { failSpamLookup?: boolean; profileAd
     /** As Google documents it: only a draft with a simple body has RAW. Each other draft gives INVALID_ARGUMENT. */
     const rawOf = (m: FixtureMessage) => {
       if (opts.raw === "refused" || m.attachments?.length) return { isError: true, content: [{ type: "text" as const, text: "Invalid argument." }], structuredContent: { error: { code: 400, status: "INVALID_ARGUMENT" } } };
-      const type = m.html ? 'multipart/alternative; boundary="b"' : "text/plain; charset=UTF-8";
-      const mime = `${header(m).map((h) => `${h.name}: ${h.value}`).join("\r\n")}\r\nContent-Type: ${type}\r\n\r\n${m.html ? `--b\r\nContent-Type: text/plain\r\n\r\n${m.text}\r\n--b--` : m.text}\r\n`;
+      const content = opts.rawContent ?? (m.html
+        ? `multipart/alternative; boundary="000b1"\r\n\r\n--000b1\r\nContent-Type: text/plain; charset="UTF-8"\r\n\r\n${m.text}\r\n--000b1\r\nContent-Type: text/html; charset="UTF-8"\r\n\r\n${m.html}\r\n--000b1--\r\n`
+        : `text/plain; charset=UTF-8\r\n\r\n${m.text}\r\n`);
+      const mime = `${header(m).map((h) => `${h.name}: ${h.value}`).join("\r\n")}\r\nContent-Type: ${content}`;
       const body = { id: `dr-${m.id}`, ...(opts.raw === "missing" ? {} : { raw: opts.raw === "mime" ? mime : Buffer.from(mime).toString("base64url") }) };
       return { content: [{ type: "text" as const, text: JSON.stringify(body) }], structuredContent: body };
     };

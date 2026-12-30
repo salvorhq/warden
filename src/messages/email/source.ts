@@ -5,7 +5,7 @@ import { UpstreamError } from "../../upstream/mcp.js";
 import { SourceUnavailableError } from "../types.js";
 import type { EmailAccountRow, EmailAccountStore } from "./accounts.js";
 import { errorChain } from "./check.js";
-import { OriginUnresolvedError, OverBudgetError, type DraftOriginSource } from "./draft-origins.js";
+import { MCP_UNITS, OriginUnresolvedError, OverBudgetError, type DraftOriginSource, type Spend } from "./draft-origins.js";
 import { mcpOrigins } from "./gmail-mcp.js";
 import { GmailHttpError } from "../../gmail/api.js";
 import type { Addr, AttachmentBytes, AttachmentRef, GmailAdapter, MessageBody, MessageMeta, MessageSnapshot, PartReadOptions, SnapshotPart, ThreadMeta } from "./adapter.js";
@@ -181,9 +181,18 @@ export class EmailSource {
       if ("ended" in answer) throw answer.ended;
       return answer.value;
     };
+    const { replyHeaders, search } = source;
+    if (replyHeaders) {
+      // The guard can open a session for its check of the tools. So the units are checked before it too.
+      const priced = async <T>(units: number, spend: Spend, work: () => Promise<T>): Promise<T> => { spend(units, true); return run(work); };
+      return { headers: (draft, spend) => priced(MCP_UNITS.draft, spend, () => source.headers(draft, spend)),
+        replyHeaders: (draft, spend) => priced(MCP_UNITS.draft, spend, () => replyHeaders(draft, spend)),
+        thread: (id, spend) => priced(MCP_UNITS.thread, spend, () => source.thread(id, spend)),
+        ...(search ? { search: (ids, spend) => priced(MCP_UNITS.search, spend, () => search(ids, spend)) } : {}),
+        byMessageId: (id, spend) => run(() => source.byMessageId(id, spend)), drafts: (page, spend) => run(() => source.drafts(page, spend)) };
+    }
     return { headers: (draft, spend) => run(() => source.headers(draft, spend)), byMessageId: (id, spend) => run(() => source.byMessageId(id, spend)),
-      thread: (id, spend) => run(() => source.thread(id, spend)), drafts: (page, spend) => run(() => source.drafts(page, spend)),
-      ...(source.replyHeaders ? { replyHeaders: (draft, spend) => run(() => source.replyHeaders!(draft, spend)) } : {}) };
+      thread: (id, spend) => run(() => source.thread(id, spend)), drafts: (page, spend) => run(() => source.drafts(page, spend)) };
   }
 
   async threadOf(account: EmailAccountRow, messageId: string): Promise<string | null> {

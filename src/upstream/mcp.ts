@@ -69,8 +69,11 @@ export type VerifyTools = (current: Fingerprint) => Promise<void> | void;
  * result and read the pin before the tools are listed. An error reaches the caller unchanged, and nothing is sent.
  */
 export type StartToolCheck = () => VerifyTools;
-/** Runs right before each tools/call request, also before the one of a retry. An error reaches the caller unchanged, and the request is not sent. */
-export type BeforeSend = () => void;
+/**
+ * The checks of the caller for one tool call, also for each retry of it. `open` runs before a session opens, and `send` right before the
+ * tools/call request. An error reaches the caller unchanged, and nothing more is sent.
+ */
+export interface CallGuard { open(): void; send(): void }
 /**
  * The requests of one operation. They share one MCP session, so the tool check and the tool call need one initialize.
  * The requests run one after the other. After the operation ends every request throws.
@@ -98,7 +101,7 @@ interface Held {
 class SessionEndedError extends Error {
   constructor() { super("The upstream session has ended with its operation."); this.name = "SessionEndedError"; }
 }
-/** Carries the error of a StartToolCheck, VerifyTools or BeforeSend function past the retry and the error mapping. */
+/** Carries the error of a StartToolCheck, VerifyTools or CallGuard function past the retry and the error mapping. */
 class ToolsRefused extends Error { constructor(readonly reason: unknown) { super("The tool check refused the call."); } }
 const TERMINATE_TIMEOUT_MS = 2000;
 const sessionChanged = () => new UpstreamError("The upstream server changed the MCP session.");
@@ -278,11 +281,11 @@ export class UpstreamMcp {
     return fingerprintTools(await this.listTools());
   }
 
-  async call(name: string, args: Record<string, unknown>, beforeSend?: BeforeSend): Promise<Record<string, unknown>> {
-    return this.holding((held) => this.callOn(held, name, args, undefined, beforeSend));
+  async call(name: string, args: Record<string, unknown>, guard?: CallGuard): Promise<Record<string, unknown>> {
+    return this.holding((held) => this.callOn(held, name, args, undefined, guard));
   }
 
-  private async callOn(held: Held, name: string, args: Record<string, unknown>, startCheck?: StartToolCheck, beforeSend?: BeforeSend): Promise<Record<string, unknown>> {
+  private async callOn(held: Held, name: string, args: Record<string, unknown>, startCheck?: StartToolCheck, guard?: CallGuard): Promise<Record<string, unknown>> {
     if (!this.o.allowlist.includes(name)) throw new UpstreamError(`Warden does not call the upstream tool "${name}".`);
     return this.retrying(async () => {
       let verify: VerifyTools | undefined;
@@ -290,19 +293,23 @@ export class UpstreamMcp {
         try { verify = startCheck(); }
         catch (error) { throw new ToolsRefused(error); }
       }
-      return this.withClient(held, (open) => this.callOnce(open, name, args, verify, beforeSend));
+      if (!held.open) {
+        try { guard?.open(); }
+        catch (error) { throw new ToolsRefused(error); }
+      }
+      return this.withClient(held, (open) => this.callOnce(open, name, args, verify, guard));
     });
   }
 
   /** One attempt of a tool call. With `verify`, the tools of this connection are checked first. */
-  private async callOnce(open: Connection, name: string, args: Record<string, unknown>, verify?: VerifyTools, beforeSend?: BeforeSend): Promise<Record<string, unknown>> {
+  private async callOnce(open: Connection, name: string, args: Record<string, unknown>, verify?: VerifyTools, guard?: CallGuard): Promise<Record<string, unknown>> {
     if (verify) {
       // Part of this attempt, so it gets no retry of its own.
       const current = fingerprintTools(await this.listPages(open));
       try { await verify(current); }
       catch (error) { throw new ToolsRefused(error); }
     }
-    try { beforeSend?.(); }
+    try { guard?.send(); }
     catch (error) { throw new ToolsRefused(error); }
     // Not client.callTool(): after tools/list on the same client it also checks the output schema and the task support,
     // and it would refuse results that Warden accepts when the call has a session of its own.

@@ -6,24 +6,105 @@ export type ReplyHeaders = Pick<OriginHeaders, "messageId" | "inReplyTo" | "refe
 const BASE64 = /^[A-Za-z0-9+/_=\s-]+$/;
 /** A header name (RFC 5322, 2.2) and its value. */
 const HEADER = /^([!-9;-~]+)[ \t]*:([^]*)$/;
+/** RFC 2045, 5.1: the characters of a type and of a parameter without quotes. */
+const TOKEN = "[!#$%&'*+.^_`|~0-9A-Za-z-]+";
+const TYPE = new RegExp(`^${TOKEN}(?:/${TOKEN})?`);
+const PARAMETER = `[ \\t]*;[ \\t]*(${TOKEN})=(${TOKEN}|"(?:[^"\\\\]|\\\\[^])*")`;
+/** RFC 2046, 5.1.1: 1 to 70 characters, without a space at the end. */
+const BOUNDARY = /^[0-9A-Za-z'()+_,\-./:=? ]{0,69}[0-9A-Za-z'()+_,\-./:=?]$/;
+const IDENTITY = /^(?:7bit|8bit|binary)$/i;
+const ENCODING = /^(?:7bit|8bit|binary|quoted-printable|base64)$/i;
 
-/**
- * The reply headers of a raw draft from Google's MCP tools. null: the text is not a complete header block, or the draft is not one
- * simple text part. Then Warden does not use it. It reads nothing after the headers.
- */
-export function rawReplyHeaders(raw: string): ReplyHeaders | null {
-  const mime = BASE64.test(raw) ? Buffer.from(raw, "base64").toString("utf8") : raw;
-  const end = /\r?\n\r?\n/.exec(mime);
+interface Block { values: (name: string) => string[]; body: string }
+/** The headers before the first empty line. null: there is no such line, or a line is not a header. */
+function headerBlock(text: string): Block | null {
+  const end = /\r?\n\r?\n/.exec(text);
   if (!end) return null;
   const headers: Array<{ name: string; value: string }> = [];
-  for (const line of mime.slice(0, end.index).replace(/\r?\n(?=[ \t])/g, "").split(/\r?\n/)) {
+  for (const line of text.slice(0, end.index).replace(/\r?\n(?=[ \t])/g, "").split(/\r?\n/)) {
     const found = HEADER.exec(line);
     if (!found) return null;
     headers.push({ name: found[1]!.toLowerCase(), value: found[2]!.trim() });
   }
-  const values = (name: string) => headers.filter((h) => h.name === name).map((h) => h.value);
-  const [types, places] = [values("content-type"), values("content-disposition")];
-  if (!values("from").length || types.length > 1 || !types.every((type) => /^text\/(?:plain|html)\s*(?:;|$)/i.test(type))
-    || !places.every((place) => /^inline\s*(?:;|$)/i.test(place))) return null;
+  return { values: (name) => headers.filter((h) => h.name === name).map((h) => h.value), body: text.slice(end.index + end[0].length) };
+}
+
+/** A Content-Type or a Content-Disposition with its parameters. null: it has other text, or a parameter comes two times. */
+function parameters(value: string): { type: string; params: Map<string, string> } | null {
+  const type = TYPE.exec(value)?.[0];
+  if (type === undefined) return null;
+  const params = new Map<string, string>();
+  const next = new RegExp(PARAMETER, "y");
+  let at = type.length;
+  for (;;) {
+    next.lastIndex = at;
+    const found = next.exec(value);
+    if (!found) break;
+    const name = found[1]!.toLowerCase();
+    if (params.has(name)) return null;
+    params.set(name, found[2]!.startsWith('"') ? found[2]!.slice(1, -1).replace(/\\([^])/g, "$1") : found[2]!);
+    at = next.lastIndex;
+  }
+  return /^[ \t]*;?[ \t]*$/.test(value.slice(at)) ? { type: type.toLowerCase(), params } : null;
+}
+/** RFC 2231 can split a name into `name*0` and more. */
+const namesFile = (params: Map<string, string>, name: string): boolean => [...params.keys()].some((key) => key === name || key.startsWith(`${name}*`));
+
+/** The parts between the delimiters. null: the structure is not complete, or text follows its end. RFC 2046 lets a reader ignore the text before the first part. */
+function partsOf(body: string, boundary: string): string[] | null {
+  const parts: string[][] = [];
+  let ended = false;
+  for (const line of body.split(/\r?\n/)) {
+    if (line.startsWith(`--${boundary}`)) {
+      const rest = line.slice(boundary.length + 2).trimEnd();
+      if (ended || rest !== "" && (rest !== "--" || !parts.length)) return null;
+      if (rest) ended = true; else parts.push([]);
+    } else if (ended) { if (line.trim()) return null; }
+    else parts.at(-1)?.push(line);
+  }
+  // The line break before a delimiter is a part of the delimiter. An empty text needs it back.
+  return ended ? parts.map((lines) => `${lines.join("\r\n")}\r\n`) : null;
+}
+
+/** The type of one text part. "unsupported": a file or another type. */
+function textPart(text: string): "text/plain" | "text/html" | "unsupported" | "malformed" {
+  const block = headerBlock(text);
+  if (!block) return "malformed";
+  const [types, places, encodings] = [block.values("content-type"), block.values("content-disposition"), block.values("content-transfer-encoding")];
+  const type = types.length === 1 ? parameters(types[0]!) : null;
+  const place = places.length ? parameters(places[0]!) : undefined;
+  if (!type || place === null || places.length > 1 || encodings.length > 1 || !encodings.every((value) => ENCODING.test(value))) return "malformed";
+  if (place && (place.type !== "inline" || namesFile(place.params, "filename")) || namesFile(type.params, "name")) return "unsupported";
+  return type.type === "text/plain" || type.type === "text/html" ? type.type : "unsupported";
+}
+
+/** multipart/alternative with exactly one plain text and one HTML part. */
+function alternative(block: Block, params: Map<string, string>): "ok" | "unsupported" | "malformed" {
+  const boundary = params.get("boundary");
+  const encodings = block.values("content-transfer-encoding");
+  if (boundary === undefined || !BOUNDARY.test(boundary) || encodings.length > 1 || !encodings.every((value) => IDENTITY.test(value))) return "malformed";
+  const kinds = partsOf(block.body, boundary)?.map(textPart);
+  if (!kinds || kinds.includes("malformed")) return "malformed";
+  return kinds.sort().join() === "text/html,text/plain" ? "ok" : "unsupported";
+}
+
+/**
+ * The reply headers of a raw draft from Google's MCP tools. The draft must be one simple text part, or multipart/alternative with one plain
+ * text and one HTML part. "unsupported": it has a file, an image or another part. "malformed": Warden cannot read its structure.
+ * The text of a part never counts.
+ */
+export function rawReplyHeaders(raw: string): ReplyHeaders | "unsupported" | "malformed" {
+  const block = headerBlock(BASE64.test(raw) ? Buffer.from(raw, "base64").toString("utf8") : raw);
+  if (!block) return "malformed";
+  const { values } = block;
+  const types = values("content-type");
+  if (!values("from").length || types.length > 1) return "malformed";
+  if (!values("content-disposition").every((place) => /^inline\s*(?:;|$)/i.test(place))) return "unsupported";
+  if (types.length && !/^text\/(?:plain|html)\s*(?:;|$)/i.test(types[0]!)) {
+    const type = parameters(types[0]!);
+    if (!type) return "malformed";
+    const result = type.type === "multipart/alternative" ? alternative(block, type.params) : "unsupported";
+    if (result !== "ok") return result;
+  }
   return { messageId: values("message-id"), inReplyTo: values("in-reply-to"), references: values("references") };
 }

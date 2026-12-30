@@ -57,7 +57,7 @@ export function toMeta(m: ApiMessage): MessageMeta {
 const META = { format: "metadata", metadataHeaders: ["From", "To", "Cc", "Bcc", "Date", "Message-ID", "In-Reply-To", "References"] };
 const META_FIELDS = "id,threadId,labelIds,internalDate,payload/headers";
 /** Characters that have a meaning in a Gmail search. A search for an ID with one of them can miss the email. */
-const SEARCH_CHARACTERS = /["(){}]/;
+export const SEARCH_CHARACTERS = /["(){}]/;
 
 /** The stable key of a file part: the part ID, else the attachment ID. */
 const partKey = (part: Part): string | null => part.partId || part.body?.attachmentId || null;

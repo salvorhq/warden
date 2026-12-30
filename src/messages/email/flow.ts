@@ -19,7 +19,7 @@ import { CATEGORIES, HOSTED_OPERATION_FORMAT, IS_DRAFT, MAX_CANDIDATES, MESSAGE_
 import type { EmailAccountRow } from "./accounts.js";
 import { folderOf, mayBeDraft, withoutBcc, type Addr, type MessageBody, type MessageMeta, type ReadBudget, type SnapshotPart } from "./adapter.js";
 import { bodyText } from "./body.js";
-import { DraftOrigins, NAME_SEARCH_UNITS, type DraftCheck } from "./draft-origins.js";
+import { DraftOrigins, type DraftCheck } from "./draft-origins.js";
 import type { EmailPolicy } from "./policy.js";
 import { buildGmailQuery } from "./query.js";
 import { AccountFailure, type EmailSource } from "./source.js";
@@ -472,6 +472,12 @@ export class EmailFlow {
   private namesUnseen(frame: Frame, account: string, meta: MessageMeta): boolean {
     return this.bccUnseen(frame, account, meta) || this.apiUnread(frame, account, meta) && [...meta.to, ...meta.cc, ...(meta.bcc ?? [])].some((a) => !a.name);
   }
+  /** The other people of a draft that can have the wanted name, because the path of Warden Cloud gives no names. `named`: the address has it already. */
+  private nameless(frame: Frame, account: string, meta: MessageMeta, named: readonly Addr[]): string[] {
+    if (!this.checkOf(frame, account, meta)?.nameless) return [];
+    const owners = this.deps.source.owners();
+    return this.peopleOf(frame, account, meta).filter((a) => !a.name && !owners.has(a.address) && !named.some((one) => one.address === a.address)).map((a) => a.address);
+  }
   /** True when this call could not check a draft that no rule denies. */
   private leftOut(frame: Frame): boolean {
     return [...frame.checks.values()].some(({ accountId, meta, result }) => result.stop !== null && this.messageDecision(frame, accountId, meta).verdict !== "deny");
@@ -551,8 +557,8 @@ export class EmailFlow {
     return frame.aroundThread = { accountId: account.id, threadId, messages: thread.messages };
   }
   /**
-   * The people that a name finds. The drafts of all accounts share half of the budget, so their checks run one after the other, in the
-   * order of the accounts, the newest first. true: a draft that Warden could not check can name another person.
+   * The people that a name finds. The drafts of all accounts share half of the budgets, so their checks run one after the other, in the
+   * order of the accounts, the newest first. true: a draft can name another person, because Warden could not check it or got no names for it.
    */
   private async nameSearch(frame: Frame, accounts: EmailAccountRow[], name: string): Promise<boolean> {
     const found = await accountStages(accounts, async (original) => {
@@ -565,8 +571,9 @@ export class EmailFlow {
     });
     const wanted = normalize(name.trim());
     const open: Array<Addr[]> = [];
+    const nameless = new Set<string>();
     let unseen = false;
-    frame.origins.budget.phase(NAME_SEARCH_UNITS);
+    frame.origins.nameSearch(true);
     for (const answer of found) {
       if (!answer) continue;
       const { account, messages } = answer;
@@ -575,7 +582,7 @@ export class EmailFlow {
       const candidates: CandidateEvidence[] = [];
       const failed: Array<{ people: Addr[]; error: unknown }> = [];
       for (const meta of messages) {
-        if (!meta.participantsValid || !people(meta).length && !this.namesUnseen(frame, account.id, meta)) continue;
+        if (!meta.participantsValid || !people(meta).length && !this.namesUnseen(frame, account.id, meta) && !this.nameless(frame, account.id, meta, []).length) continue;
         const check = await this.checkDraft(frame, account, meta);
         const { verdict } = this.messageDecision(frame, account.id, meta);
         if (check?.stop && verdict !== "deny") {
@@ -583,6 +590,7 @@ export class EmailFlow {
           else if (people(meta).length) open.push(people(meta));
           else unseen = true;
         }
+        if (verdict === "deliver" || check?.stop && verdict !== "deny") for (const address of this.nameless(frame, account.id, meta, people(meta))) nameless.add(address);
         if (verdict !== "deliver") continue;
         for (const addr of people(meta)) candidates.push({ accountId: account.id, meta, address: addr.address,
           candidate: { chat: addrUri(addr.address), name: addr.name ?? addr.address, kind: "email", source: "email" } });
@@ -593,8 +601,9 @@ export class EmailFlow {
       frame.lookupSuccess.add(account.id);
       frame.candidates.push(...candidates);
     }
-    frame.origins.budget.phase();
-    return unseen || open.some((each) => each.some((addr) => !frame.candidates.some((one) => one.address === addr.address)));
+    frame.origins.nameSearch(false);
+    const other = (address: string) => !frame.candidates.some((one) => one.address === address);
+    return unseen || [...nameless].some(other) || open.some((each) => each.some((addr) => other(addr.address)));
   }
   private async prepare(frame: Frame): Promise<void> {
     if (!frame.op) return;
@@ -1030,7 +1039,7 @@ export class EmailFlow {
       const queries: AuditArgs = this.deps.hosted ? { query_counts: JSON.stringify(Object.fromEntries(Object.entries(frame.queries).map(([id, list]) => [id, list.length]))) }
         : { queries: JSON.stringify(frame.queries) };
       if (op) frame.entry.args = { ...auditArgsOf(op), paths: JSON.stringify(Object.fromEntries([...frame.accounts].map(([id, a]) => [id, a.path]))),
-        ...queries, ...(frame.origins.budget.reached ? { draft_checks: "budget_reached" } : {}), failed_accounts: JSON.stringify(Object.fromEntries([...frame.failed].map(([id, kinds]) => [id, [...kinds]]))) };
+        ...queries, ...(frame.origins.overBudget ? { draft_checks: "budget_reached" } : {}), failed_accounts: JSON.stringify(Object.fromEntries([...frame.failed].map(([id, kinds]) => [id, [...kinds]]))) };
       const around = op?.query.op === "read" ? op.query.around : null;
       if (around && chats.some((c) => c.messages.some((m) => m.uri === around))) frame.entry.args!.around = around;
       frame.entry.status = status;

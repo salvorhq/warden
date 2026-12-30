@@ -463,6 +463,63 @@ describe("other drafts of the same thread, when get_thread leaves drafts out as 
     expect(subjects(await w.answered(r))).toEqual(["Draft secret title", "Second"]);
   });
 
+  /** A read by name that the owner approved for both drafts. `change` runs between the search for the name and the search for the answer. */
+  const changedBetween = async (over: Partial<FixtureMessage>, change: (w: World) => void, setup: (w: World) => void = () => {}) => {
+    const w = await world([draft(), other({ to: [KIM], ...over })]);
+    setup(w);
+    const r = await w.app.emailMessages.read(w.ctx(), { chat: "kim", ...P });
+    expect(w.app.owner.show(idOf(r)).question).toContain("these 2 drafts");
+    const fault = w.network.fault;
+    let lists = 0;
+    w.network.fault = (tool, args) => { if (tool === "list_drafts" && ++lists === 2) change(w); return fault?.(tool, args); };
+    const answer = await w.answered(r);
+    expect(lists).toBe(2);
+    return { w, answer };
+  };
+  /** Another version of the second draft in Gmail, with the same ID. */
+  const edit = (w: World, over: Partial<FixtureMessage>) => { w.mailbox[1] = other({ to: [KIM], ...over }); };
+  /** The list of drafts leaves the Bcc out, so only get_draft gives it. */
+  const listWithoutBcc = (w: World) => { w.network.fault = (tool) => tool === "list_drafts" ? { content: [], structuredContent: { drafts: w.mailbox.map((m) =>
+    ({ id: m.draftId, threadId: m.threadId, toRecipients: m.to, date: m.date })) } } : undefined; };
+
+  it.each<[string, Partial<FixtureMessage>]>([["To", { to: [KIM, LAWYER] }], ["Cc", { cc: [LAWYER] }], ["Bcc", { headers: { Bcc: LAWYER } }]])(
+    "a denied person who comes into %s of a known draft between two searches blocks the other draft", async (_name, over) => {
+      const { answer } = await changedBetween({}, (w) => edit(w, over), (w) => w.rule(`email://addr/${LAWYER}`, "deny"));
+      expect(answer).toMatchObject({ chats: [], pending: null });
+    });
+
+  it("a changed draft gets a new get_draft, because the list can leave its Bcc out", async () => {
+    const { answer } = await changedBetween({}, (w) => edit(w, { headers: { Bcc: LAWYER }, date: "2026-12-14T08:45:00Z" }),
+      (w) => { listWithoutBcc(w); w.rule(`email://addr/${LAWYER}`, "deny"); });
+    expect(answer).toMatchObject({ chats: [], pending: null });
+  });
+
+  it("a person who leaves a known draft between two answers still counts", async () => {
+    const w = await world([draft(), other()]);
+    const listed = (id: string, toRecipients: string[], date: string) => ({ id, threadId: "t-draft", toRecipients, date });
+    // The draft changes between two pages of the list, and get_draft gives only the new version.
+    w.network.fault = (tool, args) => tool !== "list_drafts" ? undefined : { content: [], structuredContent: args.pageToken
+      ? { drafts: [listed("dr2", ["ok@fine.example"], "2026-12-14T08:30:00Z")] }
+      : { drafts: [listed("dr1", [KIM], "2026-12-14T09:00:00Z"), listed("dr2", [LAWYER], "2026-12-14T08:15:00Z")], nextPageToken: "2" } };
+    w.rule(`email://addr/${LAWYER}`, "deny");
+    const r = await w.read();
+    asks(w, r);
+    // Only the second draft can go out: its version of now has no denied person.
+    expect(subjects(await w.answered(r))).toEqual(["Second"]);
+  });
+
+  it("an approved draft that changes between two searches needs a new approval", async () => {
+    const { w, answer } = await changedBetween({}, (now) => edit(now, { text: "Other words", date: "2026-12-14T08:45:00Z" }));
+    expect(subjects(answer)).toEqual(["Draft secret title"]);
+    expect(subjects(await w.answered(answer))).toContain("Second");
+  });
+
+  it("a known draft that does not change between two searches gets no second check", async () => {
+    const { w, answer } = await changedBetween({}, (now) => { now.network.sent.length = 0; });
+    expect(subjects(answer)).toEqual(["Draft secret title", "Second"]);
+    expect(w.network.sent.filter((each) => each.tool === "get_draft")).toEqual([]);
+  });
+
   it.each<[string, Record<string, unknown>]>([
     ["Google does not find it", { isError: true, content: [], structuredContent: { error: { code: 404, status: "NOT_FOUND" } } }],
     ["Warden cannot read its people", { content: [], structuredContent: { id: "dr2", date: "2026-12-14T08:30:00Z", toRecipients: ["nobody"] } }],

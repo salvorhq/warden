@@ -4,6 +4,7 @@
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createdAlone, recordedOriginals } from "../src/gmail/origins.js";
+import { EmailAccountStore } from "../src/messages/email/accounts.js";
 import { GMAIL_MODIFY } from "../src/google/oauth.js";
 import type { EmailInput, GmailResponse } from "../src/gmail/flow.js";
 import { MESSAGE_QUERY_ITEM } from "../src/messages/types.js";
@@ -206,6 +207,16 @@ describe("the audit log does not release", () => {
     expect([...t.network.urls]).toEqual([fake.mcpUrl]);
   });
 
+  it("a forward in another account with the same draft ID does not hold back a draft of this account", async () => {
+    const { t, mailbox } = await world();
+    t.show({ draft_id: "dr1" });
+    const entry = { ts: NOW.toISOString(), source: "gmail", args: { account: "other", draft_id: "dr1", forward_message_id: "x1", written: true } };
+    t.db.prepare("INSERT INTO audit (seq, ts, entry, prev_hash, hash) VALUES (9999, ?, ?, '', '')").run(NOW.toISOString(), JSON.stringify(entry));
+    t.mcp();
+    expect(mailbox.some((m) => m.id === "x1")).toBe(false);
+    expect(drafts(await approve(t, await t.read()))).toBe(1);
+  });
+
   it.each(RECORDED)("%s of Warden, and an approval does not go past a Deny rule on its original", async (_name, input) => {
     const { t, mailbox } = await world();
     t.show(await t.create(input)); t.mcp();
@@ -402,6 +413,34 @@ describe("recordedOriginals", () => {
   ])("%s", (_name, entries, expected) => {
     const db = tempDb();
     entries.forEach((each, i) => db.prepare("INSERT INTO audit (seq, ts, entry, prev_hash, hash) VALUES (?, ?, ?, '', '')").run(i + 1, NOW.toISOString(), typeof each === "string" ? each : JSON.stringify(each)));
-    expect(recordedOriginals(db, "d1", "t1")).toEqual(expected);
+    expect(recordedOriginals(db, "work", "d1", "t1")).toEqual(expected);
   });
+
+  const SINCE = "2026-12-10T00:00:00.000Z";
+  /** The accounts "work" and "other" are connected since then. */
+  const originals = (entries: unknown[]) => {
+    const db = tempDb();
+    const accounts = new EmailAccountStore(db, () => Date.parse(SINCE));
+    for (const id of ["work", "other"]) accounts.add(id, `${id}@salvor.example`, "mcp");
+    entries.forEach((each, i) => db.prepare("INSERT INTO audit (seq, ts, entry, prev_hash, hash) VALUES (?, ?, ?, '', '')").run(i + 1, NOW.toISOString(), JSON.stringify(each)));
+    return recordedOriginals(db, "work", "d1", "t1");
+  };
+  const of = (account: string | undefined, args: Record<string, unknown>, ts = NOW.toISOString()) => ({ ts, source: "gmail", args: { ...(account ? { account } : {}), ...args } });
+  it.each<[string, unknown[], string[]]>([
+    ["a forward with the same draft ID", [of("other", { draft_id: "d1", thread_id: "t9", forward_message_id: "x1" })], []],
+    ["a forward with the same thread ID", [of("other", { draft_id: "d9", thread_id: "t1", forward_message_id: "x1" })], []],
+    ["an original that is not readable", [of("other", { draft_id: "d1", forward_message_id: null })], []],
+    ["an earlier original in the chain", [of("work", { draft_id: "d1", forward_message_id: "m1" }), of("other", { message_id: "m1", forward_message_id: "x1" })], ["m1"]],
+    ["a draft of the chain with the same ID", [of("work", { draft_id: "d1", forward_message_id: "m1" }), of("work", { draft_id: "d0", message_id: "m1" }),
+      of("work", { draft_id: "d0", forward_message_id: "m0" }), of("other", { draft_id: "d0", forward_message_id: "x1" })], ["m1", "m0"]],
+  ])("another account does not count: %s", (_name, entries, expected) => { expect(originals(entries)).toEqual(expected); });
+
+  it.each<[string, unknown[]]>([
+    ["an entry of this account", [of("work", { draft_id: "d1", forward_message_id: "m1" })]],
+    ["an entry of this account from before it was connected again", [of("work", { draft_id: "d1", forward_message_id: "m1" }, "2026-12-01T00:00:00.000Z")]],
+    ["an entry without an account", [of(undefined, { draft_id: "d1", forward_message_id: "m1" })]],
+    // The same mailbox can have had another account ID before.
+    ["an entry of an account that is not connected now", [of("old", { draft_id: "d1", forward_message_id: "m1" })]],
+    ["an entry from before the other account was connected", [of("other", { draft_id: "d1", forward_message_id: "m1" }, "2026-12-01T00:00:00.000Z")]],
+  ])("no original gets lost: %s", (_name, entries) => { expect(originals(entries)).toEqual(["m1"]); });
 });

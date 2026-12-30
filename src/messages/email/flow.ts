@@ -20,7 +20,7 @@ import { CATEGORIES, HOSTED_OPERATION_FORMAT, IS_DRAFT, MAX_CANDIDATES, MESSAGE_
 import type { EmailAccountRow } from "./accounts.js";
 import { folderOf, mayBeDraft, withoutBcc, type Addr, type MessageBody, type MessageMeta, type ReadBudget, type SnapshotPart } from "./adapter.js";
 import { bodyText } from "./body.js";
-import { DraftOrigins, OriginUnresolvedError, OverBudgetError, type DraftCheck } from "./draft-origins.js";
+import { draftVersion, DraftOrigins, OriginUnresolvedError, OverBudgetError, type DraftCheck } from "./draft-origins.js";
 import type { EmailPolicy } from "./policy.js";
 import { buildGmailQuery } from "./query.js";
 import { AccountFailure, type EmailSource } from "./source.js";
@@ -122,8 +122,8 @@ interface Frame {
   aroundThread?: { accountId: string; threadId: string | null; messages: MessageMeta[] };
   /** The lookups for the original emails of drafts, with one budget for the call. */
   origins: DraftOrigins;
-  /** The result for each message that is or can be a draft, by account and message ID. No entry: this call did not check it. */
-  checks: Map<string, { accountId: string; meta: MessageMeta; result: DraftCheck }>;
+  /** The result for each message that is or can be a draft, by account and message ID. No entry: this call did not check it. `versions`: each version that got a check. */
+  checks: Map<string, { accountId: string; meta: MessageMeta; result: DraftCheck; versions: ReadonlySet<string> }>;
   /** Warden Cloud: each unverified draft (DraftCheck.unverified) that this call read, by account and message ID. */
   drafts: Map<string, DraftRead>;
   /** The keys of the ones that have a place in the answer, so Warden asks for them. */
@@ -131,8 +131,8 @@ interface Frame {
   /** Every message of each thread that this call read, by account and thread ID, also the ones that Warden cannot deliver. */
   threads: Map<string, readonly MessageMeta[]>;
   /**
-   * The MCP path: each draft that this call got, by account and thread ID, then by its ID. The list of drafts gives each draft alone, so `threads`
-   * keeps only one draft of a thread.
+   * The MCP path: each draft that this call got, by account and thread ID, then by its version (draftVersion). The list of drafts gives each draft
+   * alone, so `threads` keeps only one draft of a thread. A draft that changes during the call keeps each version here.
    */
   threadDrafts: Map<string, Map<string, MessageMeta>>;
   resolvedAddress?: string; queries: Record<string, string[]>;
@@ -475,30 +475,34 @@ export class EmailFlow {
         if (!m.id.startsWith("d-")) continue;
         const key = messageKey(account, m.threadId);
         const drafts = frame.threadDrafts.get(key) ?? new Map<string, MessageMeta>();
-        frame.threadDrafts.set(key, drafts.set(m.id, m));
+        frame.threadDrafts.set(key, drafts.set(draftVersion(m), m));
       }
     }
   }
   /**
    * Finds the original emails of a message that is or can be a draft. A draft that its own people hold back already needs no lookup.
    * A draft over the budget gets another try, because a later part of the call can have units. An unverified draft gets another check when the call
-   * knows one more draft of its thread by then. The lookups that ran already do not run again.
+   * knows one more draft of its thread by then, or when this draft or another draft of its thread changed. The people of the earlier check still
+   * count. The lookups that ran already for a version do not run again.
    */
   private async checkDraft(frame: Frame, account: EmailAccountRow, meta: MessageMeta): Promise<DraftCheck | undefined> {
-    const known = this.checkOf(frame, account.id, meta);
+    const earlier = frame.checks.get(messageKey(account.id, meta.id));
+    const known = earlier?.result;
     const siblings = [...frame.threadDrafts.get(messageKey(account.id, meta.threadId))?.values() ?? []].filter((m) => m.id !== meta.id);
-    const more = !!known?.unverified && siblings.some((m) => !known.siblings.has(m.id));
+    const more = !!known?.unverified && (!earlier!.versions.has(draftVersion(meta)) || siblings.some((m) => !known.siblings.has(draftVersion(m))));
     if (!mayBeDraft(meta) || !meta.participantsValid || known && known.stop !== "over_budget" && !more) return known;
     // Before the check, a message without labels has no type. Its Bcc can be the only person that a rule allows, so the check runs when the
     // rules could give it as a draft or as ordinary email. After the check, only the rules for its type count.
     const views = known || meta.labelIds.includes("DRAFT") ? [this.judged(frame, account.id, meta)] : [meta, withoutBcc(meta)];
     if (!views.some((view) => this.peopleDecision(frame, account.id, this.deps.source.participants(view)).verdict === "deliver")) return known;
     const result = await frame.origins.check(account, meta, frame.threads.get(messageKey(account.id, meta.threadId)) ?? [], siblings);
+    // The check reads a draft that changed again. The people of the earlier answers stay.
+    if (known) result.originals.push(...[known.own, ...known.originals].filter((people) => people.length));
     if (result.stop === "failed" && !(result.error instanceof AccountFailure)) {
       if (!(result.error instanceof SourceUnavailableError)) throw result.error;
       result.error = new AccountFailure(account.id, "transient", "upstream failure");
     }
-    frame.checks.set(messageKey(account.id, meta.id), { accountId: account.id, meta, result });
+    frame.checks.set(messageKey(account.id, meta.id), { accountId: account.id, meta, result, versions: new Set([...earlier?.versions ?? [], draftVersion(meta)]) });
     if (result.unverified && !result.stop && this.messageDecision(frame, account.id, meta).verdict !== "deny") await this.readUnverified(frame, account, result, result.unverified);
     return result;
   }

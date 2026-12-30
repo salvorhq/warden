@@ -119,7 +119,7 @@ export interface DraftCheck {
    * original that the audit log records. Only an approval that says this releases it (EmailFlow).
    */
   unverified: MessageMeta | null;
-  /** The other drafts of its thread that the caller gave to this check. */
+  /** Each version (draftVersion) of the other drafts of its thread that the caller gave to this check. */
   siblings: ReadonlySet<string>;
   stop: CheckStop | null;
   error: unknown;
@@ -143,6 +143,12 @@ function parentsOf(origin: OriginHeaders): { ids: string[]; linked: boolean; mal
 
 const NO_LINKS: Readonly<ReplyHeaders> = Object.freeze({ messageId: [], inReplyTo: [], references: [] });
 const addressesOf = (people: readonly Addr[]): string => JSON.stringify([...new Set(people.map((a) => a.address))].sort());
+/**
+ * One version of a draft, by its ID and the metadata of one answer. A draft keeps its ID when it changes. The list of drafts can leave the Bcc
+ * out, so the date and the message ID count too: they can be the only sign of a new Bcc.
+ */
+export const draftVersion = (m: MessageMeta): string => JSON.stringify([m.id, m.draftMessageId ?? null, m.at, m.participantsValid, m.from?.address ?? null,
+  addressesOf(m.to), addressesOf(m.cc), m.bcc ? addressesOf(m.bcc) : m.bcc === null ? "unreadable" : null]);
 /**
  * get_thread can only give the draft itself by mistake. Only the ID of its message proves that. Without that ID, a message with the same date,
  * recipients and sender can be the draft or another email. Then nobody can tell, and Warden holds the draft back.
@@ -212,21 +218,22 @@ export class DraftOrigins {
     return (list.threads.get(m.threadId) ?? []).some((id) => !near.some((each) => each.id === id)) ? "possible" : "normal";
   }
 
-  /** The metadata of a draft of the MCP path in Warden Cloud, one time for the call. */
+  /** The metadata of a draft of the MCP path in Warden Cloud, one time for each version of the draft that the call got. */
   private draftOf(account: Owner, source: DraftOriginSource, draft: MessageMeta): Promise<MessageMeta | null> {
-    return this.once(`draft ${account.id} ${draft.id}`, () => source.headers(draft, this.spendOf(source)));
+    return this.once(`draft ${account.id} ${draftVersion(draft)}`, () => source.headers(draft, this.spendOf(source)));
   }
 
   /** The content of an unverified draft. It uses the units of the call, as each other lookup. */
   async content(account: Owner, draft: MessageMeta): Promise<MessageBody | null> {
     const source = this.sourceFor(account.id);
     if (!source?.content) throw new OriginUnresolvedError();
-    return this.once(`content ${account.id} ${draft.id}`, () => source.content!(draft, this.spendOf(source)));
+    return this.once(`content ${account.id} ${draftVersion(draft)}`, () => source.content!(draft, this.spendOf(source)));
   }
 
   /**
    * For an unverified draft: the people of each other draft that this call knows in its thread, because get_thread leaves drafts out. The list of
-   * drafts and get_draft can give different people, so both count. Then the people of each original that the audit log records.
+   * drafts and get_draft can give different people, so both count. A draft that changed during the call counts with each of its versions.
+   * Then the people of each original that the audit log records.
    */
   private async knownPeople(account: Owner, source: DraftOriginSource, draft: MessageMeta, siblings: readonly MessageMeta[], result: DraftCheck): Promise<void> {
     for (const other of siblings) {
@@ -247,10 +254,11 @@ export class DraftOrigins {
 
   /**
    * `thread`: every message of the thread of `meta` that this call already has, also the ones that Warden cannot deliver.
-   * `siblings`: the other drafts of the thread that this call knows from the list of drafts. Only the check of an unverified draft uses them.
+   * `siblings`: the other drafts of the thread that this call knows from the list of drafts, each version of them. Only the check of an
+   * unverified draft uses them.
    */
   async check(account: Owner, meta: MessageMeta, thread: readonly MessageMeta[], siblings: readonly MessageMeta[] = []): Promise<DraftCheck> {
-    const result: DraftCheck = { draft: true, own: [], originals: [], unknown: false, nameless: false, unverified: null, siblings: new Set(siblings.map((m) => m.id)), stop: null, error: undefined };
+    const result: DraftCheck = { draft: true, own: [], originals: [], unknown: false, nameless: false, unverified: null, siblings: new Set(siblings.map(draftVersion)), stop: null, error: undefined };
     const source = this.sourceFor(account.id);
     if (await this.kindOf(account, source, meta, thread) === "normal") return { ...result, draft: false };
     try {

@@ -138,10 +138,20 @@ export function messageOrigins(db: SqlDatabase, messageId: string, threadId: str
  * The original messages that the audit log records for a draft of Warden Cloud whose origin the draft itself does not show (HAR-130): of the draft,
  * and of each forward in its thread, with each earlier original. []: the log records none, so the origin is unknown.
  * null: an entry that names one of them is not readable, so nobody knows if there are more.
+ * An entry of another account does not count, because another mailbox can have the same IDs. But the mailbox of this account can have had another
+ * account ID before. So an entry stays out only when it is from the time of another account that is connected now.
  */
-export function recordedOriginals(db: SqlDatabase, draftId: string, threadId: string): string[] | null {
-  const rows = statement(db, "SELECT entry FROM audit WHERE instr(entry, '\"draft_id\"') > 0 OR instr(entry, '\"reply_to_message_id\"') > 0 OR instr(entry, '\"forward_message_id\"') > 0 OR instr(entry, ?) > 0 OR instr(entry, ?) > 0")
-    .all(JSON.stringify(draftId), JSON.stringify(threadId)) as Array<{ entry: string }>;
+export function recordedOriginals(db: SqlDatabase, accountId: string, draftId: string, threadId: string): string[] | null {
+  const others = new Map((statement(db, "SELECT id, created_at FROM email_accounts WHERE id <> ?").all(accountId) as Array<{ id: string; created_at: string }>).map((a) => [a.id, a.created_at]));
+  const elsewhere = (entry: string): boolean => {
+    try {
+      const { ts, args } = JSON.parse(entry) as Entry;
+      const since = typeof args?.account === "string" ? others.get(args.account) : undefined;
+      return since !== undefined && typeof ts === "string" && ts >= since;
+    } catch { return false; }
+  };
+  const rows = (statement(db, "SELECT entry FROM audit WHERE instr(entry, '\"draft_id\"') > 0 OR instr(entry, '\"reply_to_message_id\"') > 0 OR instr(entry, '\"forward_message_id\"') > 0 OR instr(entry, ?) > 0 OR instr(entry, ?) > 0")
+    .all(JSON.stringify(draftId), JSON.stringify(threadId)) as Array<{ entry: string }>).filter(({ entry }) => !elsewhere(entry));
   const entries = argsOf(rows);
   const find: Find = () => entries;
   const origins = chain(find, [...recorded(find, draftId), ...recordedIn(find, threadId)]);

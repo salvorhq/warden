@@ -7,6 +7,8 @@ export interface Addr { address: string; name: string | null }
 export interface OriginHeaders {
   /** The values as Gmail gives them. An absent header has none. */
   messageId: string[]; inReplyTo: string[]; references: string[];
+  /** false: the answer of Gmail has no headers at all. Then the empty lists above do not say that the message has no reply headers. */
+  complete: boolean;
   /** The people of this message when it is an original email, also with an unusual address. null: it names nobody, or Warden cannot read one of them. */
   people: Addr[] | null;
 }
@@ -15,7 +17,7 @@ export interface MessageMeta {
   /** Only for a message that can be a draft (mayBeDraft). Absent: it has no Bcc header. null: Warden cannot read it. */
   bcc?: Addr[] | null;
   origin?: OriginHeaders;
-  /** A draft of the MCP path: the ID of its message. */
+  /** A draft of the MCP path: the ID of its message. Google does not list this field for a metadata view, so it can be absent. */
   draftMessageId?: string;
 }
 /** Gmail always labels a draft. A message without labels can be one: the label can be missing in the answer. */
@@ -68,6 +70,8 @@ export interface GmailAdapter {
   thread(id: string): Promise<ThreadMeta | null>;
   body(messageId: string): Promise<MessageBody | null>;
   spamThreadIds?(q: string, maxPages: number): Promise<Set<string>>;
+  /** The MCP path: the thread ID of a draft (`d-...`) with this Message-ID, for the proof that both paths have the same draft. */
+  draftThread?(draftId: string, messageId: string): Promise<string | null>;
   /** The Gmail API path: the lookups for the original email of a draft. */
   origins?(): DraftOriginSource;
   /** only the Gmail API reads attachment bytes. null: the message or file is gone. */

@@ -33,8 +33,42 @@ const DOT_ATOM = `${ATOM}(?:\\.${ATOM})*`;
 const MESSAGE_ID = new RegExp(`^<(?:${DOT_ATOM}|"[!#-;=?A-Z^-~\\[\\]]+")@(?:${DOT_ATOM}|\\[[!-;=?A-Z^-~]+\\])>$`);
 const MAX_MESSAGE_ID = 502;
 const isMessageId = (value: string): boolean => value.length <= MAX_MESSAGE_ID && MESSAGE_ID.test(value);
-/** Every valid message ID in a header, also next to text that RFC 5322 does not permit. For a lookup only, never for a header that goes out. */
-export const messageIds = (header: string): string[] => (header.match(/<[^<>]*>/g) ?? []).filter(isMessageId);
+/**
+ * Every message ID in a header, for a lookup only, never for a header that goes out. A header that is not valid (exactMessageIds) can
+ * still give the IDs that Warden can read. An ID in a comment never counts, because a comment is not a part of the value.
+ */
+export const messageIds = (header: string): string[] => exactMessageIds(header) ?? recoveredIds(header);
+/** The valid message IDs outside the comments of a header that is not valid. A comment without an end goes on to the end of the header. */
+function recoveredIds(header: string): string[] {
+  const ids: string[] = [];
+  const bracketed = /<[^<>]*>/y;
+  const quoted = /"(?:[^"\\]|\\[^])*"/y;
+  let depth = 0;
+  // After one quote without an end, no other one has an end either.
+  let quotes = true;
+  for (let at = 0; at < header.length;) {
+    if (depth) {
+      if (header[at] === "\\") at++;
+      else if (header[at] === "(") depth++;
+      else if (header[at] === ")") depth--;
+      at++;
+      continue;
+    }
+    bracketed.lastIndex = at;
+    const id = header[at] === "<" ? bracketed.exec(header)?.[0] : undefined;
+    if (id !== undefined && isMessageId(id)) { ids.push(id); at += id.length; continue; }
+    if (header[at] === '"' && quotes) {
+      // A bracket in a quoted text starts no comment.
+      quoted.lastIndex = at;
+      const text = quoted.exec(header)?.[0];
+      if (text !== undefined) { ids.push(...(text.match(/<[^<>]*>/g) ?? []).filter(isMessageId)); at += text.length; continue; }
+      quotes = false;
+    }
+    if (header[at] === "(") depth++;
+    at++;
+  }
+  return ids;
+}
 const CONTROL = /\p{Cc}/u;
 /** The approval must show the exact text that goes out. So Warden refuses each character that is not in the allowlist. */
 function readable(label: string, value: string, where: "line" | "subject" | "text"): void {

@@ -88,6 +88,8 @@ export class FakeMailbox {
   storeAs: string | undefined;
   /** The answers for the next reads, before the stored mail counts again. */
   nextRead: Response[] = [];
+  /** Changes each message of an answer with format=metadata, such as one without headers. */
+  metadata: ((m: { id: string; payload?: { headers?: unknown[] } }) => void) | undefined;
   /** The exact bytes of each draft that Gmail sent. */
   sentRaw: string[] = [];
   /** Runs right before each request is answered. */
@@ -115,7 +117,13 @@ export class FakeMailbox {
     const call: GmailCallRecord = { method, path, body: init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : null, token: new Headers(init?.headers).get("authorization") };
     this.calls.push(call);
     await this.before?.(call);
-    if (method === "GET") return this.nextRead.shift() ?? this.read(path, url.searchParams.get("format"), url.searchParams);
+    if (method === "GET") {
+      const answer = this.nextRead.shift() ?? this.read(path, url.searchParams.get("format"), url.searchParams);
+      if (!this.metadata || !answer.ok || url.searchParams.get("format") !== "metadata") return answer;
+      const json = structuredClone(await answer.json()) as { id: string; messages?: Array<{ id: string }> };
+      for (const m of json.messages ?? [json]) this.metadata(m);
+      return Response.json(json);
+    }
     const mode = this.nextWrite.shift();
     if (mode instanceof Response) return mode;
     if (typeof mode === "number") return Response.json({ error: { code: mode } }, { status: mode });

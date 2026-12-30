@@ -1,3 +1,4 @@
+import { MAX_MATCHES } from "../../gmail/api.js";
 import { exactMessageIds, messageIds } from "../../gmail/mime.js";
 import { SourceUnavailableError } from "../types.js";
 import { mayBeDraft, type Addr, type MessageMeta, type OriginHeaders } from "./adapter.js";
@@ -63,7 +64,7 @@ export interface DraftCheck {
   own: Addr[];
   /** The people of each original email. An original that is a draft brings its own originals. */
   originals: Addr[][];
-  /** true: there is an original email, and nobody knows who is in it. */
+  /** true: Warden found an original email, but it cannot read who is in it, or the draft names one more email that Warden did not find. */
   unknown: boolean;
   stop: CheckStop | null;
   error: unknown;
@@ -74,13 +75,13 @@ interface Owner { id: string; path: string }
 type Kind = "confirmed" | "possible" | "normal";
 interface DraftList { ids: Set<string>; threads: Map<string, string[]>; complete: boolean }
 
-/** The emails that the headers name: every ID of In-Reply-To, and the last ID of References. */
-function parentsOf(origin: OriginHeaders): { ids: string[]; malformed: boolean } {
+/** The emails that the headers name: every ID of In-Reply-To, and the last ID of References. `linked`: the message has a reply header. */
+function parentsOf(origin: OriginHeaders): { ids: string[]; linked: boolean; malformed: boolean } {
   const replies = origin.inReplyTo.filter((value) => value.trim());
   const references = origin.references.filter((value) => value.trim());
   const own = new Set(origin.messageId.flatMap(messageIds));
   const ids = [...replies.flatMap(messageIds), ...references.flatMap((value) => messageIds(value).slice(-1))];
-  return { ids: [...new Set(ids)].filter((id) => !own.has(id)), malformed: [...replies, ...references].some((value) => exactMessageIds(value) === null) };
+  return { ids: [...new Set(ids)].filter((id) => !own.has(id)), linked: replies.length + references.length > 0, malformed: [...replies, ...references].some((value) => exactMessageIds(value) === null) };
 }
 
 /**
@@ -156,11 +157,15 @@ export class DraftOrigins {
   }
 
   /**
-   * Adds the people of each original of `draft`. `path`: the messages from the first draft to this one, and `named` says that the
-   * headers of the message before it name it.
+   * Adds the people of each original of `draft`. Each ID of its headers has its own lookup. For an ID that no email has, and for a header
+   * that Warden cannot read, the other emails of the thread count. A draft with a reply header must get an original from one of the two.
+   * Only a draft without a reply header, in a complete thread with only drafts, has no original.
+   * `path`: the messages from the first draft to this one, and `named` says that the headers of the message before it name it.
    */
   private async trace(account: Owner, source: DraftOriginSource, draft: MessageMeta, threads: Map<string, readonly MessageMeta[]>, result: DraftCheck,
     path: ReadonlyArray<{ id: string; named: boolean }>, seen = new Set<string>(), named = false): Promise<void> {
+    // Without the headers, nobody knows if the draft has a link.
+    if (!draft.origin?.complete) throw new OriginUnresolvedError();
     seen.add(draft.id);
     const steps = [...path, { id: draft.id, named }];
     const visit = async (original: MessageMeta, byHeader: boolean) => {
@@ -174,14 +179,17 @@ export class DraftOrigins {
       if (original.bcc === null) throw new OriginUnresolvedError();
       await this.trace(account, source, original, threads, result, steps, seen, byHeader);
     };
-    const { ids, malformed } = parentsOf(draft.origin!);
+    const { ids, linked, malformed } = parentsOf(draft.origin);
     let wholeThread = malformed || !ids.length;
+    /** The emails that the lookups of the IDs gave. */
+    const byId = new Set<string>();
     for (const id of ids) {
       const near = (threads.get(draft.threadId) ?? []).filter((m) => m.id !== draft.id && m.origin?.messageId.some((value) => messageIds(value).includes(id)));
       const matches = near.length ? near : await this.once(`id ${account.id} ${id}`, () => source.byMessageId(id, this.budget.spend));
-      if (!matches) throw new OriginUnresolvedError();
-      if (!matches.length) { result.unknown = true; wholeThread = true; }
-      for (const original of matches) await visit(original, true);
+      if (!matches || matches.length > MAX_MATCHES) throw new OriginUnresolvedError();
+      const originals = matches.filter((m) => m.id !== draft.id);
+      if (!originals.length) wholeThread = true;
+      for (const original of originals) { byId.add(original.id); await visit(original, true); }
     }
     if (!wholeThread) return;
     let thread = threads.get(draft.threadId);
@@ -191,12 +199,15 @@ export class DraftOrigins {
     }
     // A thread without the draft is an incomplete answer. It never proves that there is no original.
     if (!thread.some((m) => m.id === draft.id)) throw new SourceUnavailableError("Gmail returned an incomplete thread.");
-    let others = 0;
+    let others = false;
     for (const m of thread) {
       if (m.id === draft.id || await this.kindOf(account, source, m, thread) === "confirmed") continue;
-      others++;
+      // An email that another ID names already does not explain the missing one.
+      if (!byId.has(m.id)) others = true;
       await visit(m, false);
     }
-    if (malformed && !others) result.unknown = true;
+    if (!linked || others) return;
+    if (!byId.size) throw new OriginUnresolvedError();
+    result.unknown = true;
   }
 }

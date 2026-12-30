@@ -806,7 +806,8 @@ export class GmailFlow {
       if (answers !== null && !hasMessage(others, answers)) {
         const named = self === null ? null : await reads.byMessageId(answers);
         elsewhere = (named ?? []).filter((id) => id !== self);
-        if (!elsewhere.length) gone = true;
+        // No other message of the thread has this Message-ID. So a result that is in the thread is another email than the original.
+        if (!elsewhere.length || others.some((message) => elsewhere.includes(message.id) && !hasMessage([message], answers))) gone = true;
       }
     }
     const inThread = (thread ?? []).map((message) => message.id);

@@ -32,6 +32,7 @@ function matchToken(m: FixtureMessage, raw: string): { ok: boolean; scope?: stri
   if (tok.startsWith("(")) ok = groupMatch(m, tok.slice(1, -1));
   else if (tok.startsWith("{")) ok = tokenize(tok.slice(1, -1)).some((t) => matchToken(m, t).ok);
   else if (/^in:/.test(tok)) { scope = tok.slice(3); ok = scope === "anywhere" ? true : scope === "inbox" ? m.labels.includes("INBOX") : m.labels.includes(scope.toUpperCase()); }
+  else if (/^rfc822msgid:/.test(tok)) ok = m.headers?.["Message-ID"] === `<${tok.slice(12)}>`;
   else if (/^category:/.test(tok)) ok = m.labels.includes(`CATEGORY_${tok.slice(9).toUpperCase() === "PRIMARY" ? "PERSONAL" : tok.slice(9).toUpperCase()}`);
   else if (/^(from|to|cc|bcc):/.test(tok)) { const [f, ...v] = tok.split(":"); ok = fieldMatch(m, f!, v.join(":")); }
   else if (/^after:\d+$/.test(tok)) ok = Date.parse(m.date) / 1000 >= Number(tok.slice(6));
@@ -67,7 +68,9 @@ export function fixtureBytes(a: { name: string; size: number; bytes?: Buffer }):
 
 export async function startFakeGmail(opts: { failSpamLookup?: boolean; profileAddress?: string; failAccount?: FixtureMessage["account"]; mailbox?: FixtureMessage[]; threadDrafts?: "marked" | "unmarked"; omitDraftMessageId?: boolean;
   /** The Gmail API does not know the draft IDs of the MCP tools ("missing"), or has another draft with the same ID ("other"). */
-  apiDrafts?: "missing" | "other"; omitDraftBcc?: boolean } = {}) {
+  apiDrafts?: "missing" | "other"; omitDraftBcc?: boolean;
+  /** The MCP tools give a draft with exactly the fields that Google documents for the view, and with addresses that have no display name. */
+  documentedDrafts?: boolean } = {}) {
   /** An error of the Gmail API for the paths that fit. */
   const api: { refuse: { path: RegExp; status: number; reason?: string } | null; calls: string[] } = { refuse: null, calls: [] };
   const queries: string[] = [];
@@ -192,7 +195,19 @@ export async function startFakeGmail(opts: { failSpamLookup?: boolean; profileAd
       return { content: [{ type: "text", text: JSON.stringify(body) }], structuredContent: body };
     });
     server.registerTool("list_labels", { inputSchema: {} }, async () => { calls.push("list_labels"); return { content: [{ type: "text", text: "{}" }], structuredContent: { labels: [] } }; });
-    const draftOf = (m: FixtureMessage, full: boolean, snippet = false) => ({ ...toMcp(m, full, snippet), id: `dr-${m.id}`, ...(!opts.omitDraftMessageId ? { messageId: m.id } : {}), labelIds: m.labels,
+    /**
+     * The documented fields: list_drafts has no sender, no messageId and no labels, and get_draft has no threadId and no messageId.
+     * developers.google.com/workspace/gmail/api/reference/mcp/tools_list/list_drafts and .../get_draft
+     */
+    const documented = (m: FixtureMessage, view: "list" | "get", full: boolean) => {
+      if (full) bodyReads.push(`mcp:${m.id}`);
+      const plain = (values: string[]) => values.map((value) => /<([^<>]+)>/.exec(value)?.[1] ?? value);
+      const list = (name: string, values: string[]) => values.length ? { [name]: plain(values) } : {};
+      return { id: `dr-${m.id}`, ...(view === "list" ? { threadId: m.threadId } : { sender: plain([m.from])[0], labelIds: m.labels, viewUrl: "https://mail.example/draft" }),
+        ...list("toRecipients", m.to), ...list("ccRecipients", m.cc), ...list("bccRecipients", m.headers?.Bcc ? [m.headers.Bcc] : []), date: m.date,
+        ...(full ? { subject: m.subject, plaintextBody: m.text, ...(view === "get" ? { snippet: m.text.slice(0, 32), htmlBody: m.html ?? "" } : {}) } : {}) };
+    };
+    const draftOf = (m: FixtureMessage, full: boolean, snippet = false, view: "list" | "get" = "get") => opts.documentedDrafts ? documented(m, view, full) : ({ ...toMcp(m, full, snippet), id: `dr-${m.id}`, ...(!opts.omitDraftMessageId ? { messageId: m.id } : {}), labelIds: m.labels,
       ...(m.headers?.Bcc && !opts.omitDraftBcc ? { bccRecipients: [m.headers.Bcc] } : {}) });
     server.registerTool("list_drafts", { inputSchema: { query: z.string().optional(), pageSize: z.number().optional(), pageToken: z.string().optional(), view: z.string().optional() } },
       async (args) => {
@@ -200,7 +215,7 @@ export async function startFakeGmail(opts: { failSpamLookup?: boolean; profileAd
         const found = evaluate(args.query ?? "", box(account).filter((m) => m.labels.includes("DRAFT")), { drafts: true });
         const start = Number(args.pageToken ?? 0);
         const size = args.pageSize ?? 20;
-        const drafts = found.slice(start, start + size).map((m) => draftOf(m, args.view !== "DRAFT_VIEW_METADATA_ONLY"));
+        const drafts = found.slice(start, start + size).map((m) => draftOf(m, args.view !== "DRAFT_VIEW_METADATA_ONLY", false, "list"));
         const body = drafts.length ? { drafts, ...(start + size < found.length ? { nextPageToken: String(start + size) } : {}) } : {};
         return { content: [{ type: "text", text: JSON.stringify(body) }], structuredContent: body };
       });

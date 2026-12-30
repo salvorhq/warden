@@ -12,7 +12,7 @@ import { AgentStore } from "../src/agents.js";
 import { SqliteAuditLog } from "../src/audit.js";
 import { PendingStore } from "../src/pending.js";
 import { RuleStore } from "../src/rules.js";
-import { UpstreamMcp } from "../src/upstream/mcp.js";
+import { UpstreamError, UpstreamMcp } from "../src/upstream/mcp.js";
 import { FakeApprover, lifecycleFor, StubResolver, tempDb, testConfig } from "./helpers.js";
 import { startFakeGmail } from "./helpers/fake-gmail.js";
 import { hostedApp, MemoryTokens, ALL_SCOPES } from "./helpers/hosted-app.js";
@@ -37,14 +37,37 @@ const draft = (over: Partial<FixtureMessage> = {}) => message("fwd", { from: "al
 const alone = (over: Partial<FixtureMessage> = {}) => draft({ threadId: "t-own", headers: { "Message-ID": "<fwd@drafts.example>" }, ...over });
 const plain = message("plain", { from: NEW, subject: "Plain", threadId: "t-plain" });
 
+const rpc = (result: Record<string, unknown>) => (id: number) => new Response(JSON.stringify({ jsonrpc: "2.0", id, result }), { headers: { "content-type": "application/json" } });
+const toolError = (code: number, status: string) => rpc({ isError: true, content: [{ type: "text", text: "Failed." }], structuredContent: { error: { code, status } } });
+/** One tools/call request that reached the network. `format`: the messageFormat. */
+interface Sent { tool: string; format?: string }
+type Answer = Response | Error | ((id: number) => Response);
+/** The answer of the network in place of the one of the fake. `nth` counts the requests with the same tool and format, from 1. */
+type Fault = (request: Sent, nth: number) => Answer | undefined;
+const COST: Record<string, number> = { get_draft: 45, get_thread: 110 };
+/** The query cost of each request of the check that reached the network, also of a retry. The read of the body is not a part of the check. */
+const costOf = (sent: Sent[]) => sent.filter((r) => r.format === "METADATA_ONLY" || r.format === "RAW").reduce((sum, r) => sum + (COST[r.tool] ?? 0), 0);
+
 async function setup(mailbox: FixtureMessage[], opts: Omit<NonNullable<Parameters<typeof startFakeGmail>[0]>, "mailbox"> = {}) {
   fake = await startFakeGmail({ documentedDrafts: true, mailbox: [plain, ...mailbox], ...opts });
   const db = tempDb(); const config = testConfig(); const rules = new RuleStore(db);
   const accounts = new EmailAccountStore(db); accounts.add("salvor", "alex@salvor.example", "mcp"); accounts.setStatus("salvor", "ok");
   const auth = { bearer: async () => fake.tokenFor("salvor"), refresh: async () => {} };
+  const sent: Sent[] = []; const network: { fault: Fault | null } = { fault: null };
+  const fetchImpl: typeof fetch = async (input, init) => {
+    const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+    if (body?.method === "tools/call") {
+      const request: Sent = { tool: body.params.name, format: body.params.arguments.messageFormat };
+      sent.push(request);
+      const answer = network.fault?.(request, sent.filter((r) => r.tool === request.tool && r.format === request.format).length);
+      if (answer instanceof Error) throw answer;
+      if (answer) return typeof answer === "function" ? answer(body.id) : answer;
+    }
+    return fetch(input, init);
+  };
   // The Gmail API is there, as in Warden Cloud, so a request to it shows in fake.api.calls.
   const source = new EmailSource({ accounts, ensureReady: async () => {}, ownerAliases: () => [], config: config.email, mcpOnly: true,
-    adapterFor: () => new GmailMcpAdapter(new UpstreamMcp({ url: fake.mcpUrl, allowlist: GMAIL_ALLOWLIST, ...auth }), async () => {}),
+    adapterFor: () => new GmailMcpAdapter(new UpstreamMcp({ url: fake.mcpUrl, allowlist: GMAIL_ALLOWLIST, fetchImpl, ...auth }), async () => {}),
     attachmentAdapterFor: () => new GmailApiAdapter({ base: fake.restBase, ...auth }) });
   const now = () => new Date("2026-10-14T00:00:00Z");
   const flow = new EmailFlow({ source, policy: new EmailPolicy(rules, new LabelStore(db), 0.7), config, now,
@@ -56,7 +79,7 @@ async function setup(mailbox: FixtureMessage[], opts: Omit<NonNullable<Parameter
   const read = (approve = false) => { if (approve) rule(`email://addr/${NEW}`, "ask"); return flow.read(ctx(approve), { chat: NEW, ...P }); };
   /** The formats of the get_draft calls of the check, and the number of get_thread calls. */
   const checks = () => ({ drafts: fake.draftFormats.filter((f) => f === "METADATA_ONLY" || f === "RAW"), threads: fake.calls.filter((c) => c === "get_thread").length });
-  return { accounts, flow, ctx, rule, read, checks };
+  return { accounts, flow, ctx, rule, read, checks, sent, network };
 }
 type Setup = Awaited<ReturnType<typeof setup>>;
 const subjects = (r: { chats: Array<{ messages: Array<{ subject?: string }> }> }) => r.chats.flatMap((c) => c.messages).map((m) => m.subject).sort();
@@ -121,6 +144,51 @@ describe("a reply or forward draft: get_thread gives the original", () => {
     }
   });
 
+  it("the draft itself with the ID of its message is not an original, and it does not hold the draft back", async () => {
+    const s = await setup([message("bank"), draft()], { documentedDrafts: false, threadDrafts: "unmarked" });
+    s.rule("email://domain/bank.example", "allow");
+    expect(subjects(await s.read())).toEqual(["Draft", "Plain"]);
+  });
+
+  it.each([["without the message ID of the draft", true], ["with the message ID of the draft", false]] as const)(
+    "another sender at the same time to the same people is another email (%s)", async (_name, documentedDrafts) => {
+      const same = { to: [NEW], date: "2026-10-13T09:00:00Z" };
+      const s = await setup([message("bank", same), message("legal", { ...same, from: "x@denied.example" }), draft()], { documentedDrafts });
+      s.rule("email://domain/bank.example", "allow");
+      s.rule("email://domain/denied.example", "allow");
+      expect(subjects(await s.read())).toContain("Draft");
+      s.rule("email://domain/denied.example", "deny");
+      expect(subjects(await s.read())).not.toContain("Draft");
+      expect(subjects(await s.read(true))).not.toContain("Draft");
+    });
+
+  it("an email that can be the draft or another email holds the draft back", async () => {
+    const s = await setup([message("bank"), message("twin", { from: "alex@salvor.example", to: [NEW], date: "2026-10-13T09:00:00Z", subject: "Plain", threadId: "t-b" }), draft()]);
+    s.rule("email:salvor:*", "allow");
+    const r = await s.read();
+    expect(subjects(r)).not.toContain("Draft");
+    expect(r.message).toBe(NOTE);
+    expect(subjects(await s.read(true))).not.toContain("Draft");
+  });
+
+  it("an absent thread holds the draft back, and an answer without messages does not", async () => {
+    const s = await setup([alone()]);
+    expect(subjects(await s.read())).toEqual(["Draft", "Plain"]);
+    s.network.fault = ({ tool }) => tool === "get_thread" ? toolError(404, "NOT_FOUND") : undefined;
+    await heldBack(s);
+  });
+
+  // A limit of Google's documented answers (docs/reference.md). It gives no Message-ID, so Warden cannot see that the header names another email.
+  it("a header that names an email outside the thread: the rules for the thread decide, without RAW", async () => {
+    const s = await setup([message("bank"), message("other", { threadId: "t-else", from: "x@denied.example" }), draft({ headers: { "In-Reply-To": "<other@bank.example>" } })]);
+    s.rule("email://domain/denied.example", "deny");
+    s.rule("email://domain/bank.example", "allow");
+    expect(subjects(await s.read())).toEqual(["Draft", "Plain"]);
+    expect(s.checks().drafts).not.toContain("RAW");
+    s.rule("email://domain/bank.example", "deny");
+    expect(subjects(await s.read(true))).toEqual(["Plain"]);
+  });
+
   it("a thread with more messages than get_thread gives holds the draft back", async () => {
     const s = await setup([message("bank"), draft()], { mcpThread: { messageCount: 4 } });
     s.rule("email://domain/bank.example", "allow");
@@ -129,14 +197,18 @@ describe("a reply or forward draft: get_thread gives the original", () => {
 });
 
 describe("RAW of a simple draft", () => {
+  // Google documents no Message-ID in get_thread. The tests with `ids` are for an answer that has one.
   const ids = { threadMessageIds: true };
 
-  it("an ID of the reply headers matches an email that get_thread gave: only that email counts", async () => {
+  it("an ID of the reply headers matches an email that get_thread gave: that email and each other one must pass", async () => {
     const s = await setup([message("bank"), message("legal", { from: "x@denied.example" }), draft()], ids);
     s.rule("email://domain/bank.example", "allow");
-    s.rule("email://domain/denied.example", "deny");
+    s.rule("email://domain/denied.example", "allow");
     expect(subjects(await s.read())).toEqual(["Draft", "Plain"]);
     expect(s.checks().drafts).toContain("RAW");
+    s.rule("email://domain/denied.example", "deny");
+    expect(subjects(await s.read(true))).toEqual(["Plain"]);
+    s.rule("email://domain/denied.example", "allow");
     s.rule("email://domain/bank.example", "deny");
     expect(subjects(await s.read(true))).toEqual(["Plain"]);
     expect(fake.api.calls).toEqual([]);
@@ -164,6 +236,28 @@ describe("RAW of a simple draft", () => {
 
   it.each([["an attachment", { attachments: FILE }, {}], ["more than one part", { html: "<p>Words</p>" }, {}], ["a refusal of Google", {}, { raw: "refused" }], ["no raw field", {}, { raw: "missing" }]] as Array<[string, Partial<FixtureMessage>, { raw?: "refused" | "missing" }]>)(
     "%s: without an original in the thread, Warden holds the draft back", async (_name, over, opts) => { await heldBack(await setup([alone(over)], opts)); });
+
+  it("an ID that matches the only email of the thread is a complete answer", async () => {
+    const s = await setup([message("bank"), draft()], ids);
+    s.rule("email://domain/bank.example", "allow");
+    expect(subjects(await s.read())).toEqual(["Draft", "Plain"]);
+  });
+
+  it.each([
+    ["a timeout", () => new DOMException("The operation timed out.", "TimeoutError")],
+    ["a timeout of the handshake", () => new UpstreamError("The upstream handshake timed out.")],
+    ["invalid JSON", () => rpc({ content: [{ type: "text", text: "{" }] })],
+    ["a temporary error of the tool", () => toolError(503, "UNAVAILABLE")],
+    ["a tool error without a type", () => rpc({ isError: true, content: [{ type: "text", text: "Try again." }] })],
+  ] as Array<[string, () => Answer]>)("%s: an approved read keeps its approval for a retry", async (_name, answer) => {
+    const s = await setup([alone()]);
+    s.network.fault = ({ format }) => format === "RAW" ? answer() : undefined;
+    const failed = await s.read(true);
+    expect(failed).toMatchObject({ status: "not_available", chats: [], pending: { request_id: expect.any(String) } });
+    s.network.fault = null;
+    expect(subjects(await s.flow.resume(s.ctx(), failed.pending!.request_id))).toEqual(["Draft", "Plain"]);
+    expect(s.accounts.get("salvor")!.status).toBe("ok");
+  });
 });
 
 describe("the limits of the check", () => {
@@ -177,6 +271,37 @@ describe("the limits of the check", () => {
     expect(r.message).toBe(NOTE);
     expect(s.checks().threads).toBe(3);
     expect(fake.calls.filter((c) => c === "list_drafts")).toHaveLength(1);
+  });
+
+  const limited = (status: number) => new Response("", { status, headers: { "retry-after": "0" } });
+  it.each([401, 429])("a retry after HTTP %i counts in the limit of 500 units", async (status) => {
+    const drafts = Array.from({ length: 3 }, (_, i) => [message(`o${i}`, { threadId: `t${i}` }), draft({ id: `f${i}`, threadId: `t${i}`, date: `2026-10-13T09:0${i}:00Z`, subject: `Draft ${i}` })]).flat();
+    const s = await setup(drafts);
+    s.rule("email://domain/bank.example", "allow");
+    // The first requests cost 465. The retry of the third get_thread does not fit.
+    s.network.fault = ({ tool }, nth) => tool === "get_thread" && nth === 3 ? limited(status) : undefined;
+    const r = await s.read(true);
+    expect(r).toMatchObject({ status: "ok", message: NOTE, pending: null });
+    expect(subjects(r)).toEqual(["Draft 1", "Draft 2", "Plain"]);
+    expect(costOf(s.sent)).toBe(465);
+    expect(s.accounts.get("salvor")!.status).toBe("ok");
+  });
+
+  it.each([401, 429])("a retry after HTTP %i that fits counts one time", async (status) => {
+    const s = await setup([message("bank"), draft()]);
+    s.rule("email://domain/bank.example", "allow");
+    s.network.fault = ({ tool }, nth) => tool === "get_thread" && nth === 1 ? limited(status) : undefined;
+    expect(subjects(await s.read())).toEqual(["Draft", "Plain"]);
+    expect(costOf(s.sent)).toBe(265);
+  });
+
+  it.each([401, 429])("a retry after HTTP %i counts in the limit of 250 units for a name", async (status) => {
+    const s = await setup([message("bank"), draft({ headers: { "In-Reply-To": "<bank@bank.example>", Bcc: "Quiet Person <quiet@hidden.example>" } })]);
+    s.rule("email:salvor:*", "allow");
+    s.network.fault = ({ tool }, nth) => tool === "get_thread" && nth === 1 ? limited(status) : undefined;
+    await s.flow.read(s.ctx(), { chat: "Quiet Person", ...P });
+    expect(costOf(s.sent)).toBe(155);
+    expect(s.accounts.get("salvor")!.status).toBe("ok");
   });
 
   it("a draft of around has no thread ID in the documented answer, so Warden holds it back", async () => {

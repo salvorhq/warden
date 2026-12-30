@@ -95,9 +95,16 @@ function parentsOf(origin: OriginHeaders): { ids: string[]; linked: boolean; mal
 }
 
 const addressesOf = (people: readonly Addr[]): string => JSON.stringify([...new Set(people.map((a) => a.address))].sort());
-/** get_thread can only give the draft itself by mistake. Without the ID of its message, the same date and the same people show it. */
-const isItself = (m: MessageMeta, draft: MessageMeta): boolean => m.id === draft.draftMessageId
-  || m.at === draft.at && addressesOf(m.to) === addressesOf(draft.to) && addressesOf(m.cc) === addressesOf(draft.cc);
+/**
+ * get_thread can only give the draft itself by mistake. Only the ID of its message proves that. Without that ID, a message with the same date,
+ * recipients and sender can be the draft or another email. Then nobody can tell, and Warden holds the draft back.
+ */
+function isItself(m: MessageMeta, draft: MessageMeta): boolean {
+  if (draft.draftMessageId !== undefined) return m.id === draft.draftMessageId;
+  if (m.at === draft.at && addressesOf(m.to) === addressesOf(draft.to) && addressesOf(m.cc) === addressesOf(draft.cc)
+    && (!m.from || !draft.from || m.from.address === draft.from.address)) throw new OriginUnresolvedError();
+  return false;
+}
 
 /**
  * The checks of the original emails of one agent call (HAR-130). Each lookup runs one time. Nothing stays after the call, and
@@ -164,7 +171,9 @@ export class DraftOrigins {
       if (draft.bcc === null) throw new OriginUnresolvedError();
       const threads = new Map(meta.origin && thread.length ? [[draft.threadId, thread]] : []);
       if (source.replyHeaders) {
-        const given = await this.once(`thread ${account.id} ${draft.threadId}`, () => source.thread(draft.threadId, this.budget.spend)) ?? [];
+        const given = await this.once(`thread ${account.id} ${draft.threadId}`, () => source.thread(draft.threadId, this.budget.spend));
+        // An absent thread does not show that the draft has no original. An answer without messages does.
+        if (!given) throw new OriginUnresolvedError();
         const others = given.filter((m) => !m.labelIds.includes("DRAFT") && !isItself(m, draft));
         // The reply headers matter when the thread has no original, or when they can say which email of the thread is the original.
         // Without them, the draft keeps its unknown link, so each other email of the thread counts, and there must be one.
@@ -186,6 +195,7 @@ export class DraftOrigins {
    * Adds the people of each original of `draft`. Each ID of its headers has its own lookup. For an ID that no email has, and for a header
    * that Warden cannot read, the other emails of the thread count. A draft with a reply header must get an original from one of the two.
    * Only a draft without a reply header, in a complete thread with only drafts, has no original.
+   * In Warden Cloud, each other email of the thread counts too, next to the ones that the headers name.
    * `path`: the messages from the first draft to this one, and `named` says that the headers of the message before it name it.
    */
   private async trace(account: Owner, source: DraftOriginSource, draft: MessageMeta, threads: Map<string, readonly MessageMeta[]>, result: DraftCheck,
@@ -218,7 +228,7 @@ export class DraftOrigins {
       if (!originals.length) wholeThread = true;
       for (const original of originals) { byId.add(original.id); await visit(original, true); }
     }
-    if (!wholeThread) return;
+    if (!wholeThread && !source.replyHeaders) return;
     let thread = threads.get(draft.threadId);
     if (!thread) {
       thread = await this.once(`thread ${account.id} ${draft.threadId}`, () => source.thread(draft.threadId, this.budget.spend)) ?? [];
@@ -233,7 +243,7 @@ export class DraftOrigins {
       if (!byId.has(m.id)) others = true;
       await visit(m, false);
     }
-    if (!linked || others) return;
+    if (!wholeThread || !linked || others) return;
     if (!byId.size) throw new OriginUnresolvedError();
     result.unknown = true;
   }

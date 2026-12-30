@@ -1,9 +1,9 @@
 import { z } from "zod";
 import type { UpstreamMcp } from "../../upstream/mcp.js";
-import { UpstreamError, UpstreamToolNotFoundError } from "../../upstream/mcp.js";
+import { UpstreamToolNotFoundError, UpstreamToolRefusedError } from "../../upstream/mcp.js";
 import { SourceUnavailableError } from "../types.js";
 import { messageIds } from "../../gmail/mime.js";
-import { MCP_UNITS, OriginUnresolvedError, type DraftOriginSource } from "./draft-origins.js";
+import { MCP_UNITS, OriginUnresolvedError, OverBudgetError, type DraftOriginSource, type Spend } from "./draft-origins.js";
 import { originalPeople } from "./gmail-api.js";
 import { rawReplyHeaders } from "./raw-draft.js";
 import { bccField, participantFields, type Addr, type GmailAdapter, type MessageBody, type MessageMeta, type ThreadMeta } from "./adapter.js";
@@ -32,8 +32,6 @@ function originalMeta(m: McpMessage): MessageMeta {
   const people = m.sender ? originalPeople([m.sender, ...(m.toRecipients ?? []), ...(m.ccRecipients ?? [])]) : null;
   return { ...toMeta(m), origin: { messageId: messageIds(m.messageId ?? ""), inReplyTo: [], references: [], complete: false, people, draftPeople: people } };
 }
-/** The tool itself gave an error, such as INVALID_ARGUMENT for a draft with an attachment. A failed request has a status or a cause. */
-const toolRefused = (error: unknown): boolean => error instanceof UpstreamError && error.status === undefined && error.cause === undefined;
 function parse<T>(schema: z.ZodType<T>, value: unknown): T {
   const result = schema.safeParse(value);
   if (!result.success) throw new SourceUnavailableError("Gmail MCP returned an invalid response.");
@@ -86,10 +84,11 @@ export class GmailMcpAdapter implements GmailAdapter {
   readonly marksSpam = false;
   constructor(private readonly upstream: UpstreamMcp, private readonly ensureReady: () => Promise<void>) {}
 
-  private async call(name: (typeof GMAIL_ALLOWLIST)[number], args: Record<string, unknown>, allowMissing = false): Promise<Record<string, unknown> | null> {
+  private async call(name: (typeof GMAIL_ALLOWLIST)[number], args: Record<string, unknown>, allowMissing = false, beforeSend?: () => void): Promise<Record<string, unknown> | null> {
     await this.ensureReady();
-    try { return await this.upstream.call(name, args); }
+    try { return await this.upstream.call(name, args, beforeSend); }
     catch (error) {
+      if (error instanceof OverBudgetError) throw error;
       if (allowMissing && error instanceof UpstreamToolNotFoundError && error.tool === name) {
         const target = name === "get_message" ? { kind: "message", id: args.messageId }
           : name === "get_draft" ? { kind: "draft", id: args.draftId }
@@ -149,45 +148,47 @@ export class GmailMcpAdapter implements GmailAdapter {
   }
 
   /**
-   * The lookups for the original email of a draft in Warden Cloud, with MCP calls only. `spend` runs right before each call. The thread of
-   * the draft gives the original. No lookup searches the mailbox.
+   * The lookups for the original email of a draft in Warden Cloud, with MCP calls only. `spend` runs right before each tool request, also
+   * before a retry. The thread of the draft gives the original. No lookup searches the mailbox.
    */
   origins(): DraftOriginSource {
+    const read = (name: "get_draft" | "get_thread", args: Record<string, unknown>, units: number, spend: Spend) => {
+      // When the budget has ended already, not even a session opens.
+      spend(0);
+      return this.call(name, args, true, () => spend(units));
+    };
     return {
       headers: async (draft, spend) => {
         if (!draft.id.startsWith("d-")) return null;
-        spend(MCP_UNITS.draft);
-        const response = await this.call("get_draft", { draftId: draft.id.slice(2), messageFormat: "METADATA_ONLY" }, true);
+        const response = await read("get_draft", { draftId: draft.id.slice(2), messageFormat: "METADATA_ONLY" }, MCP_UNITS.draft, spend);
         if (response === null) return null;
-        const read = parse(messageSchema, response);
-        if (read.id !== draft.id.slice(2)) throw new SourceUnavailableError("Gmail MCP returned another draft.");
+        const found = parse(messageSchema, response);
+        if (found.id !== draft.id.slice(2)) throw new SourceUnavailableError("Gmail MCP returned another draft.");
         // draftMeta uses the ID of the draft when there is no thread ID. Google documents the thread ID only for list_drafts.
         const known = draft.threadId === draft.id ? undefined : draft.threadId;
-        const threadId = read.threadId ?? known;
+        const threadId = found.threadId ?? known;
         if (!threadId || known && threadId !== known) return null;
-        return { ...draftMeta({ ...read, threadId }), origin: UNREAD_LINK };
+        return { ...draftMeta({ ...found, threadId }), origin: UNREAD_LINK };
       },
       replyHeaders: async (draft, spend) => {
-        spend(MCP_UNITS.draft);
-        await this.ensureReady();
-        let response: Record<string, unknown>;
-        try { response = await this.upstream.call("get_draft", { draftId: draft.id.slice(2), messageFormat: "RAW" }); }
+        let response: Record<string, unknown> | null;
+        try { response = await read("get_draft", { draftId: draft.id.slice(2), messageFormat: "RAW" }, MCP_UNITS.draft, spend); }
         catch (error) {
-          if (toolRefused(error)) return null;
-          throw new SourceUnavailableError("Gmail MCP failure", { cause: error });
+          // Google gives INVALID_ARGUMENT for a draft that has no RAW, such as one with an attachment. Each other error can be temporary.
+          if (error instanceof SourceUnavailableError && error.cause instanceof UpstreamToolRefusedError) return null;
+          throw error;
         }
-        const read = rawSchema.safeParse(response);
-        return read.success && read.data.raw && (read.data.id ?? draft.id.slice(2)) === draft.id.slice(2) ? rawReplyHeaders(read.data.raw) : null;
+        const found = rawSchema.safeParse(response);
+        return found.success && found.data.raw && (found.data.id ?? draft.id.slice(2)) === draft.id.slice(2) ? rawReplyHeaders(found.data.raw) : null;
       },
       thread: async (threadId, spend) => {
-        spend(MCP_UNITS.thread);
-        const response = await this.call("get_thread", { threadId, messageFormat: "METADATA_ONLY" }, true);
+        const response = await read("get_thread", { threadId, messageFormat: "METADATA_ONLY" }, MCP_UNITS.thread, spend);
         if (response === null) return null;
-        const read = parse(threadSchema.extend({ messageCount: z.number().nullish() }), response);
-        if (read.id !== threadId) throw new SourceUnavailableError("Gmail MCP returned another thread.");
-        const messages = read.messages ?? [];
+        const found = parse(threadSchema.extend({ messageCount: z.number().nullish() }), response);
+        if (found.id !== threadId) throw new SourceUnavailableError("Gmail MCP returned another thread.");
+        const messages = found.messages ?? [];
         // Google does not say if the count has the draft. More than one missing message can be an original that Warden does not see.
-        if ((read.messageCount ?? 0) > messages.length + 1) throw new OriginUnresolvedError();
+        if ((found.messageCount ?? 0) > messages.length + 1) throw new OriginUnresolvedError();
         return messages.map(originalMeta);
       },
       // The trace looks in the thread first. Without a match there, Warden cannot tell which email it is.

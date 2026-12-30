@@ -49,6 +49,7 @@ export function toMeta(m: ApiMessage): MessageMeta {
     at: new Date(Number(m.internalDate ?? 0)).toISOString(),
     ...(bcc !== undefined ? { bcc } : {}),
     origin: { messageId: headersOf(m.payload, "Message-ID"), inReplyTo: headersOf(m.payload, "In-Reply-To"), references: headersOf(m.payload, "References"),
+      complete: !!m.payload?.headers?.length,
       people: originalPeople([...from, ...to, ...cc, ...bccRaw]) },
   };
 }
@@ -231,9 +232,9 @@ export class GmailApiAdapter implements GmailAdapter {
         const matches: MessageMeta[] = [];
         for (const id of ids) {
           const found = await message(id, spend);
-          // It went away after the search, so nobody knows what it was.
-          if (!found) return null;
-          if (found.origin!.messageId.some((value) => messageIds(value).includes(messageId))) matches.push(found);
+          // It went away after the search, or Gmail gave no headers. So nobody knows what it is.
+          if (!found?.origin?.complete) return null;
+          if (found.origin.messageId.some((value) => messageIds(value).includes(messageId))) matches.push(found);
         }
         return ids.length && !matches.length ? null : matches;
       },

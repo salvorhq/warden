@@ -448,9 +448,15 @@ export class EmailFlow {
   private peopleOf(frame: Frame, account: string, meta: MessageMeta): Addr[] {
     return [meta.from, ...meta.to, ...meta.cc, ...(meta.bcc ?? []), ...(this.checkOf(frame, account, meta)?.own ?? [])].filter((a): a is Addr => a !== null);
   }
-  /** A draft of the MCP path that can still have a Bcc: the MCP answer has none, and Warden did not read the draft in the Gmail API yet. */
-  private bccUnseen(frame: Frame, account: string, meta: MessageMeta): boolean {
-    return !meta.origin && meta.bcc === undefined && meta.labelIds.includes("DRAFT") && !this.checkOf(frame, account, meta)?.own.length;
+  /** A draft of the MCP path that Warden did not read in the Gmail API yet. */
+  private apiUnread(frame: Frame, account: string, meta: MessageMeta): boolean {
+    return !meta.origin && meta.labelIds.includes("DRAFT") && !this.checkOf(frame, account, meta)?.own.length;
+  }
+  /** Such a draft can still have a Bcc: the MCP answer has none. */
+  private bccUnseen(frame: Frame, account: string, meta: MessageMeta): boolean { return meta.bcc === undefined && this.apiUnread(frame, account, meta); }
+  /** Such a draft can still name a person: the MCP answer can have an address without its display name. */
+  private namesUnseen(frame: Frame, account: string, meta: MessageMeta): boolean {
+    return this.bccUnseen(frame, account, meta) || this.apiUnread(frame, account, meta) && [...meta.to, ...meta.cc, ...(meta.bcc ?? [])].some((a) => !a.name);
   }
   /** True when this call could not check a draft that no rule denies. */
   private leftOut(frame: Frame): boolean {
@@ -555,7 +561,7 @@ export class EmailFlow {
       const candidates: CandidateEvidence[] = [];
       const failed: Array<{ people: Addr[]; error: unknown }> = [];
       for (const meta of messages) {
-        if (!meta.participantsValid || !people(meta).length && !this.bccUnseen(frame, account.id, meta)) continue;
+        if (!meta.participantsValid || !people(meta).length && !this.namesUnseen(frame, account.id, meta)) continue;
         const check = await this.checkDraft(frame, account, meta);
         const { verdict } = this.messageDecision(frame, account.id, meta);
         if (check?.stop && verdict !== "deny") {

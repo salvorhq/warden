@@ -2,7 +2,9 @@ import { afterEach, describe, expect, it } from "vitest";
 import { EmailAccountStore } from "../src/messages/email/accounts.js";
 import { EmailFlow } from "../src/messages/email/flow.js";
 import { GmailApiAdapter } from "../src/messages/email/gmail-api.js";
-import { GMAIL_ALLOWLIST, GmailMcpAdapter } from "../src/messages/email/gmail-mcp.js";
+import type { MessageMeta } from "../src/messages/email/adapter.js";
+import type { DraftOriginSource } from "../src/messages/email/draft-origins.js";
+import { GMAIL_ALLOWLIST, GmailMcpAdapter, mcpOrigins } from "../src/messages/email/gmail-mcp.js";
 import { EmailPolicy } from "../src/messages/email/policy.js";
 import { EmailSource } from "../src/messages/email/source.js";
 import { LabelStore } from "../src/messages/labels.js";
@@ -135,6 +137,31 @@ describe("a draft on the Gmail MCP path", () => {
     expect(subjects(await s.read(false, { chat: "alex@salvor.example" }))).not.toContain("Draft");
   });
 
+  it("a name that only the Gmail API gives finds the person: Google's MCP tools give addresses without names", async () => {
+    for (const over of [{ to: [], headers: { Bcc: "Quiet Person <quiet@hidden.example>" } }, { to: ["Quiet Person <quiet@hidden.example>"], headers: {} }, { to: [NEW], cc: ["Quiet Person <quiet@hidden.example>"], headers: {} }] as Array<Partial<FixtureMessage>>) {
+      const s = await setup({ documentedDrafts: true, mailbox: mailbox(draft(over)) });
+      s.rule("email:salvor:*", "allow");
+      expect(subjects(await s.read(false, { chat: "Quiet Person" }))).toEqual(["Draft"]);
+      expect(fake.api.calls).toContain("/drafts/dr-fwd");
+      s.rule("email://addr/quiet@hidden.example", "deny");
+      const r = await s.read(false, { chat: "Quiet Person" });
+      expect(r).toMatchObject({ chats: [] });
+      expect(r).not.toHaveProperty("candidates");
+      await fake.close();
+    }
+  });
+
+  it("the reads for the names stay in the limit of the name search, and an unread draft says so", async () => {
+    // Each draft costs 45 units: the draft, the search and the original. The name search has 250 units.
+    const drafts = Array.from({ length: 8 }, (_, i) => draft({ id: `f${i}`, threadId: `t-f${i}`, to: [], date: `2026-10-13T09:0${i}:00Z`, headers: { "Message-ID": `<f${i}@drafts.example>`, References: `<o${i}@bank.example>`, Bcc: "Quiet Person <quiet@hidden.example>" } }));
+    const s = await setup({ documentedDrafts: true, mailbox: [...drafts, ...drafts.map((_, i) => message(`o${i}`, {}))] });
+    s.rule("email:salvor:*", "allow");
+    const r = await s.flow.read(s.ctx(), { chat: "Quiet Person", ...P });
+    expect(r).toMatchObject({ status: "clarify", chats: [], candidates: [{ chat: "email://addr/quiet@hidden.example" }] });
+    expect(r.message).toContain(NOTE);
+    expect(fake.api.calls.filter((path) => path.startsWith("/drafts/"))).toHaveLength(6);
+  });
+
   it("a draft that get_thread gives without labels is a draft when the Gmail API lists it", async () => {
     const s = await setup({ threadDrafts: "unmarked", mailbox: [message("bank", { threadId: "t-b" }), message("mine", { from: NEW, subject: "Mine", threadId: "t-b" }), draft({ threadId: "t-b" })] });
     const around = "email://salvor/msg/mine";
@@ -148,5 +175,93 @@ describe("a draft on the Gmail MCP path", () => {
     fake.api.refuse = { path: /^\/drafts$/, status: 403, reason: "forbidden" };
     expect(subjects(await s.read())).toEqual(["Plain"]);
     usable(s);
+  });
+});
+
+describe("the documented fields of Google's MCP tools", () => {
+  /** The email of the bank and the reply draft of the owner. The accountant gets the reply, and a copy goes to the bank. */
+  const wire = (over: Partial<FixtureMessage> = {}) => [message("wire", { threadId: "t-wire", subject: "Wire instructions" }),
+    draft({ id: "reply", threadId: "t-wire", to: [NEW], subject: "Re: Wire instructions", headers: { "Message-ID": "<reply@drafts.example>", "In-Reply-To": "<wire@bank.example>", References: "<wire@bank.example>" }, ...over })];
+  const BOTH = ["Re: Wire instructions", "Wire instructions"];
+  const search = (s: Awaited<ReturnType<typeof setup>>, approve: boolean) => s.flow.search(s.ctx(approve), { query: "wire instructions", ...P });
+
+  it("the fixture has exactly the documented fields", async () => {
+    fake = await startFakeGmail({ documentedDrafts: true, mailbox: wire({ cc: ["Sam <sam@partner.example>"], headers: { Bcc: "Quiet Person <quiet@hidden.example>" } }) });
+    const mcp = new UpstreamMcp({ url: fake.mcpUrl, allowlist: GMAIL_ALLOWLIST, bearer: async () => fake.tokenFor("salvor"), refresh: async () => {} });
+    const { drafts } = await mcp.call("list_drafts", { view: "DRAFT_VIEW_METADATA_ONLY" }) as { drafts: object[] };
+    expect(drafts).toEqual([{ id: "dr-reply", threadId: "t-wire", toRecipients: [NEW], ccRecipients: ["sam@partner.example"], bccRecipients: ["quiet@hidden.example"], date: "2026-10-13T09:00:00Z" }]);
+    const one = await mcp.call("get_draft", { draftId: "dr-reply", messageFormat: "METADATA_ONLY" });
+    expect(Object.keys(one).sort()).toEqual(["bccRecipients", "ccRecipients", "date", "id", "labelIds", "sender", "toRecipients", "viewUrl"]);
+  });
+
+  it("the wire instructions: the result follows the rules for the bank and for the people of the draft", async () => {
+    const approved = await setup({ documentedDrafts: true, mailbox: wire() });
+    const r = await search(approved, true);
+    expect(subjects(r)).toEqual(BOTH);
+    expect(r.message).toBeNull();
+    approved.rule("email://domain/bank.example", "deny");
+    expect(subjects(await search(approved, true))).toEqual([]);
+    await fake.close();
+    const open = await setup({ documentedDrafts: true, mailbox: wire() });
+    open.rule("email:salvor:*", "allow");
+    expect(subjects(await search(open, false))).toEqual(BOTH);
+    open.rule("email://domain/bank.example", "ask");
+    expect(subjects(await open.read())).toEqual([]);
+    await fake.close();
+    const bcc = await setup({ documentedDrafts: true, mailbox: wire({ headers: { "In-Reply-To": "<wire@bank.example>", Bcc: "quiet@hidden.example" } }) });
+    bcc.rule("email://addr/quiet@hidden.example", "deny");
+    expect(subjects(await search(bcc, true))).toEqual(["Wire instructions"]);
+  });
+
+  it("an ordinary draft, a reply and a forward pass, also as the target of around, which has no thread ID", async () => {
+    const plainDraft = draft({ id: "own", threadId: "t-own", subject: "Own", headers: { "Message-ID": "<own@drafts.example>" } });
+    const s = await setup({ documentedDrafts: true, mailbox: [message("bank", {}), draft(), plainDraft, ...wire()] });
+    s.rule("email://domain/bank.example", "allow");
+    expect(subjects(await s.read())).toEqual(["Draft", "Own", "Re: Wire instructions"]);
+    for (const [id, subject] of [["fwd", "Draft"], ["own", "Own"], ["reply", "Re: Wire instructions"]]) expect(subjects(await s.read(false, { around: `email://salvor/msg/d-dr-${id}` }))).toEqual([subject]);
+  });
+
+  it("without a recipient and without a thread ID, the list of drafts gives the proof, and without a proof the draft stays back", async () => {
+    for (const messageId of ["<fwd@drafts.example>", null]) {
+      const s = await setup({ documentedDrafts: true, mailbox: mailbox(draft({ to: [], headers: { ...(messageId ? { "Message-ID": messageId } : {}), References: "<bank@bank.example>" } })) });
+      s.rule("email:salvor:*", "allow");
+      const r = await s.flow.read(s.ctx(), { around: "email://salvor/msg/d-dr-fwd", ...P });
+      expect(subjects(r)).toEqual(messageId ? ["Draft"] : []);
+      expect(r.message).toBe(messageId ? null : NOTE);
+      usable(s);
+      await fake.close();
+    }
+  });
+
+  it.each(["list", "around"] as const)("another draft with the same ID in the Gmail API stays back: %s", async (kind) => {
+    const s = await setup({ documentedDrafts: true, apiDrafts: "other" });
+    s.rule("email:salvor:*", "allow");
+    for (const approve of [false, true]) {
+      const r = await s.read(approve, kind === "around" ? { around: "email://salvor/msg/d-dr-fwd" } : {});
+      expect(r.message).toBe(NOTE);
+      expect(subjects(r)).toEqual(kind === "around" ? [] : ["Plain"]);
+    }
+  });
+});
+
+describe("the proof that both paths have the same draft", () => {
+  const meta = (over: Partial<MessageMeta> = {}): MessageMeta => ({ id: "d-1", threadId: "t1", from: null, to: [{ address: NEW, name: null }], cc: [], participantsValid: true, at: "2026-10-13T09:00:00.000Z", labelIds: ["DRAFT"], ...over });
+  const found = meta({ id: "m1", from: { address: "alex@salvor.example", name: "Alex" }, to: [{ address: NEW, name: "New" }], bcc: [{ address: "quiet@hidden.example", name: "Quiet" }],
+    origin: { messageId: ["<m1@drafts.example>"], inReplyTo: [], references: [], complete: true, people: null } });
+  const person = (address: string) => ({ address, name: null });
+  const noThread = { threadId: "d-1" };
+  const sender = { ...noThread, to: [], from: person("alex@salvor.example") };
+  it.each([
+    ["the message ID", { draftMessageId: "m1", ...noThread, to: [] }, null, true], ["another message ID", { draftMessageId: "m2" }, null, false],
+    ["the thread ID, without a sender, a message ID and a Bcc", {}, null, true], ["another thread ID", { threadId: "t2" }, null, false],
+    ["a recipient, without a thread ID", noThread, null, true], ["another recipient", { to: [person("x@y.example")] }, null, false], ["another Cc", { cc: [person("x@y.example")] }, null, false],
+    ["another Bcc", { bcc: [person("x@y.example")] }, null, false], ["another sender", { from: person("x@y.example") }, null, false],
+    ["only the sender, and the list has the draft", sender, "t1", true], ["only the sender, and the list has another thread", sender, "t2", false], ["only the sender, and the list does not have the draft", sender, null, false],
+  ] as Array<[string, Partial<MessageMeta>, string | null, boolean]>)("%s", async (_name, over, listed, same) => {
+    let asked = 0;
+    const api = { headers: async () => found } as unknown as DraftOriginSource;
+    const answer = await mcpOrigins(api, async () => { asked++; return listed; }).headers(meta(over), () => {});
+    expect(answer).toBe(same ? found : null);
+    expect(asked).toBe(over === sender ? 1 : 0);
   });
 });

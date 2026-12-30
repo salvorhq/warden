@@ -57,6 +57,21 @@ describe("a forward draft with its original in another thread", () => {
     }
   });
 
+  it.each(CHANGES)("%s is refused when the search gives an unrelated email that is in the thread already", async (_name, change) => {
+    const thread = (s: Setup, draftId: string) => s.box.messages.set("near", mail("near", { From: "kim@partner.example", To: "alex@salvor.example", "Message-ID": "<near@partner.example>" }, "x", { threadId: s.box.drafts.get(draftId)!.threadId }));
+    // Alone, and next to the real original.
+    for (const ids of [["near"], ["near", "msg1"], ["msg1", "near"]]) {
+      const s = setup();
+      const draftId = await forward(s);
+      thread(s, draftId);
+      s.box.before = (call) => { if (call.path === "/messages") s.box.nextRead = [Response.json({ messages: ids.map((id) => ({ id, threadId: "t" })) })]; };
+      expect(await change(s, draftId), ids.join()).toMatchObject({ status: "not_available", written: false, pending: null });
+      // The correct result of the search still works.
+      s.box.before = undefined;
+      expect((await change(s, draftId)).pending).not.toBeNull();
+    }
+  });
+
   it("each email with the ID counts for a Deny", async () => {
     const s = setup();
     const draftId = await forward(s);

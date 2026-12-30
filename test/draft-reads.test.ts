@@ -247,8 +247,56 @@ describe("the link to the original email", () => {
     }
   });
 
-  it("an original that is gone: a direct read gives nothing, and an approved read only when no Deny can apply", async () => {
-    const start = () => { const s = setup(); draft(s, "fwd", { References: "<gone@bank.example>" }); return s; };
+  it.each([["References", { References: "<gone@bank.example>" }], ["In-Reply-To", { "In-Reply-To": "<gone@bank.example>" }], ["a header without a valid ID", { "In-Reply-To": "Your mail of Monday" }]] as Array<[string, Headers]>)("an original that is gone (%s): no read gives the draft, also after an approval", async (_name, headers) => {
+    const s = setup();
+    draft(s, "fwd", headers);
+    // Another draft in the thread is no original.
+    draft(s, "other", { To: "kim@partner.example" }, { threadId: "t-fwd" });
+    expect(await read(s)).toMatchObject({ status: "ok", chats: [], message: NOTE });
+    asked(s);
+    expect(await read(s, yes())).toMatchObject({ status: "ok", chats: [], message: NOTE, pending: null });
+  });
+
+  it("an ID that no email has: the other emails of the thread count, and nothing stays unknown", async () => {
+    for (const headers of [{ References: "<gone@bank.example>" }, { "In-Reply-To": "<gone@bank.example>", References: "<gone@bank.example>" }] as Headers[]) {
+      const s = setup();
+      email(s, "b1", BANK, {}, { threadId: "t-b" });
+      draft(s, "reply", headers, { threadId: "t-b" });
+      bank(s, "allow");
+      const r = await read(s);
+      expect(subjects(r)).toEqual(["Draft reply"]);
+      expect(r).toMatchObject({ message: null, pending: null });
+      bank(s, "ask");
+      expect(subjects(await read(s))).toEqual([]);
+      asked(s);
+      expect(subjects(await read(s, yes()))).toEqual(["Draft reply"]);
+      bank(s, "deny");
+      expect(subjects(await read(s, yes()))).toEqual([]);
+    }
+  });
+
+  it("two IDs, and no email has one of them: the email of the other ID does not explain it", async () => {
+    const start = () => {
+      const s = setup();
+      email(s, "b1", BANK, {}, { threadId: "t-b" });
+      draft(s, "reply", { "In-Reply-To": "<b1@bank.example>", References: "<gone@bank.example>" }, { threadId: "t-b" });
+      bank(s, "allow");
+      return s;
+    };
+    const s = start();
+    expect(subjects(await read(s))).toEqual([]);
+    asked(s);
+    expect(subjects(await read(s, yes()))).toEqual(["Draft reply"]);
+    // One more email in the thread can be the missing one, so its rules count.
+    const more = start();
+    email(more, "p1", "kim@partner.example", {}, { threadId: "t-b" });
+    expect(subjects(await read(more))).toEqual(["Draft reply"]);
+    more.rule(PARTNER, "ask", "*");
+    expect(subjects(await read(more))).toEqual([]);
+  });
+
+  it("an original that names nobody: a direct read gives nothing, and an approved read only when no Deny can apply", async () => {
+    const start = () => { const s = setup(); email(s, "b1", "", { To: "" }); draft(s, "fwd", { References: "<b1@bank.example>" }); return s; };
     const s = start();
     expect(await read(s)).toMatchObject({ status: "ok", chats: [] });
     asked(s);
@@ -343,7 +391,7 @@ describe("email without labels (B2)", () => {
 
 describe("the evidence of the thread (M1)", () => {
   it("an original with people that Warden cannot read is unknown, not absent", async () => {
-    for (const headers of [{ Cc: "broken <" }, { From: "", To: "" }]) {
+    for (const headers of [{ Cc: "broken <" }, { From: "", To: "" }] as Headers[]) {
       const s = setup();
       email(s, "b1", BANK, headers, { threadId: "t-b" });
       draft(s, "reply", {}, { threadId: "t-b" });
@@ -375,6 +423,40 @@ describe("the evidence of the thread (M1)", () => {
     expect(failed).toMatchObject({ status: "not_available", chats: [], pending: { request_id: expect.any(String) } });
     s.box.before = undefined;
     expect(subjects((await s.check(failed.pending!.request_id)) as typeof failed)).toEqual(["Draft second"]);
+  });
+});
+
+describe("an answer of Gmail without headers (m2)", () => {
+  type Payload = { payload?: { headers?: unknown[] } };
+  const EMPTY: Array<[string, (m: Payload) => void]> = [["no payload", (m) => { delete m.payload; }], ["no headers", (m) => { m.payload = {}; }], ["an empty list of headers", (m) => { m.payload = { headers: [] }; }]];
+  /** Gmail leaves the headers of these messages out of each metadata answer. The answer with the text stays whole. */
+  const strip = (s: Setup, ids: string[], cut: (m: Payload) => void) => { s.box.metadata = (m) => { if (ids.includes(m.id)) cut(m); }; };
+  const find = (s: Setup, a?: FakeApprover) => s.app.emailMessages.search(s.ctx(a), { query: "words", ...P });
+
+  it.each(EMPTY)("%s: the draft stays back, because it can have a link that Warden does not see", async (_name, cut) => {
+    for (const labelIds of [["DRAFT"], undefined as unknown as string[]]) for (const approve of [false, true]) {
+      const s = setup();
+      s.box.messages.clear();
+      email(s, "b1", BANK);
+      draft(s, "fwd", { References: "<b1@bank.example>" }, { labelIds });
+      s.rule("email:work:*", approve ? "ask" : "allow", "*");
+      strip(s, ["m-fwd"], cut);
+      const r = await find(s, approve ? yes() : undefined);
+      expect(r.message).toBe(NOTE);
+      expect(JSON.stringify(r)).not.toContain("Copied words");
+      expect(JSON.stringify(r)).toContain("Bank words");
+    }
+  });
+
+  it("a search result without headers can be one more original, so the draft stays back", async () => {
+    const s = setup();
+    email(s, "b1", BANK);
+    email(s, "twin", "twin@twin.example", { "Message-ID": "<b1@bank.example>" });
+    draft(s, "fwd", { References: "<b1@bank.example>" });
+    bank(s, "allow");
+    strip(s, ["twin"], EMPTY[0]![1]);
+    asked(s);
+    expect(await read(s, yes())).toMatchObject({ chats: [], message: NOTE });
   });
 });
 
@@ -431,9 +513,40 @@ describe("which email is the original (m4)", () => {
     expect(subjects(await read(s))).toContain("Draft x");
   });
 
-  it("a reference to the draft itself names no original", async () => {
-    const s = parents({ References: "<x@drafts.example>" });
+  it("a reference to the draft itself names no original, so the emails of the thread count, and without one the draft stays back", async () => {
+    const s = parents({ References: "<x@drafts.example>" }, { threadId: "t-a" });
+    allow(s, "a");
     expect(subjects(await read(s))).toContain("Draft x");
+    const alone = parents({ References: "<x@drafts.example>" });
+    asked(alone);
+    expect(subjects(await read(alone, yes()))).not.toContain("Draft x");
+  });
+
+  it("an ID in a comment of a header is not an original, also in a header that is not valid", async () => {
+    for (const references of ["<a@id.example> (<b@id.example>)", "<a@id.example> (see (<c@id.example>) <b@id.example>)", "Mail <a@id.example> (<b@id.example>)", "Mail <a@id.example> (<b@id.example>"]) {
+      const s = parents({ References: references }, { threadId: "t-d" });
+      allow(s, "bcd");
+      s.rule("email://domain/a.example", "deny", "*");
+      expect(subjects(await read(s)), references).not.toContain("Draft x");
+      const open = parents({ References: references }, { threadId: "t-d" });
+      allow(open, "ad");
+      expect(subjects(await read(open)), references).toContain("Draft x");
+    }
+  });
+
+  it("an ID in a comment of a Message-ID does not make the email the original", async () => {
+    // In the thread, and as the only result of the search of the account.
+    for (const threadId of ["t-b", "t-x"]) {
+      const s = parents({ References: "<a@id.example>" }, { threadId });
+      s.box.messages.delete("a");
+      s.box.messages.get("b")!.payload.headers.find((h) => h.name === "Message-ID")!.value = "<b@id.example> (<a@id.example>)";
+      allow(s, "b");
+      asked(s);
+      const r = await read(s, yes());
+      expect(subjects(r)).not.toContain("Draft x");
+      expect(r.message).toBe(NOTE);
+      expect(lookups(s)).toBe(1);
+    }
   });
 
   it("outside the thread, each email of the account with the same ID must pass, and more than five stay unresolved", async () => {
@@ -457,6 +570,24 @@ describe("which email is the original (m4)", () => {
     allow(s, "a");
     expect(subjects(await read(s))).not.toContain("Draft x");
     s.rule("email://domain/twin.example", "allow", "*");
+    expect(subjects(await read(s))).toContain("Draft x");
+    expect(lookups(s)).toBe(0);
+    // The limit of the search counts here too: five emails can be the original, and six are not clear.
+    for (let i = 0; i < 3; i++) email(s, `twin${i}`, "twin@twin.example", { "Message-ID": "<a@id.example>" }, { threadId: "t-a" });
+    expect(subjects(await read(s))).toContain("Draft x");
+    email(s, "twin3", "twin@twin.example", { "Message-ID": "<a@id.example>" }, { threadId: "t-a" });
+    expect(subjects(await read(s))).not.toContain("Draft x");
+    asked(s);
+    const r = await read(s, yes());
+    expect(subjects(r)).not.toContain("Draft x");
+    expect(r.message).toBe(NOTE);
+    expect(lookups(s)).toBe(0);
+  });
+
+  it("a match in the thread is enough: an email with the same ID in another thread does not count", async () => {
+    const s = parents({ "In-Reply-To": "<a@id.example>" }, { threadId: "t-a" });
+    email(s, "twin", "twin@twin.example", { "Message-ID": "<a@id.example>" });
+    allow(s, "a");
     expect(subjects(await read(s))).toContain("Draft x");
     expect(lookups(s)).toBe(0);
   });

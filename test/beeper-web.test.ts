@@ -123,7 +123,7 @@ describe("the Integrations page", () => {
     const choices = dialogOf(picker, "beeper-accounts");
     expect(choices.match(/type="checkbox"/g)).toHaveLength(3);
     expect(choices).not.toContain(" checked");
-    expect(row(picker)).toContain("No account chosen");
+    expect(row(picker)).toContain("</h3></div>");
     const connection = connectionOf(picker);
     expect(await w.post("/beeper/accounts", [connection, ["account", "telegram"], ["account", "signal"]])).toMatchObject({ status: 303, location: "/connections?ok=beeper-accounts" });
     const page = await w.get("/connections?ok=beeper-accounts");
@@ -137,9 +137,11 @@ describe("the Integrations page", () => {
     expect(w.app.beeper!.status().accounts).toEqual([]);
   });
 
-  it("shows one account by name on line 2", async () => {
+  it("shows no count for one account, and names it in Details", async () => {
     const w = await web({ select: ["telegram"] });
-    expect(row(await w.get("/connections"))).toMatch(/<h3>Beeper<\/h3><p>.*Telegram \(Alex Example\)/);
+    const page = await w.get("/connections");
+    expect(row(page)).toContain("</h3></div>");
+    expect(dialogOf(page, "beeper-details")).toContain("<dt>Accounts</dt><dd>Telegram (Alex Example)</dd>");
   });
 
   it("puts an error in the form, keeps the address, and never repeats the token", async () => {

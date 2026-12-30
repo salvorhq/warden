@@ -60,6 +60,9 @@ interface Problem {
   reauth: boolean;
 }
 
+/** The one format of the label under each integration name. One account needs no label. The names of the accounts and other facts are in Details. */
+const accountLabel = (n: number) => n > 1 ? plural(n, "account", "accounts") : null;
+
 /** one row for each connector. */
 export interface ServiceRow {
   id: ConnectorId;
@@ -68,9 +71,8 @@ export interface ServiceRow {
   /** One line: what agents can do with it. */
   about: string;
   state: State;
-  /** The account or the workspace, when there is one. */
-  account: string | null;
-  /** Such as "3 accounts". */
+  /** The label under the name, from accountLabel(). null: fewer than two accounts, or Warden does not know the number.
+   *  Notion, Granola, Superlist and WhatsApp have one account at most. */
   count: string | null;
   /** What agents can do now, in a few words. Only for a connector that is on. */
   access?: string;
@@ -206,7 +208,7 @@ function serviceRow(s: ServiceRow, c: TableContext): Raw {
   const macOnly = rank(s, c) === 2;
   const name = CONNECTOR_NAME[s.id];
   const count = s.count ? html`<span class="count">${s.count}</span>` : "";
-  const meta = macOnly ? "Self-hosted macOS only" : s.account ? html`${s.account}${count ? html` · ${count}` : ""}` : count;
+  const meta = macOnly ? "Self-hosted macOS only" : count;
   const access = idle(s) || macOnly ? "" : s.state === "error" ? "Check access" : s.write
     ? html`<div class="info-title">Read and write${info(`access-${s.id}`, name, html`<p>${s.access}</p>`)}</div>` : "Read-only";
   const disconnectId = googleService(s) ? "disconnect-google" : `disconnect-${s.id}`;
@@ -277,14 +279,13 @@ function googleAccounts(view: Omit<ConnectionsView, "agents" | "whatsapp">): Goo
 }
 
 /** A Google service is on when one account can use it. It is broken only when an account that had it is broken. */
-function googleState(list: GoogleAccount[], pick: (a: GoogleAccount) => Access): Pick<ServiceRow, "state" | "count" | "account" | "checked"> & { full: boolean } {
+function googleState(list: GoogleAccount[], pick: (a: GoogleAccount) => Access): Pick<ServiceRow, "state" | "count" | "checked"> & { full: boolean } {
   const on = list.filter((a) => usable(pick(a)));
   const shown = on.length ? on : list.filter((a) => a.problem);
-  const account = shown.length === 1 ? shown[0]!.row.address : null;
-  const count = shown.length > 1 ? plural(shown.length, "account", "accounts") : null;
+  const count = accountLabel(shown.length);
   const full = on.some((a) => pick(a) === "full");
-  if (!list.length) return { state: "new", count, account, full };
-  return { state: on.length ? "ok" : shown.length ? "error" : "off", count, account, full };
+  if (!list.length) return { state: "new", count, full };
+  return { state: on.length ? "ok" : shown.length ? "error" : "off", count, full };
 }
 
 /** `hosted`: Warden there cannot change or delete an event. */
@@ -365,12 +366,12 @@ const NOTION_PROBLEM: Record<Exclude<NotionStatus["state"], "ok" | "not_connecte
 
 function notionService(n: NotionStatus, now: number): ServiceRow {
   const base = { id: "notion" as const, iconFile: CONNECTOR_ICON["notion"], about: "Read pages. Every change asks you, unless a custom rule allows it.", connect: upstreamConnect("notion"), disconnect: upstreamDisconnect("notion"),
-    write: true, access: "Read pages, change with approval unless a custom rule allows it", account: n.state === "not_connected" ? null : n.workspace };
+    write: true, access: "Read pages, change with approval unless a custom rule allows it" };
   if (n.state === "not_connected") return { ...base, state: "new", count: null, problems: [] };
   const review = n.hidden.length ? `${plural(n.hidden.length, "new tool is", "new tools are")} hidden until you review ${n.hidden.length === 1 ? "it" : "them"}` : "No new tools";
   const details = facts([["Workspace", n.workspace ?? "not named"], ["Tools that agents can use", n.tools], ["Tool review", review],
     ["Changed tools", n.changed.length ? n.changed.join(", ") : null], ["Hidden tools", n.hidden.length ? n.hidden.join(", ") : null], ["Last review", n.reviewedAt ? when(n.reviewedAt, now) : null]]);
-  if (n.state === "ok") return { ...base, state: "ok", count: plural(n.tools, "tool", "tools"), problems: [], details,
+  if (n.state === "ok") return { ...base, state: "ok", count: null, problems: [], details,
     ...(n.reviewedAt ? { checked: clockTime(n.reviewedAt, now) } : {}) };
   const fix = n.state === "unreadable" ? html`<p>Run this on the server:</p><p>${command("warden notion connect")}</p>`
     : html`<p>Run this on the server:</p><p>${command("warden notion check")}</p><p class="hint">To accept the tools, run ${command("warden notion check --accept")}.</p>`;
@@ -379,9 +380,9 @@ function notionService(n: NotionStatus, now: number): ServiceRow {
 
 function granolaService(g: GranolaStatus): ServiceRow {
   const base = { id: "granola" as const, iconFile: CONNECTOR_ICON.granola, about: "Read meeting notes and transcripts. Read only.", connect: upstreamConnect("granola"), disconnect: upstreamDisconnect("granola"),
-    access: "Read meetings", account: null };
+    access: "Read meetings" };
   if (g.state === "not_connected") return { ...base, state: "new", count: null, problems: [] };
-  if (g.state === "ok") return { ...base, state: "ok", count: "1 account", problems: [], details: facts([["Tools", "Checked and pinned"]]) };
+  if (g.state === "ok") return { ...base, state: "ok", count: null, problems: [], details: facts([["Tools", "Checked and pinned"]]) };
   const problem: Problem = g.state === "unreadable"
     ? { name: "Granola", text: "Warden cannot read its Granola sign-in.", action: "Reconnect", reauth: true, fix: html`<p>Run this on the server:</p><p>${command("warden granola connect")}</p>` }
     : { name: "Granola", text: "Warden has not checked Granola's tools yet.", action: "Review", reauth: false,
@@ -399,9 +400,9 @@ function superlistService(s: SuperlistStatus): ServiceRow {
   const base = { id: "superlist" as const, iconFile: CONNECTOR_ICON.superlist, about: "Read lists and tasks. Each new task asks you, unless a custom rule allows it.", connect: upstreamConnect("superlist"),
     disconnect: html`<p>Run this on the server:</p><p>${command("warden superlist disconnect")}</p>
 <p class="hint">This deletes the sign-in that Warden stored, and every rule that allows Superlist. Your Deny and Ask rules stay.</p>`,
-    write: true, access: "Read lists and tasks, add a task with approval unless a custom rule allows it", account: null };
+    write: true, access: "Read lists and tasks, add a task with approval unless a custom rule allows it" };
   if (s.state === "not_connected") return { ...base, state: "new", count: null, problems: [] };
-  if (s.state === "ok") return { ...base, state: "ok", count: "1 account", problems: [], details: facts([["Tools", "Checked and pinned"]]) };
+  if (s.state === "ok") return { ...base, state: "ok", count: null, problems: [], details: facts([["Tools", "Checked and pinned"]]) };
   const reauth = s.state === "unreadable";
   const fix = reauth ? html`<p>Run this on the server:</p><p>${command("warden superlist connect")}</p>
 <p class="hint">For another account, Warden deletes every rule that allows Superlist and closes the open requests. Your Deny and Ask rules stay.</p>`
@@ -421,15 +422,15 @@ const BRIDGE_ABOUT = "The bridge reads WhatsApp messages and attachments from yo
 
 function whatsappService(wa: ConnectionsView["whatsapp"], now: number, bridge?: ConnectionsView["whatsappBridge"]): ServiceRow {
   // Pairing decides the row. The page makes no request to the Mac.
-  if (bridge) return { id: "whatsapp", iconFile: CONNECTOR_ICON["whatsapp"], about: BRIDGE_ABOUT, access: "Read only", account: "Messages and attachments", count: null,
+  if (bridge) return { id: "whatsapp", iconFile: CONNECTOR_ICON["whatsapp"], about: BRIDGE_ABOUT, access: "Read only", count: null,
     state: bridge.paired ? "ok" : "new", problems: [], details: html`<p>${BRIDGE_ABOUT}</p>` };
-  const base = { id: "whatsapp" as const, iconFile: CONNECTOR_ICON["whatsapp"], about: "Search and read chats on this Mac. Read only.", access: "Read only", account: null,
+  const base = { id: "whatsapp" as const, iconFile: CONNECTOR_ICON["whatsapp"], about: "Search and read chats on this Mac. Read only.", access: "Read only",
     connect: html`<p>WhatsApp uses the WhatsApp desktop app on the server. Run this on the server:</p><p>${command("warden setup")}</p>
 <p class="hint">Give the WhatsApp reader Full Disk Access in System Settings. Then run ${command("warden service restart")} and ${command("warden whatsapp check")}.</p>` };
   // never set up is "Not set up" with Connect. Only a reader that was set up and now fails needs attention.
   if (!wa.ok && wa.cause === "not_configured") return { ...base, state: "new", count: null, problems: [] };
-  if (wa.ok) return { ...base, state: "ok", count: plural(wa.chats, "chat", "chats"), problems: [],
-    details: facts([["Newest message", wa.lastMessageAt ? when(wa.lastMessageAt, now) : "none yet"]]) };
+  if (wa.ok) return { ...base, state: "ok", count: null, problems: [],
+    details: facts([["Chats", wa.chats], ["Newest message", wa.lastMessageAt ? when(wa.lastMessageAt, now) : "none yet"]]) };
   return { ...base, state: "error", count: null, problems: [{ name: "WhatsApp", text: WHATSAPP_PROBLEM[wa.cause] ?? "Warden cannot read WhatsApp.", action: "Check", reauth: false,
     fix: html`<p>Run this on the server:</p><p>${command("warden whatsapp check")}</p>${wa.detail ? html`<p class="hint">${wa.detail}</p>` : ""}` }] };
 }
@@ -439,7 +440,8 @@ function beeperService(b: BeeperStatus, now: number): ServiceRow {
   const base = { id: "beeper" as const, iconFile: CONNECTOR_ICON.beeper, about: "Read chats, write drafts and send messages. Every send asks you.", write: true,
     access: b.drafts ? "Read chats with approval, unless a rule allows it. Each draft asks you, unless a rule allows drafts in that chat. Each send always asks you."
       : "Read chats with approval, unless a rule allows it. Each send always asks you. This version of Beeper has no drafts for Warden.",
-    account: chosen.length === 1 ? `${chosen[0]!.network}${chosen[0]!.user ? ` (${chosen[0]!.user})` : ""}` : null, count: chosen.length > 1 ? plural(chosen.length, "account", "accounts") : null };
+    // The accounts of an unreadable connection are not known.
+    count: b.state === "ok" ? accountLabel(chosen.length) : null };
   if (b.state === "not_connected") return { ...base, state: "new", problems: [] };
   const again = html`<p>Disconnect Beeper, then connect it again. On the server, you can also run ${command("warden connect beeper")}.</p>`;
   if (b.problem) return { ...base, state: "error", problems: [{ name: "Beeper", text: `${b.problem.detail}.`, action: "Check", reauth: false, fix: html`<p>${b.problem.fix}</p>` }] };
@@ -449,7 +451,7 @@ function beeperService(b: BeeperStatus, now: number): ServiceRow {
   const manage = { label: "Accounts", href: "/connections?beeper=accounts" };
   const on = { ...base, details, manage, disconnect: html`${BEEPER_DISCONNECT_WARNING}`, ...(b.connectedAt ? { checked: clockTime(b.connectedAt, now) } : {}) };
   if (chosen.length) return { ...on, state: "ok", problems: [] };
-  return { ...on, count: "No account chosen", state: "error", problems: [{ name: "Beeper", text: "Choose the accounts that agents can use.", action: "Choose accounts", reauth: false,
+  return { ...on, state: "error", problems: [{ name: "Beeper", text: "Choose the accounts that agents can use.", action: "Choose accounts", reauth: false,
     fix: html`<p><a class="button small ghost" href="${manage.href}">Choose accounts</a></p>` }] };
 }
 

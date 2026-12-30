@@ -2,7 +2,7 @@ import { z } from "zod";
 import type { UpstreamMcp } from "../../upstream/mcp.js";
 import { UpstreamToolNotFoundError } from "../../upstream/mcp.js";
 import { SourceUnavailableError } from "../types.js";
-import { participantFields, type Addr, type GmailAdapter, type MessageBody, type MessageMeta, type ThreadMeta } from "./adapter.js";
+import { participantFields, type Addr, type DraftRevision, type GmailAdapter, type MessageBody, type MessageMeta, type ThreadMeta } from "./adapter.js";
 
 /** The only Gmail MCP tools Warden calls. All are read-only. */
 export const GMAIL_ALLOWLIST = ["search_threads", "get_thread", "get_message", "list_labels", "list_drafts", "get_draft"] as const;
@@ -17,7 +17,16 @@ const messageSchema = z.object({
   addressDisplayNames: z.array(z.object({ emailAddress: z.string().optional(), displayName: z.string().optional() })).optional(),
 });
 type McpMessage = z.infer<typeof messageSchema>;
-const threadSchema = z.object({ id: z.string().min(1), messages: z.array(messageSchema).optional() });
+const threadSchema = z.object({ id: z.string().min(1), messages: z.array(messageSchema).optional(),
+  messageCount: z.number().int().nonnegative().nullish() });
+/** search_threads gives at most this many messages of a thread. get_thread gives them all. */
+const SEARCH_MESSAGES = 5;
+const THREAD_BATCH = 8;
+/** Without a count, a full list can be a cut one. */
+const isCut = (t: z.infer<typeof threadSchema>): boolean => {
+  const given = t.messages?.length ?? 0;
+  return typeof t.messageCount === "number" ? t.messageCount > given : given >= SEARCH_MESSAGES;
+};
 function parse<T>(schema: z.ZodType<T>, value: unknown): T {
   const result = schema.safeParse(value);
   if (!result.success) throw new SourceUnavailableError("Gmail MCP returned an invalid response.");
@@ -36,6 +45,13 @@ function baseMeta(m: McpMessage): MessageMeta {
     ...participantFields(m.sender ?? "", m.toRecipients ?? [], m.ccRecipients ?? []),
     at: at.toISOString(), labelIds: m.labelIds ?? [] };
 }
+function draftRevision(d: McpMessage): DraftRevision {
+  return { messageId: d.messageId ?? null, fields: d.date === undefined ? null
+    : JSON.stringify([new Date(d.date).getTime(), d.threadId ?? null, d.sender ?? "", d.toRecipients ?? [], d.ccRecipients ?? []]) };
+}
+/** The message ID decides when both sides have one. Else the date and the participants must be there and equal. */
+const sameRevision = (a: DraftRevision, b: DraftRevision): boolean =>
+  a.messageId !== null && b.messageId !== null ? a.messageId === b.messageId : a.fields !== null && a.fields === b.fields;
 const cursorSchema = z.object({ t: z.string().nullable(), d: z.string().nullable() });
 
 /** both lists share a bounded page, because search_threads excludes drafts. */
@@ -48,7 +64,7 @@ export class GmailMcpAdapter implements GmailAdapter {
   private readonly toMeta = (m: McpMessage): MessageMeta => this.o.displayNames ? named(baseMeta(m), m) : baseMeta(m);
   private draftMeta(d: McpMessage): MessageMeta {
     const meta = this.toMeta({ ...d, id: `d-${d.id}` });
-    return { ...meta, labelIds: [...new Set([...meta.labelIds, "DRAFT"])] };
+    return { ...meta, labelIds: [...new Set([...meta.labelIds, "DRAFT"])], draft: draftRevision(d) };
   }
 
   private async call(name: (typeof GMAIL_ALLOWLIST)[number], args: Record<string, unknown>, allowMissing = false): Promise<Record<string, unknown> | null> {
@@ -81,7 +97,7 @@ export class GmailMcpAdapter implements GmailAdapter {
         view: "THREAD_VIEW_METADATA_ONLY", ...(cursor.t ? { pageToken: cursor.t } : {}) });
       const r = parse(z.object({ threads: z.array(threadSchema).optional(), nextPageToken: z.string().optional() }), response);
       if ((r.threads?.length ?? 0) > pageSize) throw new SourceUnavailableError("Gmail exceeded the requested page size.");
-      threads.push(...(r.threads ?? []).map((t) => ({ id: t.id, messages: (t.messages ?? []).map(this.toMeta) })));
+      threads.push(...await this.complete(r.threads ?? []));
       cursor.t = r.nextPageToken || null;
     }
     const remaining = size - threads.length;
@@ -94,6 +110,23 @@ export class GmailMcpAdapter implements GmailAdapter {
       cursor.d = r.nextPageToken || null;
     }
     return { threads, next: cursor.t !== null || cursor.d !== null ? Buffer.from(JSON.stringify(cursor)).toString("base64url") : null };
+  }
+
+  /** The threads of one search page, each with all its messages. At most one get_thread for each thread of the page. */
+  private async complete(found: Array<z.infer<typeof threadSchema>>): Promise<ThreadMeta[]> {
+    const out: ThreadMeta[] = [];
+    for (let i = 0; i < found.length; i += THREAD_BATCH) {
+      const batch = await Promise.all(found.slice(i, i + THREAD_BATCH).map(async (t): Promise<ThreadMeta | null> => {
+        if (!isCut(t)) return { id: t.id, messages: (t.messages ?? []).map(this.toMeta) };
+        const full = await this.thread(t.id);
+        if (full && full.id !== t.id) throw new SourceUnavailableError("Gmail MCP returned another thread.");
+        // Drafts come only from list_drafts, with their draft ID.
+        return full && { id: full.id, messages: full.messages.filter((m) => !m.labelIds.includes("DRAFT")) };
+      }));
+      // null: the thread was deleted after the search.
+      out.push(...batch.filter((t): t is ThreadMeta => t !== null));
+    }
+    return out;
   }
 
   async thread(id: string): Promise<ThreadMeta | null> {
@@ -125,13 +158,15 @@ export class GmailMcpAdapter implements GmailAdapter {
     return draft ? messageId : message.threadId!;
   }
 
-  async body(messageId: string): Promise<MessageBody | null> {
+  async body(messageId: string, draft?: DraftRevision): Promise<MessageBody | null> {
     const response = messageId.startsWith("d-")
       ? await this.call("get_draft", { draftId: messageId.slice(2), messageFormat: "FULL_CONTENT" }, true)
       : await this.call("get_message", { messageId, messageFormat: "FULL_CONTENT" }, true);
     if (response === null) return null;
     const m = parse(messageSchema, response);
     if (m.id !== (messageId.startsWith("d-") ? messageId.slice(2) : messageId)) throw new SourceUnavailableError("Gmail MCP returned another message.");
+    // The rules judged the participants of `draft`. The content of another revision can have other participants.
+    if (draft && !sameRevision(draft, draftRevision(m))) throw new SourceUnavailableError("The Gmail draft changed during the read.");
     return { id: messageId, subject: m.subject ?? "", text: m.plaintextBody ?? "", html: m.htmlBody || null,
       attachments: (m.attachments ?? []).map((a) => ({ name: a.filename ?? "attachment", type: a.mimeType ?? "application/octet-stream", size: null })) };
   }

@@ -990,7 +990,9 @@ export class DriveFlow {
         // A key match counts only in the same folder and when no rule denies the file.
         const keyed: ApiFile[] = [];
         if (!viaApproval) {
-          const found = await api.list(`${literal(call.folder)} in parents and appProperties has { key='warden_key' and value=${literal(call.key)} } and trashed = false`, { limit: 5, pageToken: null });
+          const query = `${literal(call.folder)} in parents and appProperties has { key='warden_key' and value=${literal(call.key)} } and trashed = false`;
+          const page = { limit: 5, pageToken: null };
+          const found = await (api.listForWrite ? api.listForWrite(query, page) : api.list(query, page));
           // The earlier file is judged as this create call is: a create-only folder rule does not cover a search.
           for (const f of found.files) if (parentsOf(f).includes(call.folder) && (await decideFor(f, "create")).kind !== "deny") keyed.push(f);
         }

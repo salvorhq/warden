@@ -63,6 +63,29 @@ describe("hosted Gmail", () => {
     expect(restOf(h)).toEqual([]);
   });
 
+  it("a draft that changes between the search and the read is not delivered", async () => {
+    for (const edited of [false, true]) {
+      const h = hostedApp();
+      h.app.rules.setOwnerRule("*", "email:*", "allow");
+      const draft = { id: "dr1", messageId: "m7", threadId: "t7", toRecipients: [h.google.c.peer], date: "2026-12-14T10:00:00Z" };
+      h.google.tool.answer = (tool) => {
+        const result = tool === "search_threads" ? {} : tool === "list_drafts" ? { drafts: [draft] }
+          : tool === "get_draft" ? { ...draft, ...(edited ? { messageId: "m8", toRecipients: ["other@example.org"] } : {}), subject: "Draft", plaintextBody: "draft text" } : undefined;
+        return result && { content: [], structuredContent: result };
+      };
+      const r = await search(h);
+      expect([r.status, JSON.stringify(r).includes("draft text")]).toEqual(edited ? ["not_available", false] : ["ok", true]);
+    }
+  });
+
+  it("the audit names the path that Warden used, not the path of the row", async () => {
+    const h = hostedApp();
+    h.app.rules.setOwnerRule("*", "email:*", "allow");
+    await search(h);
+    expect(h.app.emailAccounts.get("work")!.path).toBe("api");
+    expect(h.app.audit.tail(1)[0]!.entry.args!.paths).toBe(JSON.stringify({ work: "mcp" }));
+  });
+
   it("the account check reads the labels through MCP, accepts {} and makes no REST request", async () => {
     const h = hostedApp();
     expect((await check(h)).lines).toEqual(["work: ok: 1 labels."]);
@@ -109,11 +132,39 @@ describe("hosted Calendar", () => {
     expect(new URL(h.google.calls.find((u) => isTool(u, "list_events"))!).searchParams.get("calendarId")).toBe(h.google.c.owner);
   });
 
-  it("a new event is refused and no write reaches Google", async () => {
-    const h = hostedApp({ scope: `${GMAIL_READONLY} ${CALENDAR_READONLY} ${CALENDAR_EVENTS}` });
-    const r = await h.app.calendar.createEvent(h.ctx(), { calendar: IDS.calendar, title: "New", start: "2026-12-17T10:00:00Z", end: "2026-12-17T11:00:00Z", purpose: "add" });
-    expect([r.status, r.pending, r.created]).toEqual(["not_available", null, false]);
-    expect(toolsOf(h)).toEqual(["list_calendars"]);
+  const WRITE = { scope: `${GMAIL_READONLY} ${CALENDAR_READONLY} ${CALENDAR_EVENTS}` };
+  const EVENT = { calendar: IDS.calendar, title: "New", start: "2026-12-17T10:00:00Z", end: "2026-12-17T11:00:00Z", purpose: "add" };
+
+  it("a new event waits for the approval, and then goes to the REST API one time", async () => {
+    const h = hostedApp(WRITE);
+    const asked = await h.app.calendar.createEvent(h.ctx(), EVENT);
+    expect([asked.created, h.google.writes]).toEqual([false, []]);
+    h.app.owner.decide(asked.pending!.request_id, "allow_once");
+    const done = await h.app.calendar.resume(h.ctx(), asked.pending!.request_id);
+    expect([done.status, done.created, done.events[0]!.title]).toEqual(["ok", true, "New"]);
+    expect(h.google.writes.map((w) => [w.method, w.url.pathname, w.body.summary])).toEqual([["POST", `/calendar/v3/calendars/${encodeURIComponent(IDS.calendar)}/events`, "New"]]);
+    expect(h.global).not.toHaveBeenCalled();
+  });
+
+  it("a read-only calendar, a deny and a denied approval send no write", async () => {
+    const reader = hostedApp(WRITE);
+    reader.google.calendarRole.value = "reader";
+    const r = await reader.app.calendar.createEvent(reader.ctx(), EVENT);
+    expect([r.status, r.pending, reader.app.audit.tail(1)[0]!.entry.note]).toEqual(["not_available", null, "read_only_calendar"]);
+    const denied = hostedApp(WRITE);
+    denied.app.rules.setOwnerRule("*", `gcal:calendar:${IDS.calendar}`, "deny");
+    expect((await denied.app.calendar.createEvent(denied.ctx(), EVENT)).status).toBe("not_available");
+    const refused = hostedApp(WRITE);
+    const asked = await refused.app.calendar.createEvent(refused.ctx(), EVENT);
+    refused.app.owner.decide(asked.pending!.request_id, "deny");
+    expect((await refused.app.calendar.resume(refused.ctx(), asked.pending!.request_id)).created).toBe(false);
+    expect([reader, denied, refused].flatMap((h) => h.google.writes)).toEqual([]);
+  });
+
+  it("without the write scope a new event makes no Google call", async () => {
+    const h = hostedApp({ scope: `${GMAIL_READONLY} ${CALENDAR_READONLY}` });
+    expect((await h.app.calendar.createEvent(h.ctx(), EVENT)).status).toBe("not_available");
+    expect(h.google.calls).toEqual([]);
   });
 });
 
@@ -147,17 +198,56 @@ describe("hosted Drive", () => {
     expect((await deep.app.drive.getFile(deep.ctx(), { file: FILE, purpose: "read" })).status).toBe("not_available");
   });
 
-  it("a write with the full scope makes no change and is not left as unknown", async () => {
-    const h = hostedApp({ scope: `${GMAIL_READONLY} https://www.googleapis.com/auth/drive` });
-    h.app.rules.setOwnerRule("*", `gdrive:folder:${IDS.folder}`, "allow", "update");
-    h.app.rules.setOwnerRule("*", `gdrive:folder:${IDS.folder}`, "ask", "read");
+  const FULL = { scope: `${GMAIL_READONLY} https://www.googleapis.com/auth/drive` };
+  const states = (h: App) => (h.db.prepare("SELECT state FROM write_executions").all() as Array<{ state: string }>).map((x) => x.state);
+  type Drive = App["app"]["drive"];
+  const approve = async (h: App, work: ReturnType<Drive["updateFile"]>) => {
+    const asked = await work;
+    expect([asked.pending === null, h.google.writes]).toEqual([false, []]);
+    h.app.owner.decide(asked.pending!.request_id, "allow_once");
+    return h.app.drive.resume(h.ctx(), asked.pending!.request_id);
+  };
+
+  it.each([
+    ["create", (d: Drive, h: App) => d.createFile(h.ctx(), { name: "Note", type: "file", content: "hello", folder: `gdrive:folder:${IDS.folder}`, purpose: "save" } as never), ["POST", "/upload/drive/v3/files"]],
+    ["update", (d: Drive, h: App) => d.updateFile(h.ctx(), { file: FILE, name: "New name", purpose: "rename" }), ["PATCH", `/drive/v3/files/${IDS.file}`]],
+    ["move", (d: Drive, h: App) => d.moveFile(h.ctx(), { file: FILE, folder: `gdrive:folder:${IDS.upper}`, purpose: "sort" }), ["PATCH", `/drive/v3/files/${IDS.file}`]],
+  ] as const)("%s waits for the approval, and then goes to the REST API one time", async (_name, run, sent) => {
+    const h = hostedApp(FULL);
+    h.app.rules.setOwnerRule("*", `gdrive:folder:${IDS.upper}`, "ask");
     h.google.files[IDS.file]!.owners = [{ me: true }];
-    const r = await h.app.drive.updateFile(h.ctx(), { file: FILE, name: "New name", purpose: "rename" });
-    if (r.pending) { h.app.owner.decide(r.pending.request_id, "allow_once"); await h.app.lifecycle.resume(h.ctx(), r.pending.request_id); }
-    const states = (h.db.prepare("SELECT state FROM write_executions").all() as Array<{ state: string }>).map((x) => x.state);
-    expect(states).toEqual(["failed_before_send"]);
-    expect(toolsOf(h).every((t) => t === "get_file_metadata")).toBe(true);
-    expect(restOf(h)).toEqual([]);
+    const done = await approve(h, run(h.app.drive, h));
+    expect(done.status).toBe("ok");
+    expect(h.google.writes.map((w) => [w.method, w.url.pathname])).toEqual([[...sent]]);
+    expect(states(h)).toEqual(["succeeded"]);
+    // The reads around the write stay on MCP.
+    expect(toolsOf(h)).toContain("get_file_metadata");
+    expect(restOf(h).filter((p) => p === `/drive/v3/files/${IDS.file}`)).toHaveLength(sent[0] === "PATCH" ? 1 : 0);
+  });
+
+  it("a repeated create under an allow rule finds the first file and makes no second one", async () => {
+    const h = hostedApp(FULL);
+    h.app.rules.setOwnerRule("*", `gdrive:folder:${IDS.folder}`, "allow", "create");
+    const create = () => h.app.drive.createFile(h.ctx(), { name: "Note", type: "file", content: "hello", folder: `gdrive:folder:${IDS.folder}`, purpose: "save" } as never);
+    const first = await create();
+    expect(first.status).toBe("ok");
+    expect((await create()).files[0]!.id).toBe(first.files[0]!.id);
+    expect(h.google.writes).toHaveLength(1);
+  });
+
+  it("the read-only scope, a deny and a file in the trash send no write (Gap #3a)", async () => {
+    const rename = (h: App) => h.app.drive.updateFile(h.ctx(), { file: FILE, name: "New name", purpose: "rename" });
+    const readOnly = hostedApp();
+    const denied = hostedApp(FULL);
+    denied.app.rules.setOwnerRule("*", `gdrive:folder:${IDS.folder}`, "deny");
+    const trashed = hostedApp(FULL);
+    for (const h of [readOnly, trashed]) h.app.rules.setOwnerRule("*", `gdrive:folder:${IDS.folder}`, "ask");
+    for (const h of [readOnly, denied]) expect((await rename(h)).status).toBe("not_available");
+    const asked = await rename(trashed);
+    trashed.google.files[IDS.file]!.trashed = true;
+    trashed.app.owner.decide(asked.pending!.request_id, "allow_once");
+    expect((await trashed.app.drive.resume(trashed.ctx(), asked.pending!.request_id)).status).toBe("not_available");
+    expect([readOnly, denied, trashed].flatMap((h) => h.google.writes)).toEqual([]);
   });
 });
 

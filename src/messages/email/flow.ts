@@ -72,7 +72,7 @@ export interface EmailDigestInput {
   categories?: Category[]; purpose: string; task_id?: string | null;
 }
 interface Dependencies {
-  source: Pick<EmailSource, "name" | "attachment" | "accountsInScope" | "owners" | "participants" | "main" | "collect" | "thread" | "threadOf" | "body" | "spamThreadIds">
+  source: Pick<EmailSource, "name" | "attachment" | "accountsInScope" | "pathOf" | "owners" | "participants" | "main" | "collect" | "thread" | "threadOf" | "body" | "spamThreadIds">
     & Partial<Pick<EmailSource, "snapshot" | "partBytes">>;
   policy: EmailPolicy; config: Config;
   /**
@@ -508,7 +508,7 @@ export class EmailFlow {
       const batch = selected.slice(offset, offset + BODY_BATCH).filter((e) => current.has(e.accountId) && this.messageDecision(frame, e.accountId, e.meta).verdict === "deliver");
       await Promise.all(batch.map(async (e) => {
         try {
-          const body = await this.deps.source.body(current.get(e.accountId)!, e.meta.id);
+          const body = await this.deps.source.body(current.get(e.accountId)!, e.meta.id, e.meta.draft);
           e.state = body ? "returned" : "missing"; e.body = body ? this.output(frame, e, body) : null; e.parts = body?.parts; e.revisions = body?.revisions;
           if (this.deps.hosted) e.files = body?.files;
         } catch (error) { this.fail(frame, e.accountId, error); e.state = "failed"; }
@@ -853,7 +853,7 @@ export class EmailFlow {
       // denied participant (review round 1, B1). The agent's own arguments stay.
       const queries: AuditArgs = this.deps.hosted ? { query_counts: JSON.stringify(Object.fromEntries(Object.entries(frame.queries).map(([id, list]) => [id, list.length]))) }
         : { queries: JSON.stringify(frame.queries) };
-      if (op) frame.entry.args = { ...auditArgsOf(op), paths: JSON.stringify(Object.fromEntries([...frame.accounts].map(([id, a]) => [id, a.path]))),
+      if (op) frame.entry.args = { ...auditArgsOf(op), paths: JSON.stringify(Object.fromEntries([...frame.accounts].map(([id, a]) => [id, this.deps.source.pathOf(a)]))),
         ...queries, failed_accounts: JSON.stringify(Object.fromEntries([...frame.failed].map(([id, kinds]) => [id, [...kinds]]))) };
       const around = op?.query.op === "read" ? op.query.around : null;
       if (around && chats.some((c) => c.messages.some((m) => m.uri === around))) frame.entry.args!.around = around;

@@ -78,6 +78,10 @@ export interface FakeGoogle {
   fetch: typeof fetch;
   /** Every REST URL and MCP tool call (also tools/list) that reached this fake, in order. The MCP handshake is not in it. */
   calls: string[];
+  /** Every REST write that reached this fake, in order: the method, the URL and the JSON metadata of the body. */
+  writes: Array<{ method: string; url: URL; body: Record<string, unknown> }>;
+  /** Calendar: the access role in the REST calendar list. The MCP list has none. */
+  calendarRole: { value: string };
   c: Canaries;
   /** Gmail: the message as Google gives it now. A test can change it between delivery and fetch. */
   mail: FakeMail;
@@ -101,6 +105,8 @@ export function fakeGoogle(c: Canaries = canaries(), o: { duplicate?: boolean; m
   if (o.duplicate) parts.push({ partId: "2", filename: c.attachmentName, attachmentId: "a2", text: c.secondText });
   const mail: FakeMail = { from: `${c.peerName} <${c.peer}>`, to: [c.owner, `${c.toPeerName} <${c.toPeer}>`], cc: [`${c.ccPeerName} <${c.ccPeer}>`],
     parts, gone: false, otherId: false, internalDate: "1797242400000" };
+  const writes: FakeGoogle["writes"] = [];
+  const calendarRole = { value: "owner" };
   const during: FakeGoogle["during"] = {};
   const tool: FakeGoogle["tool"] = {};
   const headers = () => [
@@ -124,7 +130,7 @@ export function fakeGoogle(c: Canaries = canaries(), o: { duplicate?: boolean; m
       ],
     },
   });
-  const calendarItem = { id: IDS.calendar, summary: c.calendarName, accessRole: "owner", timeZone: c.calendarZone };
+  const calendarItem = () => ({ id: IDS.calendar, summary: c.calendarName, accessRole: calendarRole.value, timeZone: c.calendarZone });
   const event = {
     id: IDS.event, status: "confirmed", summary: c.eventTitle, location: c.eventPlace, description: c.eventText,
     start: { dateTime: "2026-12-16T10:00:00Z" }, end: { dateTime: "2026-12-16T11:00:00Z" },
@@ -138,8 +144,30 @@ export function fakeGoogle(c: Canaries = canaries(), o: { duplicate?: boolean; m
     [IDS.upper]: { id: IDS.upper, name: c.upperName, mimeType: "application/vnd.google-apps.folder", parents: [IDS.root], owners: [{ me: true }] },
     [IDS.root]: { id: IDS.root, name: "My Drive", mimeType: "application/vnd.google-apps.folder", owners: [{ me: true }] },
   };
+  /** A new event, a new file, and a change or a move of a file, as the REST APIs answer them. */
+  const write = (method: string, url: URL, text: string): Response => {
+    // A multipart body: the first part is the JSON metadata.
+    const body = JSON.parse(text.startsWith("--") ? text.split("\r\n\r\n")[1]!.split("\r\n--")[0]! : text) as Record<string, unknown>;
+    writes.push({ method, url, body });
+    if (method === "POST" && url.pathname === `/calendar/v3/calendars/${encodeURIComponent(IDS.calendar)}/events`) return json({ status: "confirmed", ...body });
+    const path = url.pathname.replace(/^\/upload/, "");
+    if (method === "POST" && path === "/drive/v3/files") {
+      const id = String(body.id);
+      files[id] = { ...body, version: "1", owners: [{ me: true }] };
+      return json(files[id]);
+    }
+    const id = /^\/drive\/v3\/files\/([^/]+)$/.exec(path)?.[1];
+    if (method !== "PATCH" || !id || !files[id]) return json({ error: { code: 404 } }, 404);
+    const removed = (url.searchParams.get("removeParents") ?? "").split(",");
+    const added = (url.searchParams.get("addParents") ?? "").split(",").filter(Boolean);
+    files[id] = { ...files[id], ...body, parents: [...(files[id].parents as string[]).filter((p) => !removed.includes(p)), ...added], version: String(Number(files[id].version) + 1) };
+    return json(files[id]);
+  };
   const route = (url: URL): Response => {
     const at = url.href;
+    if (url.pathname === "/drive/v3/files/generateIds") return json({ ids: ["newfile1"] });
+    const key = /appProperties has \{ key='warden_key' and value='([^']+)' \}/.exec(url.searchParams.get("q") ?? "")?.[1];
+    if (url.pathname === "/drive/v3/files" && key) return json({ files: Object.values(files).filter((f) => (f.appProperties as Record<string, string> | undefined)?.warden_key === key) });
     if (at.startsWith(`${GMAIL}/labels`)) return json({ labels: [{ id: "INBOX" }] });
     const thread = /^\/gmail\/v1\/users\/me\/threads\/([^/]+)$/.exec(url.pathname)?.[1];
     if (thread && known(thread, "t")) return json({ id: thread, messages: [meta(Number(thread.slice(1)))] });
@@ -156,7 +184,7 @@ export function fakeGoogle(c: Canaries = canaries(), o: { duplicate?: boolean; m
       const n = Number(message.slice(1));
       return json(url.searchParams.get("format") === "metadata" ? meta(n) : full(n));
     }
-    if (at.startsWith(`${CALENDAR}/users/me/calendarList`)) return json({ items: [calendarItem] });
+    if (at.startsWith(`${CALENDAR}/users/me/calendarList`)) return json({ items: [calendarItem()] });
     if (at.startsWith(`${CALENDAR}/calendars/${encodeURIComponent(IDS.calendar)}/events/${IDS.event}`)) return json(event);
     if (at.startsWith(`${CALENDAR}/calendars/${encodeURIComponent(IDS.calendar)}/events`)) return json({ items: [event] });
     if (url.pathname === "/drive/v3/files" && (url.searchParams.get("q") ?? "").includes(`'${IDS.folder}' in parents`)) return json({ files: [files[IDS.file]] });
@@ -239,7 +267,8 @@ export function fakeGoogle(c: Canaries = canaries(), o: { duplicate?: boolean; m
     await during.hook?.(url);
     const auth = new Headers(init?.headers).get("authorization") ?? "";
     if (!auth.startsWith("Bearer at-fictional")) return json({ error: { code: 401 } }, 401);
-    return route(url);
+    const method = init?.method ?? "GET";
+    return method === "GET" ? route(url) : write(method, url, Buffer.from(init!.body as Uint8Array | string).toString("utf8"));
   };
-  return { fetch: fetchImpl, calls, c, mail, during, tool, files };
+  return { fetch: fetchImpl, calls, writes, calendarRole, c, mail, during, tool, files };
 }

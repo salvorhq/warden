@@ -2,10 +2,10 @@ import { untilAborted, type ReadOptions } from "./wait.js";
 import { SourceUnavailableError } from "../messages/types.js";
 import { UpstreamElicitationError, UpstreamError, UpstreamMcp, UpstreamToolNotFoundError } from "../upstream/mcp.js";
 
-/** Warden Cloud is read only for this Google service. The request was never sent, so Google changed nothing. */
+/** The MCP client of this Google service only reads. The request was never sent, so Google changed nothing. */
 export class UnsupportedWriteError extends SourceUnavailableError {
   constructor(service: string, readonly operation: string) {
-    super(`${service}: "${operation}" is not supported on Warden Cloud. Warden Cloud only reads.`);
+    super(`${service}: "${operation}" is not supported through Google MCP. This client only reads.`);
     this.name = "UnsupportedWriteError";
   }
 }
@@ -50,7 +50,7 @@ export class GoogleMcpReader<T extends string> {
     let scopeRefused = false;
     const over = new AbortController();
     const ended = stop ? AbortSignal.any([over.signal, stop]) : over.signal;
-    const upstream = new UpstreamMcp({ url: this.o.url, allowlist: this.service.allowlist, timeoutMs: this.service.timeoutMs,
+    const upstream = new UpstreamMcp({ url: this.o.url, allowlist: this.service.allowlist, timeoutMs: this.service.timeoutMs, signal: ended,
       bearer: () => token ??= untilAborted(this.o.bearer(o.read), stop).catch((error: unknown) => { tokenError = { error }; throw error; }),
       refresh: async () => {
         // A display read makes no token maintenance: no refresh after a 401.

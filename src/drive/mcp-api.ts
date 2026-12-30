@@ -103,7 +103,7 @@ export class DriveMcpApi implements DriveApi {
     return data.length > maxBytes ? { tooLarge: data.length } : data;
   }
 
-  /* ---------- Writes: Warden Cloud only reads. Each method fails and sends nothing. ---------- */
+  /* ---------- Writes: this client only reads. Each method fails and sends nothing. Warden Cloud writes through GoogleDriveApi (readsAndWritesDrive). ---------- */
 
   async generateId(): Promise<never> { throw new UnsupportedWriteError(SERVICE, "create file"); }
   async create(): Promise<never> { throw new UnsupportedWriteError(SERVICE, "create file"); }

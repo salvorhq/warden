@@ -11,7 +11,8 @@ import { GMAIL_ALLOWLIST } from "./gmail-mcp.js";
 export interface AccountCheckDependencies {
   accounts: EmailAccountStore;
   tokens: Pick<GoogleTokenSource, "fresh" | "load"> & Partial<Pick<GoogleTokenSource, "classify">>;
-  upstreamFor: (account: EmailAccountRow) => UpstreamMcp;
+  /** `onTokenError` gets each error of the token port (bearer and refresh) that this client meets, as the port threw it. */
+  upstreamFor: (account: EmailAccountRow, onTokenError?: (error: unknown) => void) => UpstreamMcp;
   labelsCount: (account: EmailAccountRow, token: string) => Promise<number>;
   /** email.google.trusted. A changed Gmail MCP tool is pinned after the reachability check and audited. read at each check. unset is true. */
   trusted?: () => boolean;
@@ -28,6 +29,7 @@ export interface AccountCheckDependencies {
    * true (the hosted profile): a failed fresh() sets the shared "needs_reconnect" only for a confirmed credential failure
    * (tokenFailureOf gives "reconnect"). A token service that is not available now, a grant that changed, or a caller that
    * lost its authority leave the stored status as it is: the check gives "unavailable" for this call and writes nothing.
+   * The MCP client asks for a token at each request, so this also covers a token that fails later in the check.
    * Default false: every failure of the token step sets "needs_reconnect", as before.
    */
   classifyTokenFailures?: boolean;
@@ -99,6 +101,8 @@ async function runCheck(o: AccountCheckDependencies & { account: EmailAccountRow
   let gmailScopeMissing = false;
   // Hosted: the failure of fresh() itself, which the token port classifies. A core check below is a confirmed failure.
   let freshFailed = false;
+  // The token errors of the MCP client. The client wraps them, so the catch below looks for them in the cause chain.
+  const tokenErrors = new Set<unknown>();
   try {
     const token = await o.tokens.fresh(id).catch((error: unknown) => { freshFailed = true; throw error; });
     current();
@@ -112,7 +116,7 @@ async function runCheck(o: AccountCheckDependencies & { account: EmailAccountRow
     tokenPhase = false;
     let labels: number;
     if (usesMcp(o, account)) {
-      const upstream = o.upstreamFor(account);
+      const upstream = o.upstreamFor(account, (error) => tokenErrors.add(error));
       const fingerprint = await upstream.fingerprint();
       current();
       const missing = GMAIL_ALLOWLIST.filter((name) => !Object.hasOwn(fingerprint.tools, name));
@@ -176,13 +180,16 @@ async function runCheck(o: AccountCheckDependencies & { account: EmailAccountRow
       return result("unavailable", GMAIL_SCOPE_MISSING);
     }
     const causes = errorChain(error);
-    if (o.classifyTokenFailures && tokenPhase) {
-      const kind = freshFailed ? tokenFailureOf(o.tokens, error)
+    const late = causes.find((e) => tokenErrors.has(e));
+    let lateReconnect = false;
+    if (o.classifyTokenFailures && (tokenPhase || late !== undefined)) {
+      const kind = freshFailed || late !== undefined ? tokenFailureOf(o.tokens, late ?? error)
         : causes.some((e) => e instanceof NeedsReconnectError || e instanceof ScopeError || e instanceof TokenRefusalError) ? "reconnect" : "temporary";
       // Not a confirmed credential failure: this call is unavailable, and the shared status stays (review M10).
       if (kind !== "reconnect") return result("unavailable", kind === "not_current" ? "The request lost its authority." : "The token service is not available now.");
+      lateReconnect = late !== undefined;
     }
-    const reconnect = tokenPhase || causes.some((e) => e instanceof NeedsReconnectError || e instanceof ScopeError || e instanceof TokenRefusalError);
+    const reconnect = tokenPhase || lateReconnect || causes.some((e) => e instanceof NeedsReconnectError || e instanceof ScopeError || e instanceof TokenRefusalError);
     const status = reconnect ? "needs_reconnect" : "unavailable";
     const refused = usesMcp(o, account) && causes.some((e) => e instanceof UpstreamError && e.status === 403);
     const detail = reconnect ? "The token check failed. Run warden google reconsent."

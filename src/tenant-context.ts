@@ -15,7 +15,7 @@ import { DriveFlow } from "./drive/flow.js";
 import { DrivePolicy } from "./drive/policy.js";
 import { FeedbackStore } from "./feedback.js";
 import { GMAIL_READONLY, grantedScopes } from "./google/oauth.js";
-import { hostedCalendarMcpApi, hostedDriveMcpApi } from "./google/hosted-apis.js";
+import { hostedCalendarApi, hostedCalendarMcpApi, hostedDriveApi, hostedDriveMcpApi, readsAndWritesCalendar, readsAndWritesDrive } from "./google/hosted-apis.js";
 import type { ReadOptions } from "./google/wait.js";
 import { EmailAccountStore, type EmailAccountRow } from "./messages/email/accounts.js";
 import type { GmailAdapter } from "./messages/email/adapter.js";
@@ -369,8 +369,11 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   // peek(), which makes no maintenance write, and stops at the signal. A port without peek() gives none (review round 2, finding 8).
   const googleBearer = (id: string) => (o?: ReadOptions): Promise<string> => !o?.readOnly ? tokens.fresh(id)
     : tokens.peek ? tokens.peek(id, o.signal ? { signal: o.signal } : {}) : Promise.reject(new Error("The token port has no read-only token."));
-  const upstreamFor = (a: EmailAccountRow) => new UpstreamMcp({ url: config.email.google.gmail_mcp,
-    allowlist: GMAIL_ALLOWLIST, fetchImpl: googleFetch, bearer: () => tokens.fresh(a.id), refresh: () => tokens.invalidate(a.id) });
+  const upstreamFor = (a: EmailAccountRow, onTokenError?: (error: unknown) => void) => {
+    const seen = (error: unknown): never => { onTokenError?.(error); throw error; };
+    return new UpstreamMcp({ url: config.email.google.gmail_mcp, allowlist: GMAIL_ALLOWLIST, fetchImpl: googleFetch,
+      bearer: () => tokens.fresh(a.id).catch(seen), refresh: () => tokens.invalidate(a.id).catch(seen) });
+  };
   const defaultChecks = { tokens, upstreamFor, labelsCount: async (_a: EmailAccountRow, token: string) => {
     const res = await (googleFetch ?? fetch)(`${config.email.google.gmail_api}/labels`, {
       headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(15_000),
@@ -467,11 +470,14 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   const whatsappSetUp = bridge ? whatsappEnabled : options.whatsappSetUp ?? (() => whatsappEnabled());
   const messages = new MessageRouter({ whatsapp: whatsappMessages, email: emailMessages,
     whatsappEnabled, emailEnabled: () => emailSource.available(), now, ...(bridge ? { whatsappReplyBytes: replyBytes } : {}) });
-  // Hosted: Calendar and Drive read through Google's MCP servers (HAR-136). Self-hosted: the REST APIs, as before.
-  const googleMcp = (a: EmailAccountRow, url: string) => ({ url, account: a.id, address: a.address, fetchImpl: googleFetch!, bearer: googleBearer(a.id), refresh: () => tokens.invalidate(a.id) });
+  // Hosted: Calendar and Drive read through Google's MCP servers (HAR-136). The MCP clients have no write, so an authorized
+  // write goes to the REST APIs, as before. Self-hosted: the REST APIs for both.
+  const googleRest = (a: EmailAccountRow) => ({ account: a.id, fetchImpl: googleFetch!, bearer: googleBearer(a.id), refresh: () => tokens.invalidate(a.id) });
+  const googleMcp = (a: EmailAccountRow, url: string) => ({ ...googleRest(a), url, address: a.address });
   const drivePolicy = new DrivePolicy(rules, config.thresholds.purpose_fit_min);
   const drive = new DriveFlow({ accounts: emailAccounts, tokens, policy: drivePolicy, config, now, lifecycle, hosted: profile.hosted,
-    apiFor: options.driveApiFor ?? ((a) => profile.hosted ? hostedDriveMcpApi(googleMcp(a, config.email.google.drive_mcp)) : new GoogleDriveApi({ base: config.email.google.drive_api, upload: config.email.google.drive_upload, account: a.id,
+    apiFor: options.driveApiFor ?? ((a) => profile.hosted ? readsAndWritesDrive(hostedDriveMcpApi(googleMcp(a, config.email.google.drive_mcp)),
+      hostedDriveApi({ ...googleRest(a), base: config.email.google.drive_api, upload: config.email.google.drive_upload })) : new GoogleDriveApi({ base: config.email.google.drive_api, upload: config.email.google.drive_upload, account: a.id,
       fetchImpl: googleFetch, bearer: googleBearer(a.id), refresh: () => tokens.invalidate(a.id) })) });
   // A fixture source without a test folder is always on, as before this fix.
   const fixtureOnly = options.granolaSource !== undefined && options.granolaHome === undefined;
@@ -528,7 +534,8 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   };
   const calendarPolicy = new CalendarPolicy(rules, config.thresholds.purpose_fit_min);
   const calendar = new CalendarFlow({ accounts: emailAccounts, tokens, policy: calendarPolicy, config, now, lifecycle, hosted: profile.hosted,
-    apiFor: options.calendarApiFor ?? ((a) => profile.hosted ? hostedCalendarMcpApi(googleMcp(a, config.email.google.calendar_mcp)) : new GoogleCalendarApi({ base: config.email.google.calendar_api, account: a.id,
+    apiFor: options.calendarApiFor ?? ((a) => profile.hosted ? readsAndWritesCalendar(hostedCalendarMcpApi(googleMcp(a, config.email.google.calendar_mcp)),
+      hostedCalendarApi({ ...googleRest(a), base: config.email.google.calendar_api })) : new GoogleCalendarApi({ base: config.email.google.calendar_api, account: a.id,
       fetchImpl: googleFetch, bearer: googleBearer(a.id), refresh: () => tokens.invalidate(a.id) })) });
   // Calendar and Drive requests resume through the lifecycle. Their status words (such as clarify) and fields pass through unchanged.
   const vaultFlow = new VaultFlow({ source: vault, policy, config, now, lifecycle });

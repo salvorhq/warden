@@ -450,8 +450,9 @@ export class CalendarFlow {
     if (single && list.length > 1) throw new Refusal("clarify", "several_accounts", `Several Google accounts are connected. Give account: ${list.map((a) => a.id).join(", ")}.`);
     return list[0]!;
   }
-  private async calendarsOf(account: EmailAccountRow): Promise<ApiCalendar[]> {
-    try { return await this.deps.apiFor(account).calendars(); }
+  private async calendarsOf(account: EmailAccountRow, op: CalendarOperationName): Promise<ApiCalendar[]> {
+    const api = this.deps.apiFor(account);
+    try { return await (op === "create" && api.calendarsForWrite ? api.calendarsForWrite() : api.calendars()); }
     catch (error) { throw this.sourceRefusal(error, account); }
   }
   private sourceRefusal(error: unknown, account: EmailAccountRow): Refusal {
@@ -476,7 +477,7 @@ export class CalendarFlow {
     if (wanted !== "primary" && !CALENDAR_ID.test(wanted)) throw this.bad("Give a calendar ID from gcal_list_calendars, or primary.");
     const list = this.candidates(account, op);
     if (wanted === "primary" && list.length > 1) throw new Refusal("clarify", "several_accounts", `Several Google accounts are connected. Give account: ${list.map((a) => a.id).join(", ")}.`);
-    const lists = await Promise.allSettled(list.map((row) => this.calendarsOf(row)));
+    const lists = await Promise.allSettled(list.map((row) => this.calendarsOf(row, op)));
     for (const [i, row] of list.entries()) {
       const result = lists[i]!;
       const found = result.status === "fulfilled" ? result.value.find((c) => wanted === "primary" ? c.primary === true : c.id === wanted) : undefined;

@@ -2,7 +2,14 @@ import type { Folder } from "../types.js";
 import { parseAddressList } from "./uri.js";
 
 export interface Addr { address: string; name: string | null }
-export interface MessageMeta { id: string; threadId: string; from: Addr | null; to: Addr[]; cc: Addr[]; participantsValid: boolean; at: string; labelIds: string[] }
+export interface MessageMeta { id: string; threadId: string; from: Addr | null; to: Addr[]; cc: Addr[]; participantsValid: boolean; at: string; labelIds: string[];
+  /** The Gmail MCP path, drafts only: the revision that this metadata describes. body() needs it. It never reaches the agent or storage. */
+  draft?: DraftRevision }
+/**
+ * One revision of a draft. An edit keeps the draft ID and gives a new message ID. Google does not promise the message ID
+ * in every answer, so `fields` (the date and the participants) is the evidence without one. null: no evidence.
+ */
+export interface DraftRevision { messageId: string | null; fields: string | null }
 export interface ThreadMeta { id: string; messages: MessageMeta[] }
 export interface MessageBody {
   id: string; subject: string; text: string; html: string | null; attachments: Array<{ name: string; type: string; size: number | null }>;
@@ -49,7 +56,8 @@ export interface GmailAdapter {
   search(q: string, opts: { pageToken?: string; pageSize: number }): Promise<{ threads: ThreadMeta[]; next: string | null }>;
   threadOf(messageId: string): Promise<string | null>;
   thread(id: string): Promise<ThreadMeta | null>;
-  body(messageId: string): Promise<MessageBody | null>;
+  /** `draft`: the revision that the caller judged (MessageMeta.draft). It throws when the content is of another revision. */
+  body(messageId: string, draft?: DraftRevision): Promise<MessageBody | null>;
   spamThreadIds?(q: string, maxPages: number): Promise<Set<string>>;
   /** only the Gmail API reads attachment bytes. null: the message or file is gone. */
   attachment?(messageId: string, ref: AttachmentRef, maxBytes: number): Promise<AttachmentBytes | null>;

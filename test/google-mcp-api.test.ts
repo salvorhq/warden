@@ -223,6 +223,22 @@ describe("both clients: errors, tokens and the transport", () => {
     await expect(s.drive.get("f1")).rejects.toBe(lost);
   });
 
+  it("a signal that aborts in the wait after an HTTP 429 stops the read, and no second request goes out", async () => {
+    let requests = 0; let tokens = 0;
+    const limited = async (after: string) => { requests = 0; tokens = 0; return start({}, { bearer: async () => { tokens++; return "tok"; },
+      fetchImpl: async () => { requests++; return new Response("", { status: 429, headers: { "Retry-After": after } }); } }); };
+    const s = await limited("0.2");
+    const stop = new AbortController();
+    const work = s.drive.get("f1", { signal: stop.signal, readOnly: true });
+    setTimeout(() => stop.abort(), 50);
+    await expect(work).rejects.toBeInstanceOf(SourceUnavailableError);
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    expect([requests, tokens]).toEqual([1, 1]);
+    // Guard: without an abort the client tries one more time.
+    await expect((await limited("0")).drive.get("f1", { signal: new AbortController().signal })).rejects.toMatchObject({ status: 429 });
+    expect(requests).toBe(2);
+  });
+
   it("the signal of a display read stops the token wait and the request", async () => {
     for (const o of [{ bearer: () => new Promise<string>(() => {}) }, { fetchImpl: (async () => new Promise<Response>(() => {})) as typeof fetch }]) {
       const s = await start({}, o);

@@ -92,6 +92,6 @@ export class CalendarMcpApi implements CalendarApi {
     return event;
   }
 
-  /** The one write method of CalendarApi. It sends nothing. */
+  /** The one write method of CalendarApi. It sends nothing here. Warden Cloud writes through GoogleCalendarApi (readsAndWritesCalendar). */
   async insert(_calendar: string, _event: NewEvent): Promise<never> { throw new UnsupportedWriteError(SERVICE, "create event"); }
 }

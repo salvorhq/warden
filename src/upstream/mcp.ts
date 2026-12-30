@@ -1,10 +1,11 @@
 import { WARDEN_VERSION } from "../version.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { CallToolResultSchema, ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
+import { CallToolResultSchema, ErrorCode, ListToolsResultSchema, McpError } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { createHash } from "node:crypto";
 import { canonicalJson } from "../audit.js";
+import { waitFor } from "../google/wait.js";
 
 export class UpstreamError extends Error {
   constructor(message: string, readonly status?: number, options?: ErrorOptions, readonly retryAfterMs = 1000) { super(message, options); this.name = "UpstreamError"; }
@@ -72,6 +73,8 @@ export interface UpstreamOptions {
   fetchImpl?: typeof fetch;
   /** a tool result that is not JSON comes back as { text }. Gmail leaves this off and fails closed. */
   textResult?: boolean;
+  /** Stops the retry wait. After it aborts, no second attempt starts. The caller passes it to its own fetchImpl for the requests. */
+  signal?: AbortSignal;
 }
 
 /**
@@ -261,8 +264,13 @@ export class UpstreamMcp {
         const sign = elicitationSignOf(error);
         if (sign) throw new UpstreamElicitationError(sign, { cause: error });
         const status = error instanceof StreamableHTTPError ? error.code : error instanceof UpstreamError ? error.status : undefined;
-        if (status === 401 && attempt === 1) { await this.o.refresh(); continue; }
-        if (status === 429 && attempt === 1) { await new Promise((resolve) => setTimeout(resolve, error instanceof UpstreamError ? error.retryAfterMs : 1000)); continue; }
+        const { signal } = this.o;
+        if ((status === 401 || status === 429) && attempt === 1 && !signal?.aborted) {
+          if (status === 401) await this.o.refresh();
+          else await waitFor(error instanceof UpstreamError ? error.retryAfterMs : 1000, signal).catch(() => undefined);
+          if (!signal?.aborted) continue;
+        }
+        if (signal?.aborted) throw new UpstreamError("The upstream request was stopped.", status, { cause: error });
         if (error instanceof UpstreamError) throw error;
         throw new UpstreamError("Upstream request failed.", status, { cause: error });
       }
@@ -282,7 +290,9 @@ export class UpstreamMcp {
     const cursors = new Set<string>();
     let cursor: string | undefined;
     for (let page = 0; page < 100; page++) {
-      const result = await open.client.listTools(cursor ? { cursor } : {}, { timeout: this.timeoutMs });
+      // Not client.listTools(): it compiles each output schema with Ajv, and a Cloudflare Worker refuses to generate code
+      // from a string. Warden does not use those validators. The answer passes the same schema of the SDK.
+      const result = await open.client.request({ method: "tools/list", params: cursor ? { cursor } : {} }, ListToolsResultSchema, { timeout: this.timeoutMs });
       this.sameSession(open);
       tools.push(...result.tools);
       if (!result.nextCursor) {
@@ -324,8 +334,8 @@ export class UpstreamMcp {
       try { await verify(current); }
       catch (error) { throw new ToolsRefused(error); }
     }
-    // Not client.callTool(): after tools/list on the same client it also checks the output schema and the task support,
-    // and it would refuse results that Warden accepts when the call has a session of its own.
+    // Not client.callTool(): it can also check the output schema and the task support, and it would refuse results that
+    // Warden accepts.
     const result = await open.client.request({ method: "tools/call", params: { name, arguments: args } }, CallToolResultSchema, { timeout: this.timeoutMs });
     if (open.elicited) throw new UpstreamElicitationError("elicitation_request");
     if (inputRequired(result)) throw new UpstreamElicitationError("input_required");

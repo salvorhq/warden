@@ -73,6 +73,8 @@ export interface DriveApi {
   parents(id: string): Promise<ParentInfo | null>;
   /** `q` is a Drive query that Warden built. The agent never writes it. */
   list(q: string, o: { limit: number; pageToken: string | null; orderBy?: string }): Promise<{ files: ApiFile[]; nextPageToken: string | null }>;
+  /** The search for an earlier file of the same create call (appProperties). Absent: list() can do it. */
+  listForWrite?(q: string, o: { limit: number; pageToken: string | null }): Promise<{ files: ApiFile[]; nextPageToken: string | null }>;
   download(id: string, maxBytes: number): Promise<Download>;
   export(id: string, mimeType: string, maxBytes: number): Promise<Download>;
   generateId(): Promise<string>;

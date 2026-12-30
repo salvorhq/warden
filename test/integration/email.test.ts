@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { startHttp } from "../../src/http.js";
 import { SourceUnavailableError, MESSAGE_QUERY_ITEM } from "../../src/messages/types.js";
 import type { EmailAccountRow } from "../../src/messages/email/accounts.js";
+import type { GmailAdapter } from "../../src/messages/email/adapter.js";
 import { GmailApiAdapter } from "../../src/messages/email/gmail-api.js";
 import { GMAIL_ALLOWLIST, GmailMcpAdapter } from "../../src/messages/email/gmail-mcp.js";
 import { UpstreamMcp } from "../../src/upstream/mcp.js";
@@ -58,11 +59,11 @@ beforeEach(async () => {
       labelsCount: async () => 0,
     },
     emailAdapterFor: (a) => {
-      const adapter = a.path === "api"
+      const adapter: GmailAdapter = a.path === "api"
         ? new GmailApiAdapter({ base: fake.restBase, bearer: async () => fake.tokenFor(a.id as "salvor"), refresh: async () => {} })
         : new GmailMcpAdapter(new UpstreamMcp({ url: fake.mcpUrl, allowlist: GMAIL_ALLOWLIST, bearer: async () => fake.tokenFor(a.id as "salvor"), refresh: async () => {} }), () => app.emailEnsureReady(a));
       const body = adapter.body.bind(adapter);
-      vi.spyOn(adapter, "body").mockImplementation(async (id) => { await beforeBody?.(a, id); return body(id); });
+      vi.spyOn(adapter, "body").mockImplementation(async (id, draft) => { await beforeBody?.(a, id); return body(id, draft); });
       return adapter;
     },
   });

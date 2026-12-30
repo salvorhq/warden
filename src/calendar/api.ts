@@ -49,6 +49,8 @@ export interface CalendarApi {
    * deadline). `readOnly`: the token comes from bearer({ readOnly }), and a 401 fails instead of a refresh.
    */
   calendars(o?: ReadOptions): Promise<ApiCalendar[]>;
+  /** The calendars with their access roles, for a new event. Absent: calendars() gives the roles. */
+  calendarsForWrite?(): Promise<ApiCalendar[]>;
   events(calendar: string, q: { timeMin: string; timeMax: string; query: string | null; limit: number }): Promise<{ events: ApiEvent[]; more: boolean }>;
   event(calendar: string, id: string): Promise<ApiEvent | null>;
   /** "exists" means that an event with this ID is already there. An earlier try can have added it, but only its content can show that. */

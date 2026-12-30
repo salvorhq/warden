@@ -27,7 +27,7 @@ export interface DraftOriginSource {
   /**
    * Only the source of Warden Cloud has it (GmailMcpAdapter.origins). Its headers() cannot give the reply headers, and its thread() leaves
    * drafts out, so no message of thread() is a draft. This reads the reply headers of a simple draft. A draft without them, such as one with
-   * an attachment, throws OriginUnresolvedError.
+   * an attachment, throws OriginUnresolvedError. When Google gives no RAW at all, that error is a RawUnavailableError.
    */
   replyHeaders?(draft: MessageMeta, spend: Spend): Promise<ReplyHeaders>;
   /**
@@ -35,6 +35,11 @@ export interface DraftOriginSource {
    * have only some emails of the thread. []: the search found nothing. An answer that is not complete throws OriginUnresolvedError.
    */
   search?(messageId: string, spend: Spend): Promise<Array<{ id: string; messages: MessageMeta[] }>>;
+  /**
+   * Only next to replyHeaders(). true: the audit log of this owner proves that Warden created this draft in this account as a new email,
+   * not as a reply or a forward. It counts only when Google gives no RAW. It reads no email and uses no units. Absent: nothing proves it.
+   */
+  createdAlone?(draft: MessageMeta): boolean;
 }
 
 /** The quota units of Google for one request (developers.google.com/workspace/gmail/api/reference/quota). */
@@ -53,6 +58,10 @@ export class OverBudgetError extends Error {
 /** Warden cannot find out which email is the original, and a retry gives the same answer. */
 export class OriginUnresolvedError extends Error {
   constructor() { super("Warden cannot find the original email."); this.name = "OriginUnresolvedError"; }
+}
+/** Google gives no RAW for this draft. A RAW that Warden can get but not read, or not use, is an OriginUnresolvedError only. */
+export class RawUnavailableError extends OriginUnresolvedError {
+  constructor() { super(); this.name = "RawUnavailableError"; }
 }
 
 /** The quota units for the lookups of one agent call, for all accounts of one path together. After the first request that does not fit, no other one goes out. */
@@ -189,6 +198,8 @@ export class DraftOrigins {
       if (!meta.origin) {
         const read = await source.headers(meta, spend);
         if (!read?.origin || !read.participantsValid) throw new OriginUnresolvedError();
+        // No RAW of this draft can release it. So without the proof in the audit log, nothing else needs a request.
+        if (read.listsFiles && !source.createdAlone?.(read)) throw new OriginUnresolvedError();
         draft = read;
         result.own = [draft.from, ...draft.to, ...draft.cc, ...(draft.bcc ?? [])].filter((a): a is Addr => a !== null);
       }
@@ -200,7 +211,11 @@ export class DraftOrigins {
         if (!given) throw new OriginUnresolvedError();
         const others = given.filter((m) => !m.labelIds.includes("DRAFT") && !isItself(m, draft));
         // The reply headers can name an email outside the thread. Without them, the thread alone never releases the draft.
-        const reply = await source.replyHeaders(draft, spend);
+        // Without a RAW, only the audit log can say that the draft has none. Each other email of the thread still counts.
+        const reply = await source.replyHeaders(draft, spend).catch((error: unknown): ReplyHeaders => {
+          if (error instanceof RawUnavailableError && source.createdAlone?.(draft)) return { messageId: [], inReplyTo: [], references: [] };
+          throw error;
+        });
         if (draft.origin) draft = { ...draft, origin: { ...draft.origin, ...reply } };
         threads.set(draft.threadId, [...others, draft]);
       }

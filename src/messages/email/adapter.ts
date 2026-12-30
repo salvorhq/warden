@@ -24,6 +24,8 @@ export interface MessageMeta {
   origin?: OriginHeaders;
   /** A draft of the MCP path: the ID of its message. Google does not list this field for a metadata view, so it can be absent. */
   draftMessageId?: string;
+  /** Only from the check of a draft in Warden Cloud: the metadata of Google lists a file. So a RAW of this draft is not the whole draft. */
+  listsFiles?: true;
 }
 /** Gmail always labels a draft. A message without labels can be one: the label can be missing in the answer. */
 export const mayBeDraft = (m: Pick<MessageMeta, "labelIds">): boolean => !m.labelIds.length || m.labelIds.includes("DRAFT");

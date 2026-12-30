@@ -54,6 +54,11 @@ export class EmailSource {
      * sends no Gmail API request for it. Absent (self-hosted): the check uses the Gmail API on both paths, as before.
      */
     mcpOnly?: boolean;
+    /**
+     * The hosted profile: true when the audit log of this owner proves that Warden created this draft in this account as a new email
+     * (createdAlone in src/gmail/origins.ts). Absent: nothing proves it, so a draft without a RAW stays back.
+     */
+    createdAlone?: (account: EmailAccountRow, draftId: string, threadId: string) => boolean;
   }) {}
 
   private usable(a: EmailAccountRow): boolean {
@@ -188,6 +193,10 @@ export class EmailSource {
       return { headers: (draft, spend) => priced(MCP_UNITS.draft, spend, () => source.headers(draft, spend)),
         replyHeaders: (draft, spend) => priced(MCP_UNITS.draft, spend, () => replyHeaders(draft, spend)),
         thread: (id, spend) => priced(MCP_UNITS.thread, spend, () => source.thread(id, spend)),
+        createdAlone: (draft) => {
+          // A log that Warden cannot read proves nothing.
+          try { return draft.id.startsWith("d-") && this.d.createdAlone?.(account, draft.id.slice(2), draft.threadId) === true; } catch { return false; }
+        },
         ...(search ? { search: (id, spend) => priced(MCP_UNITS.search, spend, () => search(id, spend)) } : {}),
         byMessageId: (id, spend) => run(() => source.byMessageId(id, spend)), drafts: (page, spend) => run(() => source.drafts(page, spend)) };
     }

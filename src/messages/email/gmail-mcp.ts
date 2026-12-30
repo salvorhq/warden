@@ -3,7 +3,7 @@ import type { CallGuard, UpstreamMcp } from "../../upstream/mcp.js";
 import { UpstreamToolNotFoundError, UpstreamToolRefusedError } from "../../upstream/mcp.js";
 import { SourceUnavailableError } from "../types.js";
 import { messageIds } from "../../gmail/mime.js";
-import { MCP_UNITS, OriginUnresolvedError, OverBudgetError, type DraftOriginSource, type Spend } from "./draft-origins.js";
+import { MCP_UNITS, OriginUnresolvedError, OverBudgetError, RawUnavailableError, type DraftOriginSource, type Spend } from "./draft-origins.js";
 import { MAX_MATCHES } from "../../gmail/api.js";
 import { originalPeople, SEARCH_CHARACTERS } from "./gmail-api.js";
 import { rawReplyHeaders } from "./raw-draft.js";
@@ -167,22 +167,22 @@ export class GmailMcpAdapter implements GmailAdapter {
         if (response === null) return null;
         const found = parse(messageSchema, response);
         if (found.id !== draft.id.slice(2)) throw new SourceUnavailableError("Gmail MCP returned another draft.");
-        // Google gives no RAW for a draft with an attachment. A RAW next to this list would not be the whole draft.
-        if (found.attachments?.length) throw new OriginUnresolvedError();
         // draftMeta uses the ID of the draft when there is no thread ID. Google documents the thread ID only for list_drafts.
         const known = draft.threadId === draft.id ? undefined : draft.threadId;
         const threadId = found.threadId ?? known;
         if (!threadId || known && threadId !== known) return null;
-        return { ...draftMeta({ ...found, threadId }), origin: UNREAD_LINK };
+        // Google gives no RAW for a draft with an attachment. A RAW next to this list would not be the whole draft.
+        return { ...draftMeta({ ...found, threadId }), origin: UNREAD_LINK, ...(found.attachments?.length ? { listsFiles: true as const } : {}) };
       },
       replyHeaders: async (draft, spend) => {
         let response: Record<string, unknown> | null;
         // Google gives INVALID_ARGUMENT for a draft that has no RAW, such as one with an attachment.
         try { response = await read("get_draft", { draftId: draft.id.slice(2), messageFormat: "RAW" }, MCP_UNITS.draft, spend); }
-        catch (error) { throw refused(error) ? new OriginUnresolvedError() : error; }
+        catch (error) { throw refused(error) ? new RawUnavailableError() : error; }
         const found = rawSchema.safeParse(response);
+        if (found.success && found.data.id === draft.id.slice(2) && found.data.raw === undefined) throw new RawUnavailableError();
         // Another draft, no raw text, a file or a broken structure: nobody knows if the draft names an email outside its thread.
-        const headers = found.success && found.data.raw && !found.data.attachments?.length && (found.data.id ?? draft.id.slice(2)) === draft.id.slice(2) ? rawReplyHeaders(found.data.raw) : "malformed";
+        const headers = found.success && found.data.raw && !draft.listsFiles && !found.data.attachments?.length && (found.data.id ?? draft.id.slice(2)) === draft.id.slice(2) ? rawReplyHeaders(found.data.raw) : "malformed";
         if (typeof headers === "string") throw new OriginUnresolvedError();
         return headers;
       },

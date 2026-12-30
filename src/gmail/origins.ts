@@ -4,6 +4,8 @@ import { statement } from "../store/sqlite/statements.js";
 const textOf = (value: unknown): string[] => typeof value === "string" ? [value] : [];
 
 type Args = Record<string, unknown>;
+/** The fields of an audit entry that createdAlone reads. */
+interface Entry { source?: unknown; tool?: unknown; ts?: unknown; request_id?: unknown; args?: Args | null; write?: { phase?: unknown; outcome?: unknown } | null }
 /** Finds the arguments of audit entries for an ID. It can give entries without the ID too, so each caller compares the ID again. */
 type Find = (id: string) => Args[];
 const argsOf = (rows: Array<{ entry: string }>): Args[] => rows.flatMap(({ entry }) => {
@@ -56,6 +58,42 @@ export function ownDraftHash(db: SqlDatabase, agent: DraftAgent, accountId: stri
     hash = typeof args.stored_sha256 === "string" ? args.stored_sha256 : null;
   }
   return hash;
+}
+
+/**
+ * True only when the audit log proves that Warden created this draft in this account as a new email (HAR-130): no reply, no forward and
+ * not in an existing thread. The first write that names the draft must be its successful creation, and each later one must be a change
+ * of the draft in the same thread. Each entry that is missing, ambiguous or not readable gives false.
+ * `account`: the row of now. An entry from before its creation is about an earlier account with the same ID.
+ * `threadId`: the thread of the draft now. A draft keeps its thread.
+ */
+export function createdAlone(db: SqlDatabase, account: { id: string; created_at: string }, draftId: string, threadId: string): boolean {
+  /** Each entry that has this text, the oldest first. null: one of them is not readable. */
+  const entriesWith = (text: string): Entry[] | null => {
+    const rows = statement(db, "SELECT entry FROM audit WHERE instr(entry, ?) > 0 ORDER BY seq").all(JSON.stringify(text)) as Array<{ entry: string }>;
+    try { return rows.map(({ entry }) => JSON.parse(entry) as Entry); } catch { return null; }
+  };
+  /** The entry of an approved write has the tool check_request or approve_request. The entries of its request name the Gmail tool. */
+  const toolOf = (entry: Entry): unknown => {
+    if (entry.tool !== "check_request" && entry.tool !== "approve_request") return entry.tool;
+    if (typeof entry.request_id !== "string") return null;
+    const tools = new Set(entriesWith(entry.request_id)?.filter((e) => e.source === "gmail" && e.request_id === entry.request_id).map((e) => e.tool)
+      .filter((tool) => typeof tool === "string" && tool.startsWith("gmail_")));
+    return tools.size === 1 ? [...tools][0] : null;
+  };
+  let created = false;
+  for (const entry of entriesWith(draftId) ?? [null]) {
+    if (!entry) return false;
+    const { source, args, write, ts } = entry;
+    if (source !== "gmail" || !args || args.account !== account.id || args.draft_id !== draftId) continue;
+    // gmail_create_draft always records the original of a reply, of a forward and of a draft in an existing thread.
+    if ("reply_to_message_id" in args || "forward_message_id" in args) return false;
+    if (args.written !== true) continue;
+    if (write?.phase !== "result" || write.outcome !== "succeeded" || typeof ts !== "string" || ts < account.created_at || args.thread_id !== threadId) return false;
+    if (toolOf(entry) !== (created ? "gmail_update_draft" : "gmail_create_draft")) return false;
+    created = true;
+  }
+  return created;
 }
 
 /** The messages that one entry names as the original ones. */

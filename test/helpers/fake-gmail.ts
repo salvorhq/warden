@@ -51,6 +51,7 @@ export function evaluate(q: string, messages: FixtureMessage[], opts: { drafts: 
   });
 }
 
+const draftIdOf = (m: FixtureMessage) => m.draftId ?? `dr-${m.id}`;
 function header(m: FixtureMessage) {
   return [...Object.entries(m.headers ?? {}).map(([name, value]) => ({ name, value })), { name: "From", value: m.from }, { name: "To", value: m.to.join(", ") }, { name: "Cc", value: m.cc.join(", ") },
     { name: "Subject", value: m.subject }, { name: "Date", value: new Date(m.date).toUTCString() }].filter((h) => h.value);
@@ -216,11 +217,11 @@ export async function startFakeGmail(opts: { failSpamLookup?: boolean; profileAd
       if (full) bodyReads.push(`mcp:${m.id}`);
       const plain = (values: string[]) => values.map((value) => /<([^<>]+)>/.exec(value)?.[1] ?? value);
       const list = (name: string, values: string[]) => values.length ? { [name]: plain(values) } : {};
-      return { id: `dr-${m.id}`, ...(view === "list" ? { threadId: m.threadId } : { sender: plain([m.from])[0], labelIds: m.labels, viewUrl: "https://mail.example/draft" }),
+      return { id: draftIdOf(m), ...(view === "list" ? { threadId: m.threadId } : { sender: plain([m.from])[0], labelIds: m.labels, viewUrl: "https://mail.example/draft" }),
         ...list("toRecipients", m.to), ...list("ccRecipients", m.cc), ...list("bccRecipients", m.headers?.Bcc ? [m.headers.Bcc] : []), date: m.date,
         ...(full ? { subject: m.subject, plaintextBody: m.text, ...(view === "get" ? { snippet: m.text.slice(0, 32), htmlBody: m.html ?? "" } : {}) } : {}) };
     };
-    const draftOf = (m: FixtureMessage, full: boolean, snippet = false, view: "list" | "get" = "get") => opts.documentedDrafts ? documented(m, view, full) : ({ ...toMcp(m, full, snippet), id: `dr-${m.id}`, ...(!opts.omitDraftMessageId ? { messageId: m.id } : {}), labelIds: m.labels,
+    const draftOf = (m: FixtureMessage, full: boolean, snippet = false, view: "list" | "get" = "get") => opts.documentedDrafts ? documented(m, view, full) : ({ ...toMcp(m, full, snippet), id: draftIdOf(m), ...(!opts.omitDraftMessageId ? { messageId: m.id } : {}), labelIds: m.labels,
       ...(m.headers?.Bcc && !opts.omitDraftBcc ? { bccRecipients: [m.headers.Bcc] } : {}), ...opts.mcpDraft });
     server.registerTool("list_drafts", { inputSchema: { query: z.string().optional(), pageSize: z.number().optional(), pageToken: z.string().optional(), view: z.string().optional() } },
       async (args) => {
@@ -239,12 +240,12 @@ export async function startFakeGmail(opts: { failSpamLookup?: boolean; profileAd
         ? `multipart/alternative; boundary="000b1"\r\n\r\n--000b1\r\nContent-Type: text/plain; charset="UTF-8"\r\n\r\n${m.text}\r\n--000b1\r\nContent-Type: text/html; charset="UTF-8"\r\n\r\n${m.html}\r\n--000b1--\r\n`
         : `text/plain; charset=UTF-8\r\n\r\n${m.text}\r\n`);
       const mime = `${header(m).map((h) => `${h.name}: ${h.value}`).join("\r\n")}\r\nContent-Type: ${content}`;
-      const body = { id: `dr-${m.id}`, ...(opts.raw === "missing" ? {} : { raw: opts.raw === "mime" ? mime : Buffer.from(mime).toString("base64url") }) };
+      const body = { id: draftIdOf(m), ...(opts.raw === "missing" ? {} : { raw: opts.raw === "mime" ? mime : Buffer.from(mime).toString("base64url") }) };
       return { content: [{ type: "text" as const, text: JSON.stringify(body) }], structuredContent: body };
     };
     server.registerTool("get_draft", { inputSchema: { draftId: z.string(), messageFormat: z.string().optional() } }, async ({ draftId, messageFormat }) => {
       calls.push("get_draft"); draftFormats.push(messageFormat ?? "PLAIN_TEXT");
-      const m = box(account).find((x) => x.labels.includes("DRAFT") && `dr-${x.id}` === draftId);
+      const m = box(account).find((x) => x.labels.includes("DRAFT") && draftIdOf(x) === draftId);
       if (!m) return { isError: true, content: [{ type: "text", text: "Resource not found." }], structuredContent: { error: { code: 404, status: "NOT_FOUND" } } };
       if (messageFormat === "RAW") return rawOf(m);
       const body = draftOf(m, messageFormat === "FULL_CONTENT" || messageFormat === "PLAIN_TEXT", messageFormat === "MINIMAL");

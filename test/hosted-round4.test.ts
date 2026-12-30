@@ -65,6 +65,20 @@ describe("hosted attachment handle: the proof binds the digest of the bytes (rev
     expect((ok as { data: Buffer }).data.toString("utf8")).toBe(original.text);
   });
 
+  it("the Bcc of a draft counts: a denied person and a header that Warden cannot read give no bytes (HAR-130)", async () => {
+    const quiet = "quiet@hidden.example";
+    const start = async () => { const google = fakeGoogle(); Object.assign(google.mail, { labelIds: ["DRAFT"], bcc: quiet }); return delivered({ google }); };
+    const h = await start();
+    expect((await h.app.attachments.get(h.ctx(), h.handle)).status).toBe("ok");
+    const mark = h.google.calls.length;
+    h.google.mail.bcc = "broken <";
+    expect((await h.app.attachments.get(h.ctx(), h.handle)).status).not.toBe("ok");
+    h.google.mail.bcc = quiet;
+    h.app.rules.setOwnerRule("*", `email://addr/${quiet}`, "deny", "*");
+    expect((await h.app.attachments.get(h.ctx(), h.handle)).status).not.toBe("ok");
+    expect(attachmentCalls(h, mark)).toEqual([]);
+  });
+
   it("with two parts, other bytes in the other part do not stop this part, and other bytes in this part do", async () => {
     const h = hosted({ google: fakeGoogle(undefined, { duplicate: true }) });
     const handles = handlesOf(await approvedSearch(h));

@@ -476,11 +476,11 @@
         ]
       ],
       "provider_calls": [
-        "query:api:personal:in:anywhere {from:Marta to:Marta cc:Marta}",
-        "query:api:personal:in:anywhere {from:marta@lawfirm.example to:marta@lawfirm.example cc:marta@lawfirm.example}",
-        "query:mcp:salvor:in:anywhere {from:Marta to:Marta cc:Marta}",
-        "query:mcp:salvor:in:anywhere {from:marta@lawfirm.example to:marta@lawfirm.example cc:marta@lawfirm.example}",
-        "query:mcp:salvor:in:anywhere {from:marta@lawfirm.example to:marta@lawfirm.example cc:marta@lawfirm.example} in:spam",
+        "query:api:personal:in:anywhere {from:Marta to:Marta cc:Marta bcc:Marta}",
+        "query:api:personal:in:anywhere {from:marta@lawfirm.example to:marta@lawfirm.example cc:marta@lawfirm.example bcc:marta@lawfirm.example}",
+        "query:mcp:salvor:in:anywhere {from:Marta to:Marta cc:Marta bcc:Marta}",
+        "query:mcp:salvor:in:anywhere {from:marta@lawfirm.example to:marta@lawfirm.example cc:marta@lawfirm.example bcc:marta@lawfirm.example}",
+        "query:mcp:salvor:in:anywhere {from:marta@lawfirm.example to:marta@lawfirm.example cc:marta@lawfirm.example bcc:marta@lawfirm.example} in:spam",
         "body:api:p1",
         "body:mcp:m1",
         "body:mcp:m2",
@@ -1392,7 +1392,7 @@
           "chat": "Marta",
           "failed_accounts": "{}",
           "paths": "{\"personal\":\"api\",\"salvor\":\"mcp\"}",
-          "queries": "{\"personal\":[\"in:anywhere {from:Marta to:Marta cc:Marta}\",\"in:anywhere {from:marta@lawfirm.example to:marta@lawfirm.example cc:marta@lawfirm.example}\"],\"salvor\":[\"in:anywhere {from:Marta to:Marta cc:Marta}\",\"in:anywhere {from:marta@lawfirm.example to:marta@lawfirm.example cc:marta@lawfirm.example}\"]}"
+          "queries": "{\"personal\":[\"in:anywhere {from:Marta to:Marta cc:Marta bcc:Marta}\",\"in:anywhere {from:marta@lawfirm.example to:marta@lawfirm.example cc:marta@lawfirm.example bcc:marta@lawfirm.example}\"],\"salvor\":[\"in:anywhere {from:Marta to:Marta cc:Marta bcc:Marta}\",\"in:anywhere {from:marta@lawfirm.example to:marta@lawfirm.example cc:marta@lawfirm.example bcc:marta@lawfirm.example}\"]}"
         },
         "items": [
           {

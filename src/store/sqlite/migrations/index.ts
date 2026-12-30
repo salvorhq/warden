@@ -6,9 +6,8 @@ import { addWriteExecutions } from "./003-write-executions.js";
 import { addAgentIdentity } from "./004-agent-identity.js";
 import { addOwnerDecisionIndex } from "./005-owner-decision-index.js";
 import { addDriveOptInRules } from "./006-drive-opt-in-rules.js";
-import { addGmailDraftOrigins } from "./007-gmail-draft-origins.js";
 
-export const SCHEMA_VERSION = 7;
+export const SCHEMA_VERSION = 6;
 
 // Both the migration connection and the read-only diagnostic connection can run these queries.
 interface SchemaReader {
@@ -113,11 +112,6 @@ function migrateInTransaction(db: SqlDatabase, rebuild: boolean): void {
     if (current === 5) {
       addDriveOptInRules(db);
       db.exec("UPDATE schema_version SET version = 6");
-      current = 6;
-    }
-    if (current === 6) {
-      addGmailDraftOrigins(db);
-      db.exec("UPDATE schema_version SET version = 7");
     }
     // Keep the existing safety repair on every open, including versioned files.
     db.exec("UPDATE memory_forget_gate SET open = 0 WHERE open != 0");

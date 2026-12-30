@@ -76,6 +76,10 @@ export class FakeMailbox {
     { id: "Label_1", name: "Fictional Project", type: "user" },
   ];
   calls: GmailCallRecord[] = [];
+  /** The search text of each message list. */
+  searches: string[] = [];
+  /** The draft IDs that the list of drafts leaves out. */
+  unlisted = new Set<string>();
   /** The answer for format=raw of a draft, when it is not the one of the stored draft. */
   rawDrafts = new Map<string, string>();
   /** The answers for the next writes: an HTTP status, or "lost" for a change that Gmail made with a lost answer. */
@@ -111,7 +115,7 @@ export class FakeMailbox {
     const call: GmailCallRecord = { method, path, body: init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : null, token: new Headers(init?.headers).get("authorization") };
     this.calls.push(call);
     await this.before?.(call);
-    if (method === "GET") return this.nextRead.shift() ?? this.read(path, url.searchParams.get("format"));
+    if (method === "GET") return this.nextRead.shift() ?? this.read(path, url.searchParams.get("format"), url.searchParams);
     const mode = this.nextWrite.shift();
     if (mode instanceof Response) return mode;
     if (typeof mode === "number") return Response.json({ error: { code: mode } }, { status: mode });
@@ -120,13 +124,30 @@ export class FakeMailbox {
     return mode === "invalid" ? Response.json({ unexpected: true }) : answer;
   };
 
-  private read(path: string, format: string | null): Response {
+  private read(path: string, format: string | null, params: URLSearchParams): Response {
     const [, kind, id] = path.split("/");
     if (kind === "labels") return Response.json({ labels: this.labels });
+    const max = Number(params.get("maxResults") ?? 100); const from = Number(params.get("pageToken") ?? 0);
+    const more = (all: unknown[]) => from + max < all.length ? { nextPageToken: String(from + max) } : {};
+    if (kind === "drafts" && !id) {
+      const all = [...this.drafts].filter(([each]) => !this.unlisted.has(each)).map(([each, m]) => ({ id: each, message: { id: m.id, threadId: m.threadId } }));
+      return Response.json(all.length ? { drafts: all.slice(from, from + max), ...more(all) } : { resultSizeEstimate: 0 });
+    }
+    // The search for a Message-ID. As Gmail: Spam and Trash count only with includeSpamTrash.
+    if (kind === "messages" && !id) {
+      const q = params.get("q") ?? ""; this.searches.push(q);
+      const wanted = `<${q.replace(/^rfc822msgid:/, "")}>`;
+      const all = [...this.messages.values(), ...this.drafts.values()].filter((m) => m.payload?.headers?.some((h) => h.name.toLowerCase() === "message-id" && h.value.includes(wanted))
+        && (params.get("includeSpamTrash") === "true" || !m.labelIds?.some((l) => l === "SPAM" || l === "TRASH")));
+      return Response.json(all.length ? { messages: all.slice(from, from + max).map((m) => ({ id: m.id, threadId: m.threadId })), ...more(all) } : { resultSizeEstimate: 0 });
+    }
     // As Gmail: a draft is also a message, with a message ID of its own.
     const found = kind === "drafts" ? this.drafts.get(id!) : this.messages.get(id!) ?? [...this.drafts.values()].find((m) => m.id === id);
     // A search of the email reads. The fake finds each thread, so Warden itself must hold back what the agent must not see.
-    if (kind === "threads" && !id) return Response.json({ threads: [...new Set([...this.messages.values(), ...this.drafts.values()].map((m) => m.threadId))].map((each) => ({ id: each })) });
+    if (kind === "threads" && !id) {
+      const all = [...new Set([...this.messages.values(), ...this.drafts.values()].map((m) => m.threadId))].map((each) => ({ id: each }));
+      return Response.json({ threads: all.slice(from, from + max), ...more(all) });
+    }
     if (kind === "threads") {
       const messages = [...this.messages.values(), ...this.drafts.values()].filter((m) => m.threadId === id)
         .map((m) => ({ id: m.id, threadId: m.threadId, labelIds: m.labelIds, ...(m.internalDate ? { internalDate: m.internalDate } : {}), ...(m.payload ? { payload: { mimeType: m.payload.mimeType, headers: m.payload.headers } } : {}) }));

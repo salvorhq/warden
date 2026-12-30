@@ -165,7 +165,9 @@ const BUILDERS: Record<ConnectorId, (config?: string) => Promise<World>> = {
       },
       emailAdapterFor: (a) => a.path === "api"
         ? new GmailApiAdapter({ base: fake.restBase, bearer: async () => fake.tokenFor(a.id as "salvor"), refresh: async () => {} })
-        : new GmailMcpAdapter(new UpstreamMcp({ url: fake.mcpUrl, allowlist: GMAIL_ALLOWLIST, bearer: async () => fake.tokenFor(a.id as "salvor"), refresh: async () => {} }), () => app.emailEnsureReady(a)),
+        : Object.assign(new GmailMcpAdapter(new UpstreamMcp({ url: fake.mcpUrl, allowlist: GMAIL_ALLOWLIST, bearer: async () => fake.tokenFor(a.id as "salvor"), refresh: async () => {} }), () => app.emailEnsureReady(a)),
+          // As in Warden: the MCP path finds the original email of a draft through the Gmail API.
+          { origins: () => new GmailApiAdapter({ base: fake.restBase, bearer: async () => fake.tokenFor(a.id as "salvor"), refresh: async () => {} }).origins() }),
     });
     // The flow reads the two accounts, and the message bodies, in parallel. Their order on the wire is not fixed.
     // Each call of providerCalls adds the new calls as one sorted group: queries first, then body reads.

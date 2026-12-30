@@ -287,8 +287,8 @@ describe("rules", () => {
       expect(d.s.box.sends).toEqual([]);
     });
 
-    it("a draft with a reply header of a message that is not in its thread is not sent, changed or deleted", async () => {
-      for (const headers of <Array<Record<string, string>>>[{ "In-Reply-To": "<m1@partner.example>" }, { References: "<m1@partner.example>" }, { "In-Reply-To": "not an id" }]) {
+    it("a draft with a reply header of a message that Gmail does not have is not sent, changed or deleted", async () => {
+      for (const headers of <Array<Record<string, string>>>[{ "In-Reply-To": "<gone@partner.example>" }, { References: "<gone@partner.example>" }, { "In-Reply-To": "not an id" }]) {
         const s = twoSenders();
         s.rule("email:work:*", "allow", "update");
         s.box.drafts.set("dr1", mail("dm1", { From: "alex@salvor.example", To: RECIPIENT, Subject: "Changed", ...headers }, "x", { threadId: "thr9", labelIds: ["DRAFT"] }));

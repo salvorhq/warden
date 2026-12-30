@@ -3,6 +3,8 @@ export interface FixtureMessage {
   account: "salvor" | "personal";
   id: string; threadId: string; from: string; to: string[]; cc: string[];
   date: string; subject: string; text: string; html?: string; labels: string[];
+  /** More headers for the Gmail API, such as Message-ID, References and Bcc. */
+  headers?: Record<string, string>;
   /** `bytes` replaces the generated fictional bytes. */
   attachments?: Array<{ name: string; type: string; size: number; bytes?: Buffer }>;
 }

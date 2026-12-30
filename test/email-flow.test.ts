@@ -29,10 +29,13 @@ async function setup(opts: { failAccount?: "salvor" | "personal"; config?: strin
   const accounts = new EmailAccountStore(db);
   accounts.add("salvor", "alex@salvor.example", "mcp");
   accounts.add("personal", "alex@gmail.example", "api");
+  const api = (id: string) => new GmailApiAdapter({ base: fake.restBase, bearer: async () => fake.tokenFor(id as "salvor"), refresh: async () => {} });
   const source = new EmailSource({
+    // As in Warden: both paths read the Gmail API for attachments and for the original email of a draft.
+    attachmentAdapterFor: (a) => api(a.id),
     accounts, ensureReady: async () => {}, ownerAliases: () => [], config: config.email,
     adapterFor: (a) => a.path === "api"
-      ? new GmailApiAdapter({ base: fake.restBase, bearer: async () => fake.tokenFor(a.id as "salvor"), refresh: async () => {} })
+      ? api(a.id)
       : new GmailMcpAdapter(new UpstreamMcp({ url: fake.mcpUrl, allowlist: GMAIL_ALLOWLIST, bearer: async () => fake.tokenFor(a.id as "salvor"), refresh: async () => {} }), async () => {}),
   });
   const resolver = new StubResolver({});

@@ -20,6 +20,7 @@ export function gmailValue(value: string): string {
 const epoch = (iso: string) => Math.floor(Date.parse(iso) / 1000);
 
 /**
+ * No -bcc: for a denied person: it would hide sent email. The rules count the Bcc of a draft after the search.
  * (<agent query>) in:anywhere <categories> <selector> <filters> <negative filters>.
  * The agent's text stays inside one group. Brackets in it are removed, so it cannot close the group.
  */
@@ -37,7 +38,7 @@ export function buildGmailQuery(p: GmailQueryInput): { q: string; excluded: numb
   }
   if (p.selector) {
     const v = gmailValue(p.selector.kind === "addr" ? p.selector.address : p.selector.kind === "domain" ? p.selector.domain : p.selector.name);
-    parts.push(`{from:${v} to:${v} cc:${v}}`);
+    parts.push(`{from:${v} to:${v} cc:${v} bcc:${v}}`);
   }
   if (p.from) parts.push(p.from.trim().toLowerCase() === "me" ? "from:me" : `from:${gmailValue(p.from)}`);
   if (p.since) parts.push(`after:${epoch(p.since)}`);

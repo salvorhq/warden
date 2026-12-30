@@ -1291,8 +1291,10 @@ Warden always lists the tools below. See [Google tools in the tool list](#google
 
 `gmail_modify_labels` archives (remove `INBOX`), marks as read or unread (`UNREAD`) and sets the star (`STARRED`). It refuses `TRASH` and `SPAM`.
 A reply keeps the subject, the thread and the reply headers of its thread. Warden sets `In-Reply-To` and `References` only from the original message that it reads in Gmail. An agent cannot give them: it names the message (`replyToMessageId`) or the thread (`threadId`).
-Warden refuses a reply or a forward when it cannot find the original message. This is also true when an agent sends, changes or deletes a saved draft of a reply or a forward. You can still delete such a draft in Gmail.
-Warden refuses a subject that does not match the thread. A draft always stays in its thread, and it keeps all of its reply headers, with `Reply-To`.
+Warden refuses a reply or a forward when it cannot find the original message. This is also true when an agent sends, changes or deletes a saved draft of a reply or a forward. For a saved draft, the original message can be in another thread. You can still delete such a draft in Gmail.
+Warden refuses a subject that does not match the thread. A forward draft of Warden can get another subject. A draft always stays in its thread, and it keeps all of its reply headers, with `Reply-To`.
+A new forward draft has the `Message-ID` of the original message in `References`. This hidden link has no email text. Gmail can show the draft in the conversation of the original message. After a send, the recipient's email app gets the link too.
+Warden refuses a new forward draft when the original message has no valid `Message-ID`. The agent can still ask you to send the forward directly.
 Warden refuses a reply when the original message has no valid `Message-ID` or has reply headers that are not valid, or when its subject with `Re:` has more than 500 characters.
 Warden refuses a draft update when it cannot keep `Reply-To` or the other reply headers as they are. The approval shows `Reply-To`.
 If a call names accounts in more than one place, such as two URIs, all of them must be the same account.
@@ -1334,20 +1336,31 @@ An Ask rule for any kind of request does not ask before a new draft. The **Ask m
 
 A Deny rule blocks a new draft as before. It counts for each person of the draft, its thread and its original message. A Deny rule for reads counts too. Warden still refuses a reply or a forward when it cannot read those people.
 
-**Later reads of a reply or forward draft.** The draft has text or the subject of its original message. So each read, search and digest also applies the rules of that moment to the people of the original message.
+**Later reads of a draft.** A draft is normal email. Each read, search and digest applies the query and your rules to the text, the subject, From, To, Cc and Bcc of the draft itself. The answer never shows Bcc.
 
-- If the original message needs your approval, the draft needs it too. If a Deny rule covers a person of the original message, the agent never gets the draft.
-- This stays after an edit in Gmail and after an update through Warden.
-- The result of a save can be lost, such as after a time-out or a crash. Warden then does not know which draft in Gmail has the content of the original message. So it applies the rules of the original message to each draft that this save can have made. For a reply, these are the drafts in the thread of the original message. For a forward, these are all drafts of the account that Warden did not create itself. A draft from more than 5 minutes before the save is not affected.
-- Warden never compares the text of two drafts, and it does not look for the lost draft in Gmail. An update of the draft through Warden does not end this protection. It ends only when you check Gmail and [reconcile](#changes-to-drive-calendar-and-notion-the-write-protocol) the change as `not_applied`.
-- These rules also count when an agent changes, sends or deletes such a draft.
-- An edit in Gmail gives a draft a new message ID. So Warden applies the rules of the original message to each other draft in the thread of its draft. This ends when Warden deletes or sends its draft.
-- Gmail can give a message without labels. Warden then handles the message as a possible draft. An archived email can also have no labels, so the same rules can apply to it.
-- If Gmail fails when Warden reads the original message, the agent does not get this draft. It still gets the other messages. An approved read gives nothing then and keeps its approval, so the agent can try again.
-- Warden reads the original message only for a draft that has a place in the answer. The number of messages in an answer does not count a draft that Warden did not check.
-- If Warden cannot find the original message, the agent gets the draft only after you approve the read. If you also have a Deny rule for an address, a domain or a label, the agent does not get it.
-- A sent email is not a draft. Its own people decide, as before.
-- **Reply-To.** A reply draft without `to` goes to the sender of the original message. If its `Reply-To` has an address that is not in From, To or Cc, Warden uses From. A read does not show such an address, so the draft must not show it. To use another address, the agent gives `to`. A reply that goes out at once (`gmail_send_message`) uses `Reply-To`, because you see the address before you approve it.
+A reply or forward draft gets one more check at each read, because it can have text of its original email. Warden finds the original in Gmail. The agent must be able to read the original with the rules of that moment. If not, Warden holds the draft back. The strictest rule of the two emails wins. Warden keeps no list of drafts for this check.
+
+- **How Warden finds the original.** Warden uses the reply headers of the draft: each ID in `In-Reply-To`, and the last ID in `References`. It looks in the thread first, and then in the whole account, with Spam and Trash. Each email with that ID must pass. Without a usable header, each other email in the thread counts, but not the other drafts. An original that is a draft gets the same check.
+- **An original that needs your approval.** A read without an approval leaves the draft out. When you approve the read, the approval covers the draft and its original.
+- **A Deny rule** for a person of the draft or of the original always holds the draft back. This includes a person in the Bcc of the draft.
+- **An original that Warden cannot find or read.** The agent gets the draft only after you approve the read, and only if no Deny rule can apply to that read.
+- **An original that is not clear**, such as more than 5 emails with the same ID, or a `Bcc` that Warden cannot read. Warden holds the draft back, also after your approval. The other email arrives.
+- **Gmail fails.** The agent gets the other email, without this draft. An approved read gives nothing then and keeps its approval, so the agent can try again.
+- **A limit for each call.** Warden uses at most 500 Gmail quota units for these checks, for all accounts together. A search for a name uses at most 250 of them. A forward usually costs 25 units. An original in the same thread usually costs nothing. The newest drafts come first. Warden holds the other drafts back.
+- **The note.** When Warden could not check a draft, the agent gets "Some drafts were not checked. Narrow the search." The note names no draft. When the limit was reached, the audit entry has `draft_checks: budget_reached`.
+- **Messages without labels.** Gmail can give a message without labels. Warden then reads the list of drafts. If the list does not prove that the message is normal email, Warden checks it as a draft. The message still counts as a possible original of another draft.
+- **The Google MCP path.** Google's MCP tools do not give the reply headers and cannot search for a Message-ID. So Warden does this check with the Gmail API and the same read access. If the Gmail API does not have the same draft, or refuses the check, Warden holds the draft back. The account stays usable.
+- **A sent email is not a draft.** Its own people decide, as before.
+
+Warden cannot check these drafts against an original:
+
+- a draft with a pasted text and no link to the original;
+- a forward draft that lost its link in an edit, when its thread has no other email;
+- a forward draft that a test build of Warden saved before the link existed. Delete or send such a draft if it has protected text.
+
+Do not open a database that a HAR-130 test build used (schema version 7) with this version. This version refuses it.
+
+**Reply-To.** A reply draft without `to` goes to the sender of the original message. If its `Reply-To` has an address that is not in From, To or Cc, Warden uses From. A read does not show such an address, so the draft must not show it. To use another address, the agent gives `to`. A reply that goes out at once (`gmail_send_message`) uses `Reply-To`, because you see the address before you approve it.
 
 When the original text of a forward is too long, Warden cuts it and saves the draft without a question. The last line of the draft says that the text is cut. The draft does not have the attachments of the original message.
 

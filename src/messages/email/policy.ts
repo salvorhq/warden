@@ -105,10 +105,10 @@ export class EmailPolicy {
       isEmailResource(row.resource) && this.labelCoversEmail(row.resource) &&
       this.rules.findFor(row.agent, row.resource, "owner", i.operation)?.decision === "ask");
   }
-  /** True when a rule of the owner denies this kind of read for some address, domain or label. */
-  deniesPeople(agent: string, operation: Operation): boolean {
+  /** True when a rule of the owner denies this kind of read for some address, domain or label, for this account or for all email. */
+  deniesPeople(agent: string, operation: Operation, account: string): boolean {
     return this.rules.list().some((row) => row.source === "owner" && row.decision === "deny" && (row.agent === agent || row.agent === "*") &&
-      (row.operation === "*" || row.operation === operation) && (row.resource.startsWith("email://") || row.resource.startsWith("label:")));
+      (row.operation === "*" || row.operation === operation) && (row.resource.startsWith("email://") || row.resource.startsWith("label:") || row.resource === ALL_EMAIL || row.resource === accountScope(account)));
   }
   private labelCoversEmail(resource: string): boolean {
     if (!resource.startsWith("label:")) return true;

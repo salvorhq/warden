@@ -52,6 +52,9 @@ describe("Integrations", () => {
     expect(page).toContain("warden google reconsent work");
   });
 
+  it("the account details say what can still ask before a new draft", () => {
+    expect(show(`${GMAIL_READONLY} ${GMAIL_MODIFY}`).page).toContain("Read email, save new drafts without approval (an Ask rule for drafts, or a purpose check that fails or is not available, can still ask you), and change drafts, labels and email (each send asks you)");
+  });
   it("shows Read and write with gmail.modify", () => {
     for (const scope of [`${GMAIL_READONLY} ${GMAIL_MODIFY}`, GMAIL_MODIFY]) {
       const { row, attention } = show(scope);

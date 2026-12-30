@@ -79,6 +79,38 @@ describe("hosted attachment handle: the proof binds the digest of the bytes (rev
     expect(attachmentCalls(h, mark)).toEqual([]);
   });
 
+  it("the Bcc of an ordinary email without labels does not count, and its attachment stays available (HAR-130)", async () => {
+    const quiet = "quiet@hidden.example";
+    for (const bcc of [quiet, "broken <"]) {
+      const google = fakeGoogle(); Object.assign(google.mail, { labelIds: [], bcc });
+      const h = hosted({ google });
+      h.app.rules.setOwnerRule("*", `email://addr/${quiet}`, "deny", "*");
+      const handle = handlesOf(await approvedSearch(h))[0];
+      expect(handle).toMatch(/^att_/);
+      expect((await h.app.attachments.get(h.ctx(), handle!)).status).toBe("ok");
+    }
+    // The owner archives the email after the delivery, so the fetch is the first read that sees its Bcc.
+    const google = fakeGoogle(); google.mail.bcc = quiet;
+    const h = await delivered({ google });
+    h.app.rules.setOwnerRule("*", `email://addr/${quiet}`, "deny", "*");
+    google.mail.labelIds = [];
+    expect((await h.app.attachments.get(h.ctx(), h.handle)).status).toBe("ok");
+  });
+
+  it("the Bcc of a draft without labels counts at the fetch (HAR-130)", async () => {
+    const quiet = "quiet@hidden.example";
+    for (const labelIds of [["DRAFT"], []]) {
+      const google = fakeGoogle(); Object.assign(google.mail, { labelIds, bcc: quiet, listedDraft: true });
+      const h = await delivered({ google });
+      google.mail.labelIds = [];
+      expect((await h.app.attachments.get(h.ctx(), h.handle)).status).toBe("ok");
+      const mark = h.google.calls.length;
+      h.app.rules.setOwnerRule("*", `email://addr/${quiet}`, "deny", "*");
+      expect((await h.app.attachments.get(h.ctx(), h.handle)).status).not.toBe("ok");
+      expect(attachmentCalls(h, mark)).toEqual([]);
+    }
+  });
+
   it("with two parts, other bytes in the other part do not stop this part, and other bytes in this part do", async () => {
     const h = hosted({ google: fakeGoogle(undefined, { duplicate: true }) });
     const handles = handlesOf(await approvedSearch(h));

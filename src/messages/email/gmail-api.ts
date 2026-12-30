@@ -50,7 +50,7 @@ export function toMeta(m: ApiMessage): MessageMeta {
     ...(bcc !== undefined ? { bcc } : {}),
     origin: { messageId: headersOf(m.payload, "Message-ID"), inReplyTo: headersOf(m.payload, "In-Reply-To"), references: headersOf(m.payload, "References"),
       complete: !!m.payload?.headers?.length,
-      people: originalPeople([...from, ...to, ...cc, ...bccRaw]) },
+      people: originalPeople([...from, ...to, ...cc]), draftPeople: originalPeople([...from, ...to, ...cc, ...bccRaw]) },
   };
 }
 /** Headers only: no snippet and no text. */

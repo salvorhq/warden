@@ -17,7 +17,7 @@ import { parseTimeArg, parseWindow } from "../time.js";
 import { CATEGORIES, HOSTED_OPERATION_FORMAT, IS_DRAFT, MAX_CANDIDATES, MESSAGE_QUERY_ITEM, type AuditArgs, type Category, type ChatCandidate, type ChatResult,
   SourceUnavailableError, type EmailOperation, type EmailQuery, type MessageOut, type MessageResponse } from "../types.js";
 import type { EmailAccountRow } from "./accounts.js";
-import { folderOf, mayBeDraft, type Addr, type MessageBody, type MessageMeta, type ReadBudget, type SnapshotPart } from "./adapter.js";
+import { folderOf, mayBeDraft, withoutBcc, type Addr, type MessageBody, type MessageMeta, type ReadBudget, type SnapshotPart } from "./adapter.js";
 import { bodyText } from "./body.js";
 import { DraftOrigins, NAME_SEARCH_UNITS, type DraftCheck } from "./draft-origins.js";
 import type { EmailPolicy } from "./policy.js";
@@ -134,7 +134,7 @@ const publicArgs = (input: object, keys: string[]): AuditArgs => Object.fromEntr
 const messageKey = (account: string, id: string): string => `${account}:${id}`;
 /** The answer names no draft and gives no number. */
 const UNCHECKED_NOTE = "Some drafts were not checked. Narrow the search.";
-/** Every address of a message (From, To, Cc and the Bcc of a draft), for the proof of a hosted handle. */
+/** Every address of a message (From, To, Cc and the Bcc of a draft), for the proof of a hosted handle. `meta`: as judged. */
 const participantSet = (meta: MessageMeta): string[] => [meta.from, ...meta.to, ...meta.cc, ...(meta.bcc ?? [])].filter((a): a is Addr => a !== null).map((a) => a.address);
 /** The hosted audit resource of a decision: a fixed value, never a copy of an address, a domain or a label. */
 function hostedResource(resource: string): string {
@@ -406,11 +406,18 @@ export class EmailFlow {
   }
   private checkOf(frame: Frame, account: string, meta: MessageMeta): DraftCheck | undefined { return frame.checks.get(messageKey(account, meta.id))?.result; }
   /**
+   * The message as the rules see it: Bcc counts only for a message that is or can be a draft. Before the check, a message without labels
+   * has no type yet, so its Bcc does not count, and it cannot go out.
+   */
+  private judged(frame: Frame, account: string, meta: MessageMeta): MessageMeta {
+    return meta.labelIds.includes("DRAFT") || this.checkOf(frame, account, meta)?.draft ? meta : withoutBcc(meta);
+  }
+  /**
    * The rules for one message. A reply or forward draft can have content of its original email, and Warden saves it without a
    * question. So the rules of now for the people of each original email count too, and the strictest answer wins (HAR-130).
    */
   private messageDecision(frame: Frame, account: string, meta: MessageMeta): ReturnType<EmailPolicy["message"]> {
-    const own = this.peopleDecision(frame, account, this.deps.source.participants(meta));
+    const own = this.peopleDecision(frame, account, this.deps.source.participants(this.judged(frame, account, meta)));
     if (!mayBeDraft(meta)) return own;
     const check = this.checkOf(frame, account, meta);
     // Without the check, Warden cannot give the draft, also with an approval.
@@ -435,7 +442,7 @@ export class EmailFlow {
   private async checkDraft(frame: Frame, account: EmailAccountRow, meta: MessageMeta): Promise<DraftCheck | undefined> {
     const known = this.checkOf(frame, account.id, meta);
     if (!mayBeDraft(meta) || !meta.participantsValid || known && known.stop !== "over_budget"
-      || this.peopleDecision(frame, account.id, this.deps.source.participants(meta)).verdict !== "deliver") return known;
+      || this.peopleDecision(frame, account.id, this.deps.source.participants(this.judged(frame, account.id, meta))).verdict !== "deliver") return known;
     const result = await frame.origins.check(account, meta, frame.threads.get(messageKey(account.id, meta.threadId)) ?? []);
     if (result.stop === "failed" && !(result.error instanceof AccountFailure)) {
       if (!(result.error instanceof SourceUnavailableError)) throw result.error;
@@ -444,9 +451,13 @@ export class EmailFlow {
     frame.checks.set(messageKey(account.id, meta.id), { accountId: account.id, meta, result });
     return result;
   }
-  /** The people that the filters of the query and the search for a name look at. For a draft, Bcc counts too. */
+  /**
+   * The people that the filters of the query and the search for a name look at. For a draft, Bcc counts too. Before the check, the Bcc of a
+   * message without labels counts too, so that the check runs. Then the filters run again.
+   */
   private peopleOf(frame: Frame, account: string, meta: MessageMeta): Addr[] {
-    return [meta.from, ...meta.to, ...meta.cc, ...(meta.bcc ?? []), ...(this.checkOf(frame, account, meta)?.own ?? [])].filter((a): a is Addr => a !== null);
+    const check = this.checkOf(frame, account, meta);
+    return [meta.from, ...meta.to, ...meta.cc, ...(check?.draft === false ? [] : meta.bcc ?? []), ...(check?.own ?? [])].filter((a): a is Addr => a !== null);
   }
   /** A draft of the MCP path that Warden did not read in the Gmail API yet. */
   private apiUnread(frame: Frame, account: string, meta: MessageMeta): boolean {
@@ -710,6 +721,7 @@ export class EmailFlow {
   }
   /** a delivered message gets a handle for each supported attachment. A denied message never reaches this method. */
   private withHandles(frame: Frame, e: PreparedEmail, approved: boolean): MessageOut {
+    const meta = this.judged(frame, e.accountId, e.meta);
     const body = e.body!; const store = this.deps.attachments; const account = frame.accounts.get(e.accountId);
     if (!body.attachments?.length) return body;
     const seen = new Map<string, number>();
@@ -729,14 +741,14 @@ export class EmailFlow {
         const connection = this.connection(e.accountId);
         const fit = frame.purposeFit;
         if (connection === undefined || !e.parts || !approved && (fit === null || this.deps.policy.message({ ...this.input(frame, e.accountId),
-          participants: this.deps.source.participants(e.meta), approved: false }).verdict !== "deliver")) return listed;
+          participants: this.deps.source.participants(meta), approved: false }).verdict !== "deliver")) return listed;
         // No name, no participant, no address, no Gmail type or size: the fetch reads them again from Gmail (review B2, M2).
         // The proof binds the message identity, its content revision and the digest of the part's bytes at this
         // delivery (review round 2, 3 and 4, finding 4). No revision for every part, or no digest: no handle.
         const locator: HostedEmailLocator = { account: e.accountId, message: e.meta.id, part: part!, nth };
         const parts = e.parts; const revisions = e.revisions; const digests = e.digests;
         const proof = revisions?.length === body.attachments!.length && digests?.length === body.attachments!.length ? emailProof(proofSalt(), {
-          message: e.meta.id, participants: participantSet(e.meta), parts: body.attachments!.map((x, i) => ({ part: parts[i] ?? null, size: x.size, revision: revisions[i] })),
+          message: e.meta.id, participants: participantSet(meta), parts: body.attachments!.map((x, i) => ({ part: parts[i] ?? null, size: x.size, revision: revisions[i] })),
           index, digest: digests[index] }) : undefined;
         if (!proof) return listed;
         return { id: store.mint({ agent: frame.ctx.agent.id, requestId: approved ? frame.call.requestId ?? null : null, source: "email", operation: frame.op!.op,
@@ -745,7 +757,7 @@ export class EmailFlow {
       }
       const id = store.mint({ agent: frame.ctx.agent.id, requestId: approved ? frame.call.requestId ?? null : null, source: "email", operation: frame.op!.op,
         via: approved ? "approval" : "rule", type, size: a.size, locator: { account: e.accountId, address: account.address, created_at: account.created_at,
-          message: e.meta.id, name: a.name, nth, participants: this.deps.source.participants(e.meta), purposeFit: frame.purposeFit ?? null } });
+          message: e.meta.id, name: a.name, nth, participants: this.deps.source.participants(meta), purposeFit: frame.purposeFit ?? null } });
       return { id, ...listed };
     });
     return { ...body, attachments };
@@ -792,13 +804,17 @@ export class EmailFlow {
     if (!snapshot || snapshot.meta.id !== loc.message) return null;
     const file = snapshot.parts.filter((p) => p.part === loc.part)[loc.nth!];
     if (!file || !documentType(file.name, file.type)) return null;
-    if (!snapshot.meta.participantsValid || snapshot.meta.bcc === null) return { denied: true };
-    const participants = this.deps.source.participants(snapshot.meta);
+    const index = snapshot.parts.indexOf(file);
+    const evidenceOf = (meta: MessageMeta) => ({ message: meta.id, participants: participantSet(meta),
+      parts: snapshot.parts.map((p) => ({ part: p.part, size: p.size, revision: p.revision })), index });
+    // A message without labels: the proof says if the delivery judged it as ordinary email, without its Bcc. The proof of a draft has each person of its Bcc.
+    const ordinary = withoutBcc(snapshot.meta);
+    const meta = !snapshot.meta.labelIds.includes("DRAFT") && proofStructureFits(proof, evidenceOf(ordinary)) ? ordinary : snapshot.meta;
+    if (!meta.participantsValid || meta.bcc === null) return { denied: true };
+    const participants = this.deps.source.participants(meta);
     const decide = () => !!this.hostedAccount(row) && this.hostedDecision(row.agent, row, account.id, participants);
     if (!decide()) return { denied: true };
-    const index = snapshot.parts.indexOf(file);
-    const evidence = { message: snapshot.meta.id, participants: participantSet(snapshot.meta),
-      parts: snapshot.parts.map((p) => ({ part: p.part, size: p.size, revision: p.revision })), index };
+    const evidence = evidenceOf(meta);
     if (!proofStructureFits(proof, evidence)) return null;
     const bytes = await this.deps.source.partBytes(account, loc.message, file, maxBytes);
     if (!bytes) return null;

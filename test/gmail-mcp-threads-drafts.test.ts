@@ -48,8 +48,9 @@ describe("search: a thread with more messages than search_threads gives", () => 
 
 describe("a draft: the content must be of the revision that the metadata described", () => {
   const draft = { id: "dr1", messageId: "m7", threadId: "t7", toRecipients: ["b@example.org"], date: "2026-12-14T10:00:00Z" };
+  /** `listed` is the draft at the time of the search, `now` is the draft at the time of the content read. */
   const read = async (listed: Args, now: Args) => {
-    const s = adapter((tool) => tool === "list_drafts" ? { drafts: [listed] } : tool === "get_draft" ? { ...now, plaintextBody: "text" } : undefined);
+    const s = adapter((tool, args) => tool === "list_drafts" ? { drafts: [listed] } : tool === "get_draft" ? args.messageFormat === "METADATA_ONLY" ? listed : { ...now, plaintextBody: "text" } : undefined);
     const meta = (await s.gmail.search("plan", { pageSize: 20 })).threads[0]!.messages[0]!;
     expect(meta.id).toBe("d-dr1");
     return s.gmail.body(meta.id, meta.draft);
@@ -69,6 +70,50 @@ describe("a draft: the content must be of the revision that the metadata describ
     ["no message ID and no date", { ...noId, date: undefined }, { ...noId, date: undefined }],
   ])("refuses %s", async (_name, listed, now) => {
     await expect(read(listed, now)).rejects.toThrow("draft changed");
+  });
+
+  describe("list_drafts omits the sender and the message ID, get_draft gives both", () => {
+    const whole = { ...draft, sender: "a@example.org" };
+    const search = async (answer: (args: Args) => unknown, listed: Args[] = [noId]) => {
+      const s = adapter((tool, args) => tool === "list_drafts" ? { drafts: listed } : tool === "get_draft" ? answer(args) : undefined);
+      const { threads } = await s.gmail.search("plan", { pageSize: 20 });
+      return { ...s, metas: threads.flatMap((t) => t.messages), reads: () => s.calls.filter((c) => c.tool === "get_draft").map((c) => c.args) };
+    };
+    const content = async (before: Args, now: Args) => {
+      const s = await search((args) => args.messageFormat === "METADATA_ONLY" ? before : { ...now, plaintextBody: "text" });
+      return s.gmail.body(s.metas[0]!.id, s.metas[0]!.draft);
+    };
+    const { messageId: _whole, ...wholeNoId } = whole;
+
+    it("gives the policy check the metadata of get_draft and accepts the unchanged draft", async () => {
+      const s = await search(() => whole);
+      expect(s.metas).toMatchObject([{ id: "d-dr1", threadId: "t7", from: { address: "a@example.org" }, labelIds: ["DRAFT"], draft: { messageId: "m7" } }]);
+      expect(s.reads()).toEqual([{ draftId: "dr1", messageFormat: "METADATA_ONLY" }]);
+      expect((await content(whole, whole))!.text).toBe("text");
+      expect((await content(wholeNoId, wholeNoId))!.text).toBe("text");
+    });
+
+    it.each([
+      ["another message ID", whole, { ...whole, messageId: "m8" }],
+      ["another sender", wholeNoId, { ...wholeNoId, sender: "c@example.org" }],
+      ["another recipient", wholeNoId, { ...wholeNoId, toRecipients: ["c@example.org"] }],
+      ["another date", wholeNoId, { ...wholeNoId, date: "2026-12-14T10:05:00Z" }],
+    ])("refuses an edited draft: %s", async (_name, before, now) => {
+      await expect(content(before, now)).rejects.toThrow("draft changed");
+    });
+
+    it("reads each incomplete draft one time and a complete draft not at all", async () => {
+      const listed = [whole, ...Array.from({ length: 10 }, (_, i) => ({ ...noId, id: `x${i}` })), { ...draft, id: "y" }];
+      const s = await search((args) => ({ ...whole, id: args.draftId }), listed);
+      expect(s.metas.map((m) => m.id)).toEqual(listed.map((d) => `d-${d.id}`));
+      expect(s.reads().map((a) => a.draftId)).toEqual(listed.slice(1).map((d) => d.id));
+    });
+
+    it("leaves out a deleted draft, and fails on another draft or a failed read", async () => {
+      expect((await search(() => { throw new UpstreamToolNotFoundError("get_draft"); })).metas).toEqual([]);
+      await expect(search(() => ({ ...whole, id: "dr2" }))).rejects.toThrow("another draft");
+      await expect(search(() => { throw new Error("down"); })).rejects.toBeInstanceOf(SourceUnavailableError);
+    });
   });
 
   it("thread() gives the revision too", async () => {

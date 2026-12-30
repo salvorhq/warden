@@ -106,7 +106,7 @@ export class GmailMcpAdapter implements GmailAdapter {
         ...(cursor.d ? { pageToken: cursor.d } : {}) });
       const r = parse(z.object({ drafts: z.array(messageSchema).optional(), nextPageToken: z.string().optional() }), response);
       if ((r.drafts?.length ?? 0) > remaining) throw new SourceUnavailableError("Gmail exceeded the requested page size.");
-      threads.push(...(r.drafts ?? []).map((d) => { const m = this.draftMeta(d); return { id: m.threadId, messages: [m] }; }));
+      threads.push(...(await this.completeDrafts(r.drafts ?? [])).map((d) => { const m = this.draftMeta(d); return { id: m.threadId, messages: [m] }; }));
       cursor.d = r.nextPageToken || null;
     }
     return { threads, next: cursor.t !== null || cursor.d !== null ? Buffer.from(JSON.stringify(cursor)).toString("base64url") : null };
@@ -125,6 +125,28 @@ export class GmailMcpAdapter implements GmailAdapter {
       }));
       // null: the thread was deleted after the search.
       out.push(...batch.filter((t): t is ThreadMeta => t !== null));
+    }
+    return out;
+  }
+
+  /**
+   * The drafts of one list page. list_drafts can omit the sender and the message ID, which get_draft gives.
+   * The rules and the revision check need both. At most one get_draft for each draft of the page.
+   */
+  private async completeDrafts(listed: McpMessage[]): Promise<McpMessage[]> {
+    const out: McpMessage[] = [];
+    for (let i = 0; i < listed.length; i += THREAD_BATCH) {
+      const batch = await Promise.all(listed.slice(i, i + THREAD_BATCH).map(async (d): Promise<McpMessage | null> => {
+        if (d.messageId && d.sender) return d;
+        const response = await this.call("get_draft", { draftId: d.id, messageFormat: "METADATA_ONLY" }, true);
+        if (response === null) return null;
+        // Used as it is, not merged with the list entry: the two can be of different revisions.
+        const full = parse(messageSchema, response);
+        if (full.id !== d.id) throw new SourceUnavailableError("Gmail MCP returned another draft.");
+        return full;
+      }));
+      // null: the draft was deleted after the list.
+      out.push(...batch.filter((d): d is McpMessage => d !== null));
     }
     return out;
   }

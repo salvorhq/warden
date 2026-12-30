@@ -68,9 +68,9 @@ describe("hosted Gmail", () => {
       const h = hostedApp();
       h.app.rules.setOwnerRule("*", "email:*", "allow");
       const draft = { id: "dr1", messageId: "m7", threadId: "t7", toRecipients: [h.google.c.peer], date: "2026-12-14T10:00:00Z" };
-      h.google.tool.answer = (tool) => {
+      h.google.tool.answer = (tool, args) => {
         const result = tool === "search_threads" ? {} : tool === "list_drafts" ? { drafts: [draft] }
-          : tool === "get_draft" ? { ...draft, ...(edited ? { messageId: "m8", toRecipients: ["other@example.org"] } : {}), subject: "Draft", plaintextBody: "draft text" } : undefined;
+          : tool === "get_draft" ? { ...draft, ...(edited && args.messageFormat === "FULL_CONTENT" ? { messageId: "m8", toRecipients: ["other@example.org"] } : {}), subject: "Draft", plaintextBody: "draft text" } : undefined;
         return result && { content: [], structuredContent: result };
       };
       const r = await search(h);

@@ -86,6 +86,18 @@ describe("a draft on the Gmail MCP path", () => {
     }
   });
 
+  it.each([["another thread", { threadId: "t-else" }], ["another sender", { sender: "x@y.example" }], ["another recipient", { toRecipients: [NEW, "x@y.example"] }], ["a Bcc that Warden cannot read", { bccRecipients: ["broken <"] }]])("the same message ID with %s holds the draft back, also after an approval", async (_name, mcpDraft) => {
+    const s = await setup({ mcpDraft });
+    s.rule("email://domain/bank.example", "allow");
+    s.rule("email://domain/y.example", "allow");
+    for (const approve of [false, true]) {
+      const r = await s.read(approve);
+      expect(r).toMatchObject({ status: "ok", message: NOTE, pending: null });
+      expect(subjects(r)).toEqual(["Plain"]);
+      usable(s);
+    }
+  });
+
   it.each([/^\/drafts\/dr-fwd$/, /^\/messages$/, /^\/messages\/bank$/])("a refusal of the Gmail API for %s holds only the draft back, and the account stays usable", async (path) => {
     const s = await setup();
     s.rule("email://domain/bank.example", "allow");
@@ -221,16 +233,29 @@ describe("the documented fields of Google's MCP tools", () => {
     for (const [id, subject] of [["fwd", "Draft"], ["own", "Own"], ["reply", "Re: Wire instructions"]]) expect(subjects(await s.read(false, { around: `email://salvor/msg/d-dr-${id}` }))).toEqual([subject]);
   });
 
-  it("without a recipient and without a thread ID, the list of drafts gives the proof, and without a proof the draft stays back", async () => {
-    for (const messageId of ["<fwd@drafts.example>", null]) {
-      const s = await setup({ documentedDrafts: true, mailbox: mailbox(draft({ to: [], headers: { ...(messageId ? { "Message-ID": messageId } : {}), References: "<bank@bank.example>" } })) });
-      s.rule("email:salvor:*", "allow");
-      const r = await s.flow.read(s.ctx(), { around: "email://salvor/msg/d-dr-fwd", ...P });
-      expect(subjects(r)).toEqual(messageId ? ["Draft"] : []);
-      expect(r.message).toBe(messageId ? null : NOTE);
-      usable(s);
-      await fake.close();
-    }
+  it("without a recipient and without a thread ID there is no proof: around holds the draft back without one more MCP request, and a search gives it", async () => {
+    const s = await setup({ documentedDrafts: true, mailbox: mailbox(draft({ to: [], headers: { "Message-ID": "<fwd@drafts.example>", References: "<bank@bank.example>" } })) });
+    s.rule("email:salvor:*", "allow");
+    const r = await s.flow.read(s.ctx(), { around: "email://salvor/msg/d-dr-fwd", ...P });
+    expect(r).toMatchObject({ status: "ok", chats: [], message: NOTE });
+    // Google counts 600 units for list_drafts, more than the whole budget of a call.
+    expect(fake.calls).not.toContain("list_drafts");
+    usable(s);
+    expect(subjects(await s.flow.search(s.ctx(), { query: "draft", ...P }))).toEqual(["Draft"]);
+  });
+
+  it.each([401, 429])("the identity check takes units for each try, also after HTTP %i, and it asks MCP for nothing", async (status) => {
+    fake = await startFakeGmail({ documentedDrafts: true, mailbox: mailbox(draft({ to: [], headers: { "Message-ID": "<fwd@drafts.example>" } })) });
+    const auth = { bearer: async () => fake.tokenFor("salvor"), refresh: async () => {} };
+    const target = (await new GmailMcpAdapter(new UpstreamMcp({ url: fake.mcpUrl, allowlist: GMAIL_ALLOWLIST, ...auth }), async () => {}).thread("d-dr-fwd"))!.messages[0]!;
+    const before = [...fake.calls];
+    let tries = 0;
+    const api = new GmailApiAdapter({ base: fake.restBase, ...auth, fetchImpl: async (input, init) => ++tries === 1 ? new Response("{}", { status, headers: { "retry-after": "0" } }) : fetch(input, init) });
+    const units: number[] = [];
+    expect(await mcpOrigins(api.origins()).headers(target, (cost) => { units.push(cost); })).toBeNull();
+    expect(units).toEqual([20, 20]);
+    expect(tries).toBe(2);
+    expect(fake.calls).toEqual(before);
   });
 
   it.each(["list", "around"] as const)("another draft with the same ID in the Gmail API stays back: %s", async (kind) => {
@@ -247,21 +272,25 @@ describe("the documented fields of Google's MCP tools", () => {
 describe("the proof that both paths have the same draft", () => {
   const meta = (over: Partial<MessageMeta> = {}): MessageMeta => ({ id: "d-1", threadId: "t1", from: null, to: [{ address: NEW, name: null }], cc: [], participantsValid: true, at: "2026-10-13T09:00:00.000Z", labelIds: ["DRAFT"], ...over });
   const found = meta({ id: "m1", from: { address: "alex@salvor.example", name: "Alex" }, to: [{ address: NEW, name: "New" }], bcc: [{ address: "quiet@hidden.example", name: "Quiet" }],
-    origin: { messageId: ["<m1@drafts.example>"], inReplyTo: [], references: [], complete: true, people: null } });
+    origin: { messageId: ["<m1@drafts.example>"], inReplyTo: [], references: [], complete: true, people: null, draftPeople: null } });
   const person = (address: string) => ({ address, name: null });
   const noThread = { threadId: "d-1" };
   const sender = { ...noThread, to: [], from: person("alex@salvor.example") };
   it.each([
-    ["the message ID", { draftMessageId: "m1", ...noThread, to: [] }, null, true], ["another message ID", { draftMessageId: "m2" }, null, false],
-    ["the thread ID, without a sender, a message ID and a Bcc", {}, null, true], ["another thread ID", { threadId: "t2" }, null, false],
-    ["a recipient, without a thread ID", noThread, null, true], ["another recipient", { to: [person("x@y.example")] }, null, false], ["another Cc", { cc: [person("x@y.example")] }, null, false],
-    ["another Bcc", { bcc: [person("x@y.example")] }, null, false], ["another sender", { from: person("x@y.example") }, null, false],
-    ["only the sender, and the list has the draft", sender, "t1", true], ["only the sender, and the list has another thread", sender, "t2", false], ["only the sender, and the list does not have the draft", sender, null, false],
-  ] as Array<[string, Partial<MessageMeta>, string | null, boolean]>)("%s", async (_name, over, listed, same) => {
-    let asked = 0;
+    ["the message ID", { draftMessageId: "m1", ...noThread, to: [] }, true], ["another message ID", { draftMessageId: "m2" }, false],
+    ["the message ID with another thread ID", { draftMessageId: "m1", threadId: "t2" }, false], ["the message ID with another sender", { draftMessageId: "m1", from: person("x@y.example") }, false],
+    ["the message ID with another recipient", { draftMessageId: "m1", to: [person("x@y.example")] }, false], ["the message ID with another Cc", { draftMessageId: "m1", cc: [person("x@y.example")] }, false],
+    ["the message ID with another Bcc", { draftMessageId: "m1", bcc: [person("x@y.example")] }, false], ["the message ID with a Bcc that is not readable", { draftMessageId: "m1", bcc: null }, false],
+    ["the message ID with people that are not readable", { draftMessageId: "m1", to: [], participantsValid: false }, false],
+    ["the message ID with the same people", { draftMessageId: "m1", from: person("alex@salvor.example"), bcc: [person("quiet@hidden.example")] }, true],
+    ["the thread ID with a Bcc that is not readable", { bcc: null }, false],
+    ["the thread ID, without a sender, a message ID and a Bcc", {}, true], ["another thread ID", { threadId: "t2" }, false],
+    ["a recipient, without a thread ID", noThread, true], ["another recipient", { to: [person("x@y.example")] }, false], ["another Cc", { cc: [person("x@y.example")] }, false],
+    ["another Bcc", { bcc: [person("x@y.example")] }, false], ["another sender", { from: person("x@y.example") }, false],
+    ["only the sender", sender, false],
+  ] as Array<[string, Partial<MessageMeta>, boolean]>)("%s", async (_name, over, same) => {
     const api = { headers: async () => found } as unknown as DraftOriginSource;
-    const answer = await mcpOrigins(api, async () => { asked++; return listed; }).headers(meta(over), () => {});
+    const answer = await mcpOrigins(api).headers(meta(over), () => {});
     expect(answer).toBe(same ? found : null);
-    expect(asked).toBe(over === sender ? 1 : 0);
   });
 });

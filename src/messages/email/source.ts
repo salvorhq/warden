@@ -157,7 +157,7 @@ export class EmailSource {
   origins(account: EmailAccountRow): DraftOriginSource | null {
     const api = (this.d.attachmentAdapterFor ?? this.d.adapterFor)(account).origins?.();
     if (!api) return null;
-    const source = account.path === "mcp" ? mcpOrigins(api, async (draftId, messageId) => await this.d.adapterFor(account).draftThread?.(draftId, messageId) ?? null) : api;
+    const source = account.path === "mcp" ? mcpOrigins(api) : api;
     const run = async <T>(work: () => Promise<T>): Promise<T> => {
       const answer = await this.guard(account, async () => {
         try { return { value: await work() }; }

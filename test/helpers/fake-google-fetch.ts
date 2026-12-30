@@ -53,6 +53,8 @@ export interface FakeMail {
   labelIds?: string[];
   /** The Bcc header, as a draft can have it. */
   bcc?: string;
+  /** The list of drafts has the message, also without its label. */
+  listedDraft?: boolean;
   from: string; to: string[]; cc: string[];
   /** The attachment parts as Google gives them now. A test can change or remove them between delivery and fetch. */
   parts: FakePart[];
@@ -132,6 +134,7 @@ export function fakeGoogle(c: Canaries = canaries(), o: { duplicate?: boolean; m
   const route = (url: URL): Response => {
     const at = url.href;
     if (at.startsWith(`${GMAIL}/labels`)) return json({ labels: [{ id: "INBOX" }] });
+    if (url.pathname === "/gmail/v1/users/me/drafts") return json({ drafts: mail.labelIds?.includes("DRAFT") || mail.listedDraft ? [{ message: { id: "m1", threadId: "t1" } }] : [] });
     const thread = /^\/gmail\/v1\/users\/me\/threads\/([^/]+)$/.exec(url.pathname)?.[1];
     if (thread && known(thread, "t")) return json({ id: thread, messages: [meta(Number(thread.slice(1)))] });
     if (url.pathname === "/gmail/v1/users/me/threads") return json({ threads: Array.from({ length: count }, (_, i) => ({ id: `t${i + 1}` })) });

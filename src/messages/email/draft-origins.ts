@@ -75,10 +75,12 @@ interface Owner { id: string; path: string }
 type Kind = "confirmed" | "possible" | "normal";
 interface DraftList { ids: Set<string>; threads: Map<string, string[]>; complete: boolean }
 
-/** The emails that the headers name: every ID of In-Reply-To, and the last ID of References. `linked`: the message has a reply header. */
+/**
+ * The emails that the headers name: every ID of In-Reply-To, and the last ID of References. `linked`: the message has a reply header, also
+ * an empty one. `malformed`: Warden cannot read one of them. An empty value is such a header, because it can have lost its ID.
+ */
 function parentsOf(origin: OriginHeaders): { ids: string[]; linked: boolean; malformed: boolean } {
-  const replies = origin.inReplyTo.filter((value) => value.trim());
-  const references = origin.references.filter((value) => value.trim());
+  const { inReplyTo: replies, references } = origin;
   const own = new Set(origin.messageId.flatMap(messageIds));
   const ids = [...replies.flatMap(messageIds), ...references.flatMap((value) => messageIds(value).slice(-1))];
   return { ids: [...new Set(ids)].filter((id) => !own.has(id)), linked: replies.length + references.length > 0, malformed: [...replies, ...references].some((value) => exactMessageIds(value) === null) };
@@ -173,9 +175,10 @@ export class DraftOrigins {
       // Emails that name only each other: the real original is somewhere else.
       if (at >= 0 && byHeader && steps.slice(at + 1).every((step) => step.named)) result.unknown = true;
       if (seen.has(original.id)) return;
-      const people = original.origin?.people;
+      const normal = await this.kindOf(account, source, original, threads.get(original.threadId) ?? []) === "normal";
+      const people = normal ? original.origin?.people : original.origin?.draftPeople;
       if (people) result.originals.push(people); else result.unknown = true;
-      if (await this.kindOf(account, source, original, threads.get(original.threadId) ?? []) === "normal") { seen.add(original.id); return; }
+      if (normal) { seen.add(original.id); return; }
       if (original.bcc === null) throw new OriginUnresolvedError();
       await this.trace(account, source, original, threads, result, steps, seen, byHeader);
     };

@@ -257,6 +257,31 @@ describe("the link to the original email", () => {
     expect(await read(s, yes())).toMatchObject({ status: "ok", chats: [], message: NOTE, pending: null });
   });
 
+  const BLANK: Array<[string, Headers]> = ["In-Reply-To", "References"].flatMap((name) => [["an empty", ""], ["a blank", " \t "]].map(([kind, value]): [string, Headers] => [`${kind} ${name}`, { [name!]: value! }]));
+  it.each(BLANK)("%s is a link that Warden cannot read: the thread gives the original, and without one the draft stays back", async (_name, headers) => {
+    const alone = setup();
+    draft(alone, "fwd", headers);
+    expect(await read(alone)).toMatchObject({ status: "ok", chats: [], message: NOTE });
+    asked(alone);
+    expect(await read(alone, yes())).toMatchObject({ status: "ok", chats: [], message: NOTE, pending: null });
+    const s = setup();
+    email(s, "b1", BANK, {}, { threadId: "t-b" });
+    draft(s, "reply", headers, { threadId: "t-b" });
+    expect(subjects(await read(s))).toEqual([]);
+    bank(s, "allow");
+    expect(await read(s)).toMatchObject({ message: null, chats: [{ messages: [{ subject: "Draft reply" }] }] });
+  });
+
+  it("a blank header next to a valid ID can name one more original", async () => {
+    const s = setup();
+    email(s, "b1", BANK);
+    bank(s, "allow");
+    draft(s, "fwd", { "In-Reply-To": " ", References: "<b1@bank.example>" });
+    expect(subjects(await read(s))).toEqual([]);
+    asked(s);
+    expect(subjects(await read(s, yes()))).toEqual(["Draft fwd"]);
+  });
+
   it("an ID that no email has: the other emails of the thread count, and nothing stays unknown", async () => {
     for (const headers of [{ References: "<gone@bank.example>" }, { "In-Reply-To": "<gone@bank.example>", References: "<gone@bank.example>" }] as Headers[]) {
       const s = setup();
@@ -713,6 +738,65 @@ describe("the Bcc of a draft", () => {
     s.box.messages.set("sent", mail("sent", { From: "alex@salvor.example", To: NEW, Bcc: hiddenPerson, Subject: "Sent" }, "x", { labelIds: ["SENT"] }));
     s.rule(`email://addr/${hiddenPerson}`, "deny", "*");
     expect(subjects(await read(s))).toEqual(["Sent"]);
+  });
+
+  const LABELS: Array<[string, string[] | undefined]> = [["with INBOX", ["INBOX"]], ["with no labels", []], ["without the field for labels", undefined]];
+  it.each(LABELS)("the Bcc of an ordinary email never counts: %s", async (_name, labelIds) => {
+    const s = setup();
+    email(s, "b1", BANK, { Bcc: `Quiet Person <${hiddenPerson}>` }, { labelIds: labelIds as string[] });
+    s.rule("email:work:*", "allow", "*");
+    for (const chat of [hiddenPerson, "@hidden.example", "Quiet Person"]) {
+      const r = await s.app.emailMessages.read(s.ctx(), { chat, ...P });
+      expect(subjects(r), chat).toEqual([]);
+      expect(r.candidates, chat).toBeUndefined();
+    }
+    s.rule(`email://addr/${hiddenPerson}`, "deny", "*");
+    for (const approve of [false, true]) {
+      if (approve) bank(s, "ask");
+      const r = await s.app.emailMessages.read(s.ctx(approve ? yes() : undefined), { chat: BANK, ...P });
+      expect(subjects(r)).toEqual(["Email b1"]);
+      expect(JSON.stringify(r)).not.toMatch(/quiet|bcc/i);
+    }
+    s.box.messages.get("b1")!.payload.headers.find((h) => h.name === "Bcc")!.value = "broken <";
+    bank(s, "allow");
+    expect(subjects(await s.app.emailMessages.read(s.ctx(), { chat: BANK, ...P }))).toEqual(["Email b1"]);
+  });
+
+  it.each(LABELS)("the Bcc of an ordinary original never counts: %s", async (_name, labelIds) => {
+    for (const value of [hiddenPerson, "broken <"]) for (const threadId of ["t-b", "t-reply"]) {
+      const s = setup();
+      email(s, "b1", BANK, { Bcc: value }, { labelIds: labelIds as string[], threadId });
+      bank(s, "allow");
+      s.rule(`email://addr/${hiddenPerson}`, "deny", "*");
+      draft(s, "reply", { "In-Reply-To": "<b1@bank.example>" });
+      expect(subjects(await read(s))).toEqual(["Draft reply"]);
+    }
+  });
+
+  it("the Bcc counts for a draft without labels, also when the list does not have it", async () => {
+    for (const listed of [true, false]) {
+      const s = setup();
+      draft(s, "b", { Bcc: hiddenPerson }, { labelIds: undefined as unknown as string[] });
+      if (!listed) s.box.unlisted.add("b");
+      s.rule("email:work:*", "allow", "*");
+      expect(subjects(await s.app.emailMessages.read(s.ctx(), { chat: hiddenPerson, ...P }))).toEqual(["Draft b"]);
+      s.rule(`email://addr/${hiddenPerson}`, "deny", "*");
+      expect(subjects(await read(s))).toEqual([]);
+      asked(s);
+      expect(subjects(await read(s, yes()))).toEqual([]);
+    }
+  });
+
+  it("the Bcc of an original that is a draft counts, with and without labels", async () => {
+    for (const labelIds of [["DRAFT"], undefined as unknown as string[]]) {
+      const s = setup();
+      s.rule("email:work:*", "allow", "*");
+      draft(s, "first", { To: "kim@partner.example", Bcc: hiddenPerson }, { labelIds });
+      draft(s, "second", { References: "<first@drafts.example>" });
+      expect(subjects(await read(s))).toEqual(["Draft second"]);
+      s.rule(`email://addr/${hiddenPerson}`, "deny", "*");
+      expect(subjects(await read(s))).toEqual([]);
+    }
   });
 
   it("the Gmail search looks in Bcc for the person, and never leaves out email because of its Bcc", async () => {

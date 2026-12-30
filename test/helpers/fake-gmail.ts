@@ -70,7 +70,9 @@ export async function startFakeGmail(opts: { failSpamLookup?: boolean; profileAd
   /** The Gmail API does not know the draft IDs of the MCP tools ("missing"), or has another draft with the same ID ("other"). */
   apiDrafts?: "missing" | "other"; omitDraftBcc?: boolean;
   /** The MCP tools give a draft with exactly the fields that Google documents for the view, and with addresses that have no display name. */
-  documentedDrafts?: boolean } = {}) {
+  documentedDrafts?: boolean;
+  /** Fields of each draft in the MCP answers that differ from the ones in the Gmail API. */
+  mcpDraft?: Record<string, unknown> } = {}) {
   /** An error of the Gmail API for the paths that fit. */
   const api: { refuse: { path: RegExp; status: number; reason?: string } | null; calls: string[] } = { refuse: null, calls: [] };
   const queries: string[] = [];
@@ -208,7 +210,7 @@ export async function startFakeGmail(opts: { failSpamLookup?: boolean; profileAd
         ...(full ? { subject: m.subject, plaintextBody: m.text, ...(view === "get" ? { snippet: m.text.slice(0, 32), htmlBody: m.html ?? "" } : {}) } : {}) };
     };
     const draftOf = (m: FixtureMessage, full: boolean, snippet = false, view: "list" | "get" = "get") => opts.documentedDrafts ? documented(m, view, full) : ({ ...toMcp(m, full, snippet), id: `dr-${m.id}`, ...(!opts.omitDraftMessageId ? { messageId: m.id } : {}), labelIds: m.labels,
-      ...(m.headers?.Bcc && !opts.omitDraftBcc ? { bccRecipients: [m.headers.Bcc] } : {}) });
+      ...(m.headers?.Bcc && !opts.omitDraftBcc ? { bccRecipients: [m.headers.Bcc] } : {}), ...opts.mcpDraft });
     server.registerTool("list_drafts", { inputSchema: { query: z.string().optional(), pageSize: z.number().optional(), pageToken: z.string().optional(), view: z.string().optional() } },
       async (args) => {
         calls.push("list_drafts");

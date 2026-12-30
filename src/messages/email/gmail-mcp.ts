@@ -1,7 +1,6 @@
 import { z } from "zod";
 import type { UpstreamMcp } from "../../upstream/mcp.js";
 import { UpstreamToolNotFoundError } from "../../upstream/mcp.js";
-import { messageIds } from "../../gmail/mime.js";
 import { SourceUnavailableError } from "../types.js";
 import type { DraftOriginSource } from "./draft-origins.js";
 import { bccField, participantFields, type Addr, type GmailAdapter, type MessageBody, type MessageMeta, type ThreadMeta } from "./adapter.js";
@@ -40,24 +39,25 @@ const sameAddresses = (a: Addr[], b: Addr[]): boolean => JSON.stringify([...new 
  * The check of the original email on the MCP path. Google's tools give no reply headers in a metadata view, get_thread leaves drafts
  * out, and Google does not document a search for a Message-ID. So each step reads the Gmail API, with the read-only token that also reads attachments.
  * Google does not say that both paths have the same draft IDs. So more than the draft ID must show that both answers are the same draft:
- * the message ID, or else the thread ID, or else a recipient. Google leaves out the sender and the message ID in the list of drafts, and
- * the thread ID in get_draft. A field that the MCP answer does not have proves nothing. A field with another value means another draft.
- * When only the sender is left, `threadOf` asks MCP for the thread ID of the draft. Without a proof, Warden holds the draft back.
+ * the message ID, the thread ID or a recipient. Google leaves out the sender and the message ID in the list of drafts, and the thread ID
+ * in get_draft. A field that the MCP answer does not have proves nothing. A field with another value means another draft, also next to the
+ * same message ID, and a field that Warden cannot read can be such a field. When only the sender is left, there is no proof, and Warden
+ * holds the draft back. It does not ask list_drafts for the thread ID: Google counts 600 units for it, more than the budget of a call.
  */
-export const mcpOrigins = (api: DraftOriginSource, threadOf: (draftId: string, messageId: string) => Promise<string | null>): DraftOriginSource => ({
+export const mcpOrigins = (api: DraftOriginSource): DraftOriginSource => ({
   ...api,
   headers: async (draft, spend) => {
     const found = await api.headers(draft, spend);
     if (!found || !draft.id.startsWith("d-")) return found;
-    if (draft.draftMessageId !== undefined) return found.id === draft.draftMessageId ? found : null;
+    if (!draft.participantsValid || draft.bcc === null) return null;
     const lists: Array<[Addr[], Addr[]]> = [[draft.to, found.to], [draft.cc, found.cc], [draft.bcc ?? [], found.bcc ?? []]];
     const given = lists.filter(([mcp]) => mcp.length);
     // toMeta uses the ID of the draft when the MCP answer has no thread ID.
     const threadGiven = draft.threadId !== draft.id;
-    if (threadGiven && draft.threadId !== found.threadId || draft.from && draft.from.address !== found.from?.address || !given.every(([mcp, other]) => sameAddresses(mcp, other))) return null;
-    if (threadGiven || given.length) return found;
-    const [messageId, ...more] = found.origin?.messageId.flatMap(messageIds) ?? [];
-    return messageId !== undefined && !more.length && await threadOf(draft.id, messageId) === found.threadId ? found : null;
+    const idGiven = draft.draftMessageId !== undefined;
+    if (idGiven && draft.draftMessageId !== found.id || threadGiven && draft.threadId !== found.threadId
+      || draft.from && draft.from.address !== found.from?.address || !given.every(([mcp, other]) => sameAddresses(mcp, other))) return null;
+    return idGiven || threadGiven || given.length ? found : null;
   },
 });
 const cursorSchema = z.object({ t: z.string().nullable(), d: z.string().nullable() });
@@ -128,13 +128,6 @@ export class GmailMcpAdapter implements GmailAdapter {
     if (response === null) return null;
     const r = parse(threadSchema, response);
     return { id: r.id, messages: (r.messages ?? []).map(toMeta) };
-  }
-
-  /** The thread ID of a draft, from the list of drafts. get_draft does not give it. Without the search for a Message-ID, there is no result. null: the list does not have the draft or its thread ID. */
-  async draftThread(draftId: string, messageId: string): Promise<string | null> {
-    const response = await this.call("list_drafts", { query: `rfc822msgid:${messageId.slice(1, -1)}`, pageSize: 10, view: "DRAFT_VIEW_METADATA_ONLY" });
-    const r = parse(z.object({ drafts: z.array(messageSchema).optional() }), response);
-    return r.drafts?.find((d) => `d-${d.id}` === draftId)?.threadId ?? null;
   }
 
   async threadOf(messageId: string): Promise<string | null> {

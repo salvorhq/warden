@@ -14,6 +14,7 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { dbPath, serviceLabel, whatsappDbPath, whatsappSocketPath, type Config } from "../config.js";
 import { localPaths, type Paths } from "../ports/paths.js";
+import { purposeCheckFile } from "../runtime/purpose-check-file.js";
 
 /** The Paths of the data folder now (WARDEN_HOME, or ~/.config/warden), or of the folder given. */
 const at = (home?: string): Paths => localPaths(home === undefined ? {} : { env: { WARDEN_HOME: home } });
@@ -39,6 +40,8 @@ export const paths = {
   googleDir: (): string => at().googleDir,
   upstreamDir: (connector: "granola" | "notion" | "superlist" | "beeper"): string => at().upstreamDir(connector),
   webToken: (): string => at().web.token,
+  /** The latest result of the purpose check. */
+  purposeCheck: (): string => purposeCheckFile(at()),
   /** The encrypted connector sign-ins. Their presence means "connected". */
   granolaCredentials: (): string => join(at().upstreamDir("granola"), "credentials.enc"),
   notionCredentials: (): string => join(at().upstreamDir("notion"), "credentials.enc"),

@@ -9,7 +9,9 @@ import { staleCallbackUrl } from "../google/redirect.js";
 import { TokenStore } from "../google/tokens.js";
 import { BeeperVault } from "../beeper/credentials.js";
 import { beeperStatus, type BeeperStatus } from "../beeper/manage.js";
+import { PURPOSE_CHECK_WORDS, type PurposeCheckReason } from "../resolver/purpose-check.js";
 import { beeperRecord } from "../runtime/disconnect.js";
+import { readPurposeCheck } from "../runtime/purpose-check-file.js";
 import { GranolaVault } from "../granola/credentials.js";
 import { SuperlistVault } from "../superlist/credentials.js";
 import { LIST_EMAIL_ACCOUNTS, type EmailAccountRow } from "../messages/email/accounts.js";
@@ -33,14 +35,22 @@ export const doctor: Command = async (first, more, { io, openManaged }) => {
   const ui = io.ui?.tty ? io.ui : createUi({ stream: { write() {} }, env: { ...process.env, NO_COLOR: "1" } });
   const busy = json ? undefined : spinner(ui, "Checking Warden...");
   let rows: Health[];
+  let notChecked = false;
   try {
     const config = loadConfig();
     rows = await doctorRows(sub, config, fix ? () => ({ app: readOnlyChecks(config) }) : openManaged);
+    // Only the full report has this row. The setup checks use doctorRows and do not change.
+    if (!sub) {
+      const row = purposeCheckHealth();
+      if (row) rows.splice(rows.findLastIndex((r) => r.source === "warden" || r.source === "linger") + 1, 0, row);
+      else notChecked = true;
+    }
   } finally { busy?.stop(); }
   if (json) io.out(JSON.stringify({ status: worst(rows), counts: countHealth(rows), checks: rows.map(({ source, status, detail, fix }) => ({ source, status, detail, ...(fix ? { fix } : {}) })) }, null, 2));
   else {
     const lines = fix ? renderFixGuide(ui, rows) : ui.tty ? renderHealth(ui, rows, { version: WARDEN_VERSION }) : formatHealth(rows);
     for (const line of lines) io.out(line);
+    if (notChecked && !fix) io.out(`${ui.tty ? "  " : ""}The purpose check: no check has run yet.`);
   }
   return rows.some((r) => r.status === "fail") ? 1 : 0;
 };
@@ -98,6 +108,30 @@ function serverHealth(): Health {
     case "inactive": return stopped;
     case "unknown": return { source: "warden", status: "fail", detail: `cannot check ${label}.service`, fix: "warden service status" };
   }
+}
+
+const time = (iso: string): string =>
+  new Date(iso).toLocaleString("en-US", { dateStyle: "medium", timeStyle: "short" }).replace(/[\u00a0\u202f]/g, " ");
+
+function purposeCheckFix(reason: PurposeCheckReason): string {
+  switch (reason) {
+    // The server reads the key only when it starts.
+    case "key_expired": case "key_invalid": return `Update OPENROUTER_API_KEY in ${paths.env()}, then run warden service restart.`;
+    case "out_of_credit": return "Add credit or raise the budget limit at OpenRouter, or wait until the limit resets. The next check that succeeds clears this warning.";
+    case "request_refused": return "Check the budget limits and the key permissions at OpenRouter, and the jev settings in config.yaml. The next check that succeeds clears this warning.";
+    default: return "Wait for the next check. If the warning stays, check the jev settings in config.yaml and the status of OpenRouter.";
+  }
+}
+
+/** The recorded result of the last purpose check. It makes no network call and reads no key. Null when no check has run yet. */
+function purposeCheckHealth(): Health | null {
+  const file = paths.purposeCheck();
+  const state = readPurposeCheck(file);
+  if (state === "none") return null;
+  const source = "purpose-check";
+  if (state === "unreadable") return { source, status: "warn", detail: "cannot read the recorded state", fix: `Check the permissions of ${file}. The next check writes it again.` };
+  if (state.status === "ok") return { source, status: "ok", detail: `the last check succeeded (${time(state.checked_at)})` };
+  return { source, status: "warn", detail: `failing since ${time(state.failing_since)}: ${PURPOSE_CHECK_WORDS[state.reason]}. Last check: ${time(state.checked_at)}`, fix: purposeCheckFix(state.reason) };
 }
 
 function lingerHealth(): Health {

@@ -1066,7 +1066,7 @@ Warden then records why, so that you can fix it.
 For an HTTP error, Warden uses the status and the `WWW-Authenticate` header. It does not read the error body.
 
 - The server writes the latest result to `run/purpose-check.json` in the data folder. The file holds the result, one fixed reason and the times. It never holds the API key or text from OpenRouter.
-- The Dashboard shows a warning while the check fails, with the reason and the start time.
+- While the check fails, **Needs attention** on the Dashboard shows a **Purpose check** item with the reason and the start time.
 - `warden doctor` shows the same state and the fix. It makes no network call for this.
 - The server log gets one line when the check starts to fail, changes its reason or works again.
 

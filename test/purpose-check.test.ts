@@ -272,29 +272,62 @@ describe("the recorded state", () => {
   });
 });
 
-describe("the Dashboard warning", () => {
-  const WARNING = "The purpose check is failing";
+describe("the purpose check item in Needs attention on the Dashboard", () => {
+  const WARNING = "<strong>Purpose check</strong>";
+  const PANEL = '<section class="panel needs-attention"';
+  const panelOf = (page: string) => page.split(PANEL)[1]?.split("</section>")[0] ?? "";
   const owner: OwnerAuth = { authenticate: async () => ({ tenant: LOCAL_TENANT, user: "Owner", csrf: "c".repeat(43) }) };
 
-  it("shows the reason and the start while the check fails, and goes away after a success with no restart", async () => {
+  it("shows the reason, the start and how it clears while the check fails, and goes away after a success with no restart", async () => {
     const web = await startWeb(makeApp(), { hosts: ["127.0.0.1"], port: 0, tokenPath: join(dir, "web-token"), ownerAuth: owner });
     try {
       const page = async (path = "") => (await fetch(web.urls[0]! + path)).text();
-      expect(await page()).not.toContain(WARNING);
+      expect(await page()).not.toContain(PANEL);
       const record = purposeCheckRecorder(file, () => undefined, () => new Date("2026-11-14T08:12:00.000Z"));
       record({ ok: false, reason: "key_expired" });
       const failing = await page();
-      expect(failing).toMatch(/<p class="flash warn" role="alert">The purpose check is failing: the OpenRouter API key expired\. Failing since <time datetime="2026-11-14T08:12:00\.000Z" data-full>Sat, 14 Nov 2026, [^<]* [AP]M<\/time>\.<\/p>/);
+      // It is the only item, so the panel shows for it alone, with no link and no banner.
+      const panel = panelOf(failing);
+      expect(panel.match(/<li>/g)).toHaveLength(1);
+      expect(panel).toContain('class="icon alert"');
+      expect(panel).toMatch(/<strong>Purpose check<\/strong><p>Failing since <time datetime="2026-11-14T08:12:00\.000Z" data-full>Sat, 14 Nov 2026, [^<]* [AP]M<\/time>: the OpenRouter API key expired\. Clears after the next successful check\.<\/p>/);
+      expect(panel).not.toMatch(/<a |<button|role="alert"/);
+      expect(failing.split(WARNING)).toHaveLength(2);
+      expect(failing).not.toContain("flash warn");
       expect(failing).not.toMatch(/[\u2013\u2014]/);
       expect(await page("approvals/pending")).not.toContain(WARNING);
       writeFileSync(file, "{");
       expect(await page()).not.toContain(WARNING);
+      record({ ok: false, reason: "key_expired" });
+      expect(await page()).toContain(WARNING);
       record({ ok: true });
-      expect(await page()).not.toContain(WARNING);
+      const recovered = await page();
+      expect(recovered).not.toContain(WARNING);
+      expect(recovered).not.toContain(PANEL);
     } finally { await web.close(); }
   });
 
-  it("does not show the warning without an owner session or on a hosted page", async () => {
+  it("shows next to a broken account, and leaves only the account after a success", async () => {
+    const app = makeApp();
+    app.emailAccounts.add("demo", "demo@example.com", "api");
+    const web = await startWeb(app, { hosts: ["127.0.0.1"], port: 0, tokenPath: join(dir, "web-token"), ownerAuth: owner });
+    try {
+      const panel = async () => panelOf(await (await fetch(web.urls[0]!)).text());
+      const before = await panel();
+      expect(before).toContain("demo@example.com");
+      const record = purposeCheckRecorder(file, () => undefined);
+      record({ ok: false, reason: "timeout" });
+      const both = await panel();
+      expect(both.match(/<li>/g)).toHaveLength(2);
+      expect(both).toContain(WARNING);
+      expect(both).toContain("demo@example.com");
+      expect(both.match(/<a /g)).toHaveLength(1);
+      record({ ok: true });
+      expect(await panel()).toBe(before);
+    } finally { await web.close(); }
+  });
+
+  it("does not show the item without an owner session or on a hosted page", async () => {
     purposeCheckRecorder(file, () => undefined)({ ok: false, reason: "timeout" });
     const app = makeApp();
     ensureWebToken(join(dir, "web-token"));

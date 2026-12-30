@@ -901,7 +901,7 @@ rm -rf ~/.config/warden
 - `warden: command not found`: open a new terminal, or run `source` on your shell profile. Check the PATH line in the profile. Find the command with `ls "$(npm prefix -g)/bin/warden" ~/.local/bin/warden`.
 - `env: node: No such file or directory`: Node 24 or later is not first on your PATH. Add the Node line that setup printed, such as `export PATH="/opt/homebrew/opt/node@24/bin:$PATH"`.
 - API key missing: the summary says `waits for the API key`, or the server log says `OPENROUTER_API_KEY is missing`. Run `warden setup` and enter the key. It goes in `~/.config/warden/.env`.
-- API key expired: the Dashboard and `warden doctor` say that the purpose check is failing. Put a new key in `~/.config/warden/.env`, then run `warden service restart`. The warning goes away after the next check that succeeds.
+- API key expired: **Needs attention** on the Dashboard and `warden doctor` show that the purpose check is failing. Put a new key in `~/.config/warden/.env`, then run `warden service restart`. The warning goes away after the next check that succeeds.
 - Port in use: the server or dashboard does not start, and its log shows `EADDRINUSE`. Find the other program with `lsof -nP -iTCP:7410 -sTCP:LISTEN` (or `:7420`). Stop it, or change `port` (server) or `web.port` (dashboard) in `config.yaml`, then restart the services.
 - A service belongs to another Warden install: set `WARDEN_SERVICE_PREFIX` for a second install. See "Run a second install" in the [reference](reference.md#run-a-second-install).
 - Tailscale was off at setup: Warden binds only `127.0.0.1`. Start Tailscale, then add your Tailscale address to `bind` in `config.yaml` and restart the services.

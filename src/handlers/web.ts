@@ -173,7 +173,7 @@ export interface WebFetchOptions {
   hosted?: HostedWebOptions;
   /** The MCP address that the Agents page shows. Absent: the page shows a placeholder. */
   mcpUrl?: string;
-  /** The latest result of the purpose check, for the Dashboard warning. null: none. The hosted pages do not use it. */
+  /** The latest result of the purpose check, for Needs attention on the Dashboard. null: none. The hosted pages do not use it. */
   purposeCheck?: () => PurposeCheckState | null;
 }
 

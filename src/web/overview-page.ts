@@ -10,7 +10,7 @@ import { glyph, html, type Raw } from "./html-core.js";
 import { hostedConnect } from "./hosted.js";
 import { heroCard } from "./pages/approvals.js";
 import { CONNECTOR_ICON, icon, type AttentionItem, type State } from "./pages/connections-core.js";
-import { info, plural, queueState, who } from "./pages/shared.js";
+import { info, plural, queueState, serviceIcon, who } from "./pages/shared.js";
 import { CONNECTOR_NAME, type ConnectorId } from "./services.js";
 import { agentNames, clockTime, fullTime, todayAt, type AgentNamer } from "./words.js";
 
@@ -45,7 +45,7 @@ export interface OverviewView {
   hosted?: boolean;
   /** true: the hosted service has the WhatsApp bridge (HostedWebOptions.whatsappBridge). */
   whatsappBridge?: boolean;
-  /** The latest result of the purpose check. A failing one shows a warning. */
+  /** The latest result of the purpose check. A failing one is an item in Needs attention. */
   purposeCheck?: PurposeCheckState | null;
 }
 
@@ -81,13 +81,20 @@ ${step(3, called, "See your first protected call", html`<p>Ask your agent to che
 
 /* ---------- Needs attention ---------- */
 
-function attentionPanel(v: OverviewView, assets: AssetUrls): Raw {
-  const body = v.attention.length ? html`<ul class="attention">${v.attention.map((a) => html`<li>${icon(CONNECTOR_ICON[a.id], assets)}
+/** The purpose check while it fails. It has no link: no page of Warden repairs it, and the next successful check clears it. */
+function purposeCheckItem(state: OverviewView["purposeCheck"]): Raw | "" {
+  return state?.status === "failing" ? html`<li>${serviceIcon("warden")}
+<div class="attention-text"><strong>Purpose check</strong><p>Failing since ${fullTime(state.failing_since)}: ${PURPOSE_CHECK_WORDS[state.reason]}. Clears after the next successful check.</p></div></li>` : "";
+}
+
+function attentionPanel(v: OverviewView, assets: AssetUrls): Raw | "" {
+  const purposeCheck = purposeCheckItem(v.purposeCheck);
+  if (!v.attention.length && !purposeCheck) return "";
+  const body = html`<ul class="attention">${purposeCheck}${v.attention.map((a) => html`<li>${icon(CONNECTOR_ICON[a.id], assets)}
 <div class="attention-text"><strong>${a.name}</strong><p>${a.account ? html`<span class="attention-account">${a.account}</span> ` : ""}${a.text}</p></div>
-<a class="button small ghost" href="${(v.hosted && a.reauth && hostedConnect(a.id)) || `/connections#${a.anchor}`}">${a.reauth ? "Reauthenticate" : "Review"}</a></li>`)}</ul>`
-    : "";
+<a class="button small ghost" href="${(v.hosted && a.reauth && hostedConnect(a.id)) || `/connections#${a.anchor}`}">${a.reauth ? "Reauthenticate" : "Review"}</a></li>`)}</ul>`;
   return html`<section class="panel needs-attention" aria-labelledby="attention-title">
-<h2 id="attention-title">${glyph(v.attention.length ? "alert" : "clock")}Needs attention</h2>
+<h2 id="attention-title">${glyph("alert")}Needs attention</h2>
 ${body}</section>`;
 }
 
@@ -205,10 +212,9 @@ export function overviewPage(v: OverviewView, now: number, assets: AssetUrls): R
     : v.chain?.complete === false ? "The full audit check is in progress." : "";
   return html`<div class="heading between"><h1>Dashboard</h1><div class="date-line">${glyph("clock")}${fullTime(new Date(now).toISOString())}</div></div>
 ${warning ? html`<p class="flash ${v.chain?.ok ? "warn" : "error"}" role="alert">${warning} <a href="/settings#audit-log">Check integrity</a></p>` : ""}
-${v.purposeCheck?.status === "failing" ? html`<p class="flash warn" role="alert">The purpose check is failing: ${PURPOSE_CHECK_WORDS[v.purposeCheck.reason]}. Failing since ${fullTime(v.purposeCheck.failing_since)}.</p>` : ""}
 ${dashboardPending(v, now, nameOf, healthy)}
 <div class="overview">
-${v.attention.length ? attentionPanel(v, assets) : ""}
+${attentionPanel(v, assets)}
 ${gettingStarted(v, assets)}
 <section class="panel events" aria-labelledby="recent-title">
 <div class="section-head"><h2 id="recent-title">Recent activity</h2><a href="/audit">View all ${glyph("arrow")}</a></div>

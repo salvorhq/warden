@@ -40,8 +40,8 @@ const plain = message("plain", { from: NEW, subject: "Plain", threadId: "t-plain
 
 const rpc = (result: Record<string, unknown>) => (id: number) => new Response(JSON.stringify({ jsonrpc: "2.0", id, result }), { headers: { "content-type": "application/json" } });
 const toolError = (code: number, status: string) => rpc({ isError: true, content: [{ type: "text", text: "Failed." }], structuredContent: { error: { code, status } } });
-/** One tools/call request that reached the network. `format`: the messageFormat. `query`: of a search for a Message-ID only. */
-interface Sent { tool: string; format?: string; query?: string }
+/** One tools/call request that reached the network. `format`: the messageFormat. `query`: of a search for a Message-ID only. `thread`: of get_thread. */
+interface Sent { tool: string; format?: string; query?: string; thread?: string }
 type Answer = Response | Error | ((id: number) => Response);
 /** The answer of the network in place of the one of the fake. `nth` counts the requests with the same tool and format, from 1. */
 type Fault = (request: Sent, nth: number) => Answer | undefined;
@@ -59,8 +59,8 @@ async function setup(mailbox: FixtureMessage[], opts: Omit<NonNullable<Parameter
     const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
     if (body?.method === "initialize") { network.sessions++; if (network.open) throw network.open; }
     if (body?.method === "tools/call") {
-      const { messageFormat, query } = body.params.arguments;
-      const request: Sent = { tool: body.params.name, format: messageFormat, ...(query?.includes("rfc822msgid:") ? { query } : {}) };
+      const { messageFormat, query, threadId } = body.params.arguments;
+      const request: Sent = { tool: body.params.name, format: messageFormat, ...(query?.includes("rfc822msgid:") ? { query } : {}), ...(threadId ? { thread: threadId } : {}) };
       sent.push(request);
       const answer = network.fault?.(request, sent.filter((r) => r.tool === request.tool && r.format === request.format && !r.query === !request.query).length);
       if (answer instanceof Error) throw answer;
@@ -324,6 +324,47 @@ describe("an original outside the thread of the draft: a search for its Message-
     await heldBack(s);
   });
 
+  /** The search gives t-else with the first emails, and get_thread gives it with the second ones. The thread of the draft is another one. */
+  const elseAnswers = (search: unknown[], thread: unknown[]): Fault => (request) => request.query ? rpc({ content: [], structuredContent: { threads: [{ id: "t-else", messages: search }] } })
+    : request.thread === "t-else" ? rpc({ content: [], structuredContent: { id: "t-else", messages: thread } }) : undefined;
+  const TWO_IDS = { "In-Reply-To": "<other@bank.example>", References: "<second@bank.example>" };
+  it("two IDs and one found email that has only the first ID: the second original is absent, so the draft stays back", async () => {
+    const s = await setup([draft({ headers: TWO_IDS })]);
+    s.rule("email:salvor:*", "allow");
+    const known = wire({ messageId: "<other@bank.example>" });
+    s.network.fault = elseAnswers([known], [known]);
+    await heldBack(s);
+    expect(s.lookups()).toContain("in:anywhere rfc822msgid:second@bank.example");
+  });
+
+  const [NAMED, ABSENT] = [{ messageId: "<other@bank.example>" }, { messageId: "<absent@bank.example>" }];
+  it.each([
+    ["both answers give another ID", ABSENT, ABSENT, false],
+    ["only the search gives an ID, and it is another one", ABSENT, {}, false],
+    ["only get_thread gives an ID, and it is another one", {}, ABSENT, false],
+    ["the answers give different IDs for one email", NAMED, ABSENT, false],
+    ["both answers give the ID", NAMED, NAMED, true],
+    ["only one answer gives the ID", {}, NAMED, true],
+    ["no answer gives an ID", {}, {}, true],
+    ["the field has no Message-ID", { messageId: "18c2f0" }, { messageId: "18c2f0" }, true],
+  ])("the Message-ID of the found email: %s", async (_name, search, thread, delivered) => {
+    const s = await setup([draft({ headers: { "In-Reply-To": "<other@bank.example>" } })]);
+    s.rule("email:salvor:*", "allow");
+    s.network.fault = elseAnswers([wire(search)], [wire(thread)]);
+    if (delivered) expect(subjects(await s.read())).toEqual(["Draft", "Plain"]);
+    else await heldBack(s);
+  });
+
+  it.each([["an email without a Message-ID can be the original", {}, true], ["each email has another Message-ID", { messageId: "<more@bank.example>" }, false]])(
+    "a found thread with two emails: %s", async (_name, second, delivered) => {
+      const s = await setup([draft({ headers: { "In-Reply-To": "<other@bank.example>" } })]);
+      s.rule("email:salvor:*", "allow");
+      const messages = [wire(ABSENT), wire({ id: "more", ...second })];
+      s.network.fault = elseAnswers(messages, messages);
+      if (delivered) expect(subjects(await s.read())).toEqual(["Draft", "Plain"]);
+      else await heldBack(s);
+    });
+
   it("two drafts with the same original share the search and the threads", async () => {
     const s = await setup([...elsewhere(), draft({ id: "f2", subject: "Draft 2", date: "2026-10-13T09:01:00Z", headers: { "In-Reply-To": "<other@bank.example>" } })]);
     allowBoth(s);
@@ -419,6 +460,28 @@ describe("RAW of a simple draft", () => {
     expect(s.lookups()).toEqual(["in:anywhere rfc822msgid:other@bank.example"]);
     s.rule("email://domain/denied.example", "deny");
     expect(subjects(await s.read(true))).toEqual(["Plain"]);
+  });
+
+  it.each([[5, true], [6, false]] as const)("%i emails of the thread have the ID", async (count, delivered) => {
+    const s = await setup([...Array.from({ length: count }, (_, i) => message(`bank${i}`, { headers: { "Message-ID": "<bank@bank.example>" } })), draft()], ids);
+    s.rule("email://domain/bank.example", "allow");
+    if (delivered) expect(subjects(await s.read())).toEqual(["Draft", "Plain"]);
+    else await heldBack(s);
+    expect(s.lookups()).toEqual([]);
+  });
+
+  const LISTED = { attachments: [{ id: "a0", filename: "budget.pdf", mimeType: "application/pdf" }] };
+  it.each([
+    ["the metadata lists an attachment", "METADATA_ONLY", LISTED, false], ["the metadata lists an attachment without a name", "METADATA_ONLY", { attachments: [{}] }, false],
+    ["the RAW answer lists an attachment", "RAW", LISTED, false],
+    ["the metadata has an empty list", "METADATA_ONLY", { attachments: [] }, true], ["the RAW answer has an empty list", "RAW", { attachments: [] }, true],
+  ] as const)("a readable RAW, and %s", async (_name, which, extra, delivered) => {
+    const s = await setup([alone()]);
+    const raw = Buffer.from("From: alex@salvor.example\r\n\r\nWords").toString("base64url");
+    s.network.fault = ({ tool, format }) => tool !== "get_draft" || format !== which ? undefined
+      : rpc({ content: [], structuredContent: { id: "dr-fwd", ...(which === "RAW" ? { raw } : { sender: "alex@salvor.example", toRecipients: [NEW], date: "2026-10-13T09:00:00Z", labelIds: ["DRAFT"] }), ...extra } });
+    if (delivered) expect(subjects(await s.read())).toEqual(["Draft", "Plain"]);
+    else await heldBack(s);
   });
 
   it("a multipart/alternative draft that is no reply is judged on its own", async () => {
@@ -688,6 +751,18 @@ describe("rawReplyHeaders", () => {
     ["two dispositions", mime("Content-Disposition: inline", "Content-Disposition: inline"), "malformed"],
     ["an empty disposition", mime("Content-Disposition:"), "malformed"],
     ["a line that is no header", mime("broken"), "malformed"],
+    ...["name=a.eml", "name*=UTF-8''a.eml", "name*0=a.eml", "name*0*=UTF-8''a.eml", "NAME=\"a.eml\"", "filename*=UTF-8''a.eml", "filename*0=a.eml", "filename*0*=UTF-8''a.eml"]
+      .map((name): [string, string, string] => [`a disposition with ${name}`, mime(`Content-Disposition: inline; ${name}`), "unsupported"]),
+    ["a bare carriage return before a reply header", mime("Subject: Words\rIn-Reply-To: <a@b.example>"), "malformed"],
+    ["a bare carriage return before a line break", mime("Subject: Words\r"), "malformed"],
+    ["a bare carriage return at the end of the headers", "From: alex@salvor.example\r\r\n\r\nText", "malformed"],
+    ["a bare carriage return and line feeds only", mime("Subject: Words\rIn-Reply-To: <a@b.example>").replaceAll("\r\n", "\n"), "malformed"],
+    ["a bare carriage return in the text", `${mime()}One\rTwo`, none],
+    ...["7bit", "8BIT", "binary", "quoted-printable", "Base64", "\r\n base64"].map((value): [string, string, typeof none] => [`the encoding ${JSON.stringify(value)}`, mime(`Content-Transfer-Encoding: ${value}`), none]),
+    ["two encodings", mime("Content-Transfer-Encoding: 7bit", "Content-Transfer-Encoding: base64"), "malformed"],
+    ["the same encoding two times", mime("Content-Type: text/plain", "Content-Transfer-Encoding: 7bit", "Content-Transfer-Encoding: 7bit"), "malformed"],
+    ["an unknown encoding", mime("Content-Type: text/html", "Content-Transfer-Encoding: x-other"), "malformed"],
+    ["an empty encoding", mime("Content-Transfer-Encoding:"), "malformed"],
     ["no sender", "Subject: Words\r\n\r\nText", "malformed"],
     ["another encoding", "%%%", "malformed"],
     ["nothing", "", "malformed"],
@@ -723,6 +798,10 @@ describe("rawReplyHeaders", () => {
     ["a file name in the type of the whole", multi([TEXT, HTML], { type: "multipart/alternative; boundary=000b1; name=draft.eml" }), "unsupported"],
     ["a split file name in the type of the whole", multi([TEXT, HTML], { type: "multipart/alternative; boundary=000b1; name*0=draft" }), "unsupported"],
     ["a file name in the disposition of the whole", multi([TEXT, HTML], { headers: ["Content-Disposition: inline; filename=draft.eml"] }), "unsupported"],
+    ["a name in the disposition of the whole", multi([TEXT, HTML], { headers: ["Content-Disposition: inline; name=draft.eml"] }), "unsupported"],
+    ["a split name in the disposition of the whole", multi([TEXT, HTML], { headers: ["Content-Disposition: inline; name*0=draft.eml"] }), "unsupported"],
+    ["a text part with a name in its disposition", multi([["Content-Disposition: inline; name=a.txt", ...TEXT], HTML]), "unsupported"],
+    ["a bare carriage return in the headers of a part", multi([["Content-ID: <i>\rContent-Disposition: attachment", ...TEXT], HTML]), "malformed"],
     ["the whole as an attachment", multi([TEXT, HTML], { headers: ["Content-Disposition: attachment"] }), "unsupported"],
     ["two dispositions for the whole", multi([TEXT, HTML], { headers: ["Content-Disposition: inline", "Content-Disposition: inline"] }), "malformed"],
     ["a broken disposition for the whole", multi([TEXT, HTML], { headers: ["Content-Disposition: inline; filename"] }), "malformed"],

@@ -248,7 +248,7 @@ export class DraftOrigins {
     for (const id of ids) {
       const near = (threads.get(draft.threadId) ?? []).filter((m) => m.id !== draft.id && m.origin?.messageId.some((value) => messageIds(value).includes(id)));
       if (source.search) {
-        if (near.some((m) => !m.origin?.people)) throw new OriginUnresolvedError();
+        if (near.length > MAX_MATCHES || near.some((m) => !m.origin?.people)) throw new OriginUnresolvedError();
         if (!near.length) await this.searched(account, source, draft, id, result);
         else for (const original of near) await visit(original, true);
         continue;
@@ -282,11 +282,14 @@ export class DraftOrigins {
   /**
    * Warden Cloud: adds the people of each email that can have this ID. Nobody knows which email of a found thread has it, so Warden must be
    * able to read the people of each one. The search and get_thread can give one email with different people, so both answers count.
+   * Google documents no Message-ID in these answers. When they show that each found email has another one, the original is absent.
    */
   private async searched(account: Owner, source: DraftOriginSource, draft: MessageMeta, id: string, result: DraftCheck): Promise<void> {
     const spend = this.spendOf(source);
     const found = await this.once(`search ${account.id} ${id}`, () => source.search!(id, spend));
     if (!found.length) throw new OriginUnresolvedError();
+    /** Each found email. false: one of its answers has a Message-ID, and it is another one. */
+    const possible = new Map<string, boolean>();
     for (const { id: threadId, messages } of found) {
       const whole = await this.once(`thread ${account.id} ${threadId}`, () => source.thread(threadId, spend));
       const all = [...messages, ...(whole ?? [])];
@@ -294,10 +297,13 @@ export class DraftOrigins {
       const emails = all.filter((m) => !m.labelIds.includes("DRAFT") && !(threadId === draft.threadId && isItself(m, draft)));
       // Gmail found the thread, so an answer without its emails is not complete. One email is a draft in both answers or in none.
       if (!whole || !emails.length || emails.some((m) => drafts.has(m.id))) throw new OriginUnresolvedError();
-      for (const { origin } of emails) {
+      for (const { id: emailId, origin } of emails) {
         if (!origin?.people) throw new OriginUnresolvedError();
         result.originals.push(origin.people);
+        const known = origin.messageId.flatMap(messageIds);
+        possible.set(emailId, possible.get(emailId) !== false && (!known.length || known.includes(id)));
       }
     }
+    if (![...possible.values()].includes(true)) throw new OriginUnresolvedError();
   }
 }

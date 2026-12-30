@@ -25,7 +25,7 @@ const threadSchema = z.object({ id: z.string().min(1), messages: z.array(message
 const lookupSchema = z.object({ threads: z.array(threadSchema).optional(), nextPageToken: z.string().optional(), omittedContent: z.unknown().optional(),
   resultCountEstimate: z.union([z.string(), z.number()]).nullish() });
 /** An answer with the format RAW. Google documents only `raw`. */
-const rawSchema = z.object({ id: z.string().optional(), raw: z.string().optional() });
+const rawSchema = z.object({ id: z.string().optional(), raw: z.string().optional(), attachments: z.array(z.unknown()).nullish() });
 /**
  * A link that Warden did not read yet, as an empty reply header. replyHeaders() gives the real headers. Without them, Warden holds the draft back.
  */
@@ -167,6 +167,8 @@ export class GmailMcpAdapter implements GmailAdapter {
         if (response === null) return null;
         const found = parse(messageSchema, response);
         if (found.id !== draft.id.slice(2)) throw new SourceUnavailableError("Gmail MCP returned another draft.");
+        // Google gives no RAW for a draft with an attachment. A RAW next to this list would not be the whole draft.
+        if (found.attachments?.length) throw new OriginUnresolvedError();
         // draftMeta uses the ID of the draft when there is no thread ID. Google documents the thread ID only for list_drafts.
         const known = draft.threadId === draft.id ? undefined : draft.threadId;
         const threadId = found.threadId ?? known;
@@ -180,7 +182,7 @@ export class GmailMcpAdapter implements GmailAdapter {
         catch (error) { throw refused(error) ? new OriginUnresolvedError() : error; }
         const found = rawSchema.safeParse(response);
         // Another draft, no raw text, a file or a broken structure: nobody knows if the draft names an email outside its thread.
-        const headers = found.success && found.data.raw && (found.data.id ?? draft.id.slice(2)) === draft.id.slice(2) ? rawReplyHeaders(found.data.raw) : "malformed";
+        const headers = found.success && found.data.raw && !found.data.attachments?.length && (found.data.id ?? draft.id.slice(2)) === draft.id.slice(2) ? rawReplyHeaders(found.data.raw) : "malformed";
         if (typeof headers === "string") throw new OriginUnresolvedError();
         return headers;
       },

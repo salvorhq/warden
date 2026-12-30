@@ -2,6 +2,7 @@ import { MAX_MATCHES } from "../../gmail/api.js";
 import { exactMessageIds, messageIds } from "../../gmail/mime.js";
 import { SourceUnavailableError } from "../types.js";
 import { mayBeDraft, type Addr, type MessageMeta, type OriginHeaders } from "./adapter.js";
+import type { ReplyHeaders } from "./raw-draft.js";
 
 /** Takes the Gmail quota units of one request, right before the request. It throws OverBudgetError when they do not fit. */
 export type Spend = (units: number) => void;
@@ -20,10 +21,17 @@ export interface DraftOriginSource {
   thread(threadId: string, spend: Spend): Promise<MessageMeta[] | null>;
   /** One page of the list of all drafts: the message ID and the thread ID of each. */
   drafts(pageToken: string | null, spend: Spend): Promise<{ drafts: Array<{ id: string; threadId: string }>; next: string | null }>;
+  /**
+   * Only the source of Warden Cloud has it (GmailMcpAdapter.origins). Its headers() cannot give the reply headers, and its thread() leaves
+   * drafts out, so no message of thread() is a draft. This reads the reply headers of a simple draft. null: Warden cannot read them.
+   */
+  replyHeaders?(draft: MessageMeta, spend: Spend): Promise<ReplyHeaders | null>;
 }
 
 /** The quota units of Google for one request (developers.google.com/workspace/gmail/api/reference/quota). */
 export const UNITS = { list: 5, message: 20, thread: 40 } as const;
+/** The query cost of Google for one MCP call (developers.google.com/workspace/gmail/api/reference/quota). It uses the same budget. */
+export const MCP_UNITS = { draft: 45, thread: 110 } as const;
 export const CALL_UNITS = 500;
 export const NAME_SEARCH_UNITS = 250;
 /** The list of drafts has up to 500 drafts on a page. After these pages the list counts as incomplete. */
@@ -86,6 +94,11 @@ function parentsOf(origin: OriginHeaders): { ids: string[]; linked: boolean; mal
   return { ids: [...new Set(ids)].filter((id) => !own.has(id)), linked: replies.length + references.length > 0, malformed: [...replies, ...references].some((value) => exactMessageIds(value) === null) };
 }
 
+const addressesOf = (people: readonly Addr[]): string => JSON.stringify([...new Set(people.map((a) => a.address))].sort());
+/** get_thread can only give the draft itself by mistake. Without the ID of its message, the same date and the same people show it. */
+const isItself = (m: MessageMeta, draft: MessageMeta): boolean => m.id === draft.draftMessageId
+  || m.at === draft.at && addressesOf(m.to) === addressesOf(draft.to) && addressesOf(m.cc) === addressesOf(draft.cc);
+
 /**
  * The checks of the original emails of one agent call (HAR-130). Each lookup runs one time. Nothing stays after the call, and
  * nothing of an original reaches the agent. EmailFlow applies the rules to the result.
@@ -122,7 +135,7 @@ export class DraftOrigins {
   /** `near`: the messages of its thread that this call has. A draft in the thread never makes another message of the thread a confirmed draft. */
   private async kindOf(account: Owner, source: DraftOriginSource | null, m: MessageMeta, near: readonly MessageMeta[]): Promise<Kind> {
     if (m.labelIds.includes("DRAFT")) return "confirmed";
-    if (!mayBeDraft(m)) return "normal";
+    if (!mayBeDraft(m) || source?.replyHeaders) return "normal";
     let list: DraftList | null = null;
     // Without the list, the message is a possible draft. A lookup that this check still needs shows the error.
     try { list = source && await this.listOf(account, source); } catch { /* see above */ }
@@ -150,6 +163,17 @@ export class DraftOrigins {
       }
       if (draft.bcc === null) throw new OriginUnresolvedError();
       const threads = new Map(meta.origin && thread.length ? [[draft.threadId, thread]] : []);
+      if (source.replyHeaders) {
+        const given = await this.once(`thread ${account.id} ${draft.threadId}`, () => source.thread(draft.threadId, this.budget.spend)) ?? [];
+        const others = given.filter((m) => !m.labelIds.includes("DRAFT") && !isItself(m, draft));
+        // The reply headers matter when the thread has no original, or when they can say which email of the thread is the original.
+        // Without them, the draft keeps its unknown link, so each other email of the thread counts, and there must be one.
+        if (!others.length || others.some((m) => m.origin?.messageId.length)) {
+          const reply = await source.replyHeaders(draft, this.budget.spend);
+          if (reply && draft.origin) draft = { ...draft, origin: { ...draft.origin, ...reply } };
+        }
+        threads.set(draft.threadId, [...others, draft]);
+      }
       await this.trace(account, source, draft, threads, result, []);
     } catch (error) {
       result.stop = error instanceof OverBudgetError ? "over_budget" : error instanceof OriginUnresolvedError ? "unresolved" : "failed";

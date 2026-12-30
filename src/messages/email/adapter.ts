@@ -77,7 +77,7 @@ export interface GmailAdapter {
   thread(id: string): Promise<ThreadMeta | null>;
   body(messageId: string): Promise<MessageBody | null>;
   spamThreadIds?(q: string, maxPages: number): Promise<Set<string>>;
-  /** The Gmail API path: the lookups for the original email of a draft. */
+  /** The lookups for the original email of a draft. The ones of the MCP path are for Warden Cloud only (EmailSource.origins). */
   origins?(): DraftOriginSource;
   /** only the Gmail API reads attachment bytes. null: the message or file is gone. */
   attachment?(messageId: string, ref: AttachmentRef, maxBytes: number): Promise<AttachmentBytes | null>;

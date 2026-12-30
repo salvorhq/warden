@@ -1,8 +1,11 @@
 import { z } from "zod";
 import type { UpstreamMcp } from "../../upstream/mcp.js";
-import { UpstreamToolNotFoundError } from "../../upstream/mcp.js";
+import { UpstreamError, UpstreamToolNotFoundError } from "../../upstream/mcp.js";
 import { SourceUnavailableError } from "../types.js";
-import type { DraftOriginSource } from "./draft-origins.js";
+import { messageIds } from "../../gmail/mime.js";
+import { MCP_UNITS, OriginUnresolvedError, type DraftOriginSource } from "./draft-origins.js";
+import { originalPeople } from "./gmail-api.js";
+import { rawReplyHeaders } from "./raw-draft.js";
 import { bccField, participantFields, type Addr, type GmailAdapter, type MessageBody, type MessageMeta, type ThreadMeta } from "./adapter.js";
 
 /** The only Gmail MCP tools Warden calls. All are read-only. */
@@ -17,6 +20,20 @@ const messageSchema = z.object({
 });
 type McpMessage = z.infer<typeof messageSchema>;
 const threadSchema = z.object({ id: z.string().min(1), messages: z.array(messageSchema).optional() });
+/** An answer with the format RAW. Google documents only `raw`. */
+const rawSchema = z.object({ id: z.string().optional(), raw: z.string().optional() });
+/**
+ * A link that Warden did not read, as an empty reply header. An empty header names no email, so each other email of the thread counts.
+ * Without one, Warden holds the draft back.
+ */
+const UNREAD_LINK = { messageId: [], inReplyTo: [""], references: [], complete: true, people: null, draftPeople: null };
+/** An email of the thread of a draft. No tool of Google documents its Message-ID. An answer that has one lets Warden compare it with the reply headers. */
+function originalMeta(m: McpMessage): MessageMeta {
+  const people = m.sender ? originalPeople([m.sender, ...(m.toRecipients ?? []), ...(m.ccRecipients ?? [])]) : null;
+  return { ...toMeta(m), origin: { messageId: messageIds(m.messageId ?? ""), inReplyTo: [], references: [], complete: false, people, draftPeople: people } };
+}
+/** The tool itself gave an error, such as INVALID_ARGUMENT for a draft with an attachment. A failed request has a status or a cause. */
+const toolRefused = (error: unknown): boolean => error instanceof UpstreamError && error.status === undefined && error.cause === undefined;
 function parse<T>(schema: z.ZodType<T>, value: unknown): T {
   const result = schema.safeParse(value);
   if (!result.success) throw new SourceUnavailableError("Gmail MCP returned an invalid response.");
@@ -36,7 +53,8 @@ function draftMeta(d: McpMessage): MessageMeta {
 }
 const sameAddresses = (a: Addr[], b: Addr[]): boolean => JSON.stringify([...new Set(a.map((x) => x.address))].sort()) === JSON.stringify([...new Set(b.map((x) => x.address))].sort());
 /**
- * The check of the original email on the MCP path. Google's tools give no reply headers in a metadata view, get_thread leaves drafts
+ * The check of the original email on the MCP path of self-hosted Warden. Warden Cloud uses GmailMcpAdapter.origins().
+ * Google's tools give no reply headers in a metadata view, get_thread leaves drafts
  * out, and Google does not document a search for a Message-ID. So each step reads the Gmail API, with the read-only token that also reads attachments.
  * Google does not say that both paths have the same draft IDs. So more than the draft ID must show that both answers are the same draft:
  * the message ID, the thread ID or a recipient. Google leaves out the sender and the message ID in the list of drafts, and the thread ID
@@ -128,6 +146,55 @@ export class GmailMcpAdapter implements GmailAdapter {
     if (response === null) return null;
     const r = parse(threadSchema, response);
     return { id: r.id, messages: (r.messages ?? []).map(toMeta) };
+  }
+
+  /**
+   * The lookups for the original email of a draft in Warden Cloud, with MCP calls only. `spend` runs right before each call. The thread of
+   * the draft gives the original. No lookup searches the mailbox.
+   */
+  origins(): DraftOriginSource {
+    return {
+      headers: async (draft, spend) => {
+        if (!draft.id.startsWith("d-")) return null;
+        spend(MCP_UNITS.draft);
+        const response = await this.call("get_draft", { draftId: draft.id.slice(2), messageFormat: "METADATA_ONLY" }, true);
+        if (response === null) return null;
+        const read = parse(messageSchema, response);
+        if (read.id !== draft.id.slice(2)) throw new SourceUnavailableError("Gmail MCP returned another draft.");
+        // draftMeta uses the ID of the draft when there is no thread ID. Google documents the thread ID only for list_drafts.
+        const known = draft.threadId === draft.id ? undefined : draft.threadId;
+        const threadId = read.threadId ?? known;
+        if (!threadId || known && threadId !== known) return null;
+        return { ...draftMeta({ ...read, threadId }), origin: UNREAD_LINK };
+      },
+      replyHeaders: async (draft, spend) => {
+        spend(MCP_UNITS.draft);
+        await this.ensureReady();
+        let response: Record<string, unknown>;
+        try { response = await this.upstream.call("get_draft", { draftId: draft.id.slice(2), messageFormat: "RAW" }); }
+        catch (error) {
+          if (toolRefused(error)) return null;
+          throw new SourceUnavailableError("Gmail MCP failure", { cause: error });
+        }
+        const read = rawSchema.safeParse(response);
+        return read.success && read.data.raw && (read.data.id ?? draft.id.slice(2)) === draft.id.slice(2) ? rawReplyHeaders(read.data.raw) : null;
+      },
+      thread: async (threadId, spend) => {
+        spend(MCP_UNITS.thread);
+        const response = await this.call("get_thread", { threadId, messageFormat: "METADATA_ONLY" }, true);
+        if (response === null) return null;
+        const read = parse(threadSchema.extend({ messageCount: z.number().nullish() }), response);
+        if (read.id !== threadId) throw new SourceUnavailableError("Gmail MCP returned another thread.");
+        const messages = read.messages ?? [];
+        // Google does not say if the count has the draft. More than one missing message can be an original that Warden does not see.
+        if ((read.messageCount ?? 0) > messages.length + 1) throw new OriginUnresolvedError();
+        return messages.map(originalMeta);
+      },
+      // The trace looks in the thread first. Without a match there, Warden cannot tell which email it is.
+      byMessageId: async () => null,
+      // get_thread leaves drafts out, so nothing needs the list.
+      drafts: async () => { throw new OriginUnresolvedError(); },
+    };
   }
 
   async threadOf(messageId: string): Promise<string | null> {

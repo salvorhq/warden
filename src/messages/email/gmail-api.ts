@@ -33,7 +33,7 @@ const headersOf = (p: Part | undefined, name: string) => p?.headers?.filter((h) 
 const headerOf = (p: Part | undefined, name: string) => p?.headers?.find((h) => h.name.toLowerCase() === name.toLowerCase())?.value ?? "";
 
 /** The people of an original email. The wider parser of the write path reads an unusual address that the search path refuses. */
-function originalPeople(values: string[]): Addr[] | null {
+export function originalPeople(values: string[]): Addr[] | null {
   const lists = values.map((value) => parseAddressList(value) ?? headerPeople(value)?.map((address): Addr => ({ address, name: null })) ?? null);
   const people = lists.flat();
   return people.length && !people.includes(null) ? people as Addr[] : null;

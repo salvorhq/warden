@@ -49,6 +49,11 @@ export class EmailSource {
      * needs_reconnect (review M10). Absent (self-hosted): the core credential errors set it, as before.
      */
     tokenFailure?: (error: unknown) => GoogleTokenFailure;
+    /**
+     * The hosted profile: the check of the original email of a draft uses the path of the account alone, so an account on the MCP path
+     * sends no Gmail API request for it. Absent (self-hosted): the check uses the Gmail API on both paths, as before.
+     */
+    mcpOnly?: boolean;
   }) {}
 
   private usable(a: EmailAccountRow): boolean {
@@ -151,13 +156,16 @@ export class EmailSource {
   }
 
   /**
-   * The lookups for the original email of a draft, through the Gmail API on both paths. null: this account cannot do them.
+   * The lookups for the original email of a draft: through the Gmail API on both paths, or with `mcpOnly` through the path of the
+   * account. null: this account cannot do them.
    * A refusal that a retry does not change ends one lookup only. It never changes the status of the account.
    */
   origins(account: EmailAccountRow): DraftOriginSource | null {
-    const api = (this.d.attachmentAdapterFor ?? this.d.adapterFor)(account).origins?.();
-    if (!api) return null;
-    const source = account.path === "mcp" ? mcpOrigins(api) : api;
+    const adapter = (this.d.mcpOnly ? this.d.adapterFor : this.d.attachmentAdapterFor ?? this.d.adapterFor)(account);
+    const own = adapter.origins?.();
+    // Only Warden Cloud uses the lookups that have replyHeaders().
+    if (!own || own.replyHeaders && !this.d.mcpOnly) return null;
+    const source = account.path === "mcp" && !this.d.mcpOnly ? mcpOrigins(own) : own;
     const run = async <T>(work: () => Promise<T>): Promise<T> => {
       const answer = await this.guard(account, async () => {
         try { return { value: await work() }; }
@@ -174,7 +182,8 @@ export class EmailSource {
       return answer.value;
     };
     return { headers: (draft, spend) => run(() => source.headers(draft, spend)), byMessageId: (id, spend) => run(() => source.byMessageId(id, spend)),
-      thread: (id, spend) => run(() => source.thread(id, spend)), drafts: (page, spend) => run(() => source.drafts(page, spend)) };
+      thread: (id, spend) => run(() => source.thread(id, spend)), drafts: (page, spend) => run(() => source.drafts(page, spend)),
+      ...(source.replyHeaders ? { replyHeaders: (draft, spend) => run(() => source.replyHeaders!(draft, spend)) } : {}) };
   }
 
   async threadOf(account: EmailAccountRow, messageId: string): Promise<string | null> {

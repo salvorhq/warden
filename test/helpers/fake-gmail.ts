@@ -72,7 +72,13 @@ export async function startFakeGmail(opts: { failSpamLookup?: boolean; profileAd
   /** The MCP tools give a draft with exactly the fields that Google documents for the view, and with addresses that have no display name. */
   documentedDrafts?: boolean;
   /** Fields of each draft in the MCP answers that differ from the ones in the Gmail API. */
-  mcpDraft?: Record<string, unknown> } = {}) {
+  mcpDraft?: Record<string, unknown>;
+  /** The `raw` field of get_draft with the format RAW. Google does not document its encoding. Default: base64url. "refused": Google refuses each draft. "missing": the answer has no such field. */
+  raw?: "base64url" | "mime" | "refused" | "missing";
+  /** The RFC 5322 Message-ID of each message in the answer of get_thread, as `messageId`. Google does not document such a field. */
+  threadMessageIds?: boolean;
+  /** Fields of the answer of get_thread. */
+  mcpThread?: Record<string, unknown> } = {}) {
   /** An error of the Gmail API for the paths that fit. */
   const api: { refuse: { path: RegExp; status: number; reason?: string } | null; calls: string[] } = { refuse: null, calls: [] };
   const queries: string[] = [];
@@ -80,6 +86,8 @@ export async function startFakeGmail(opts: { failSpamLookup?: boolean; profileAd
   const snippetReads: string[] = [];
   const writeCalls: string[] = [];
   const attachmentReads: string[] = [];
+  /** The format of each get_draft call. */
+  const draftFormats: string[] = [];
   const box = (account: FixtureMessage["account"]) => (opts.mailbox ?? MAILBOX).filter((m) => m.account === account);
 
   const rest = createServer((req, res) => {
@@ -185,8 +193,9 @@ export async function startFakeGmail(opts: { failSpamLookup?: boolean; profileAd
       if (!box(account).some((m) => m.threadId === threadId)) return { isError: true, content: [{ type: "text", text: "Resource not found." }], structuredContent: { error: { code: 404, status: "NOT_FOUND" } } };
       const msgs = box(account).filter((m) => m.threadId === threadId && (opts.threadDrafts || !m.labels.includes("DRAFT")))
         .map((m) => toMcp(opts.threadDrafts === "unmarked" ? { ...m, labels: m.labels.filter((l) => l !== "DRAFT") } : m,
-          messageFormat === "FULL_CONTENT" || messageFormat === "PLAIN_TEXT", messageFormat === "MINIMAL"));
-      const body = { id: threadId, messages: msgs };
+          messageFormat === "FULL_CONTENT" || messageFormat === "PLAIN_TEXT", messageFormat === "MINIMAL"))
+        .map((each) => opts.threadMessageIds ? { ...each, messageId: box(account).find((m) => m.id === each.id)?.headers?.["Message-ID"] } : each);
+      const body = { id: threadId, messages: msgs, ...opts.mcpThread };
       return { content: [{ type: "text", text: JSON.stringify(body) }], structuredContent: body };
     });
     server.registerTool("get_message", { inputSchema: { messageId: z.string(), messageFormat: z.string().optional() } }, async ({ messageId, messageFormat }) => {
@@ -221,10 +230,19 @@ export async function startFakeGmail(opts: { failSpamLookup?: boolean; profileAd
         const body = drafts.length ? { drafts, ...(start + size < found.length ? { nextPageToken: String(start + size) } : {}) } : {};
         return { content: [{ type: "text", text: JSON.stringify(body) }], structuredContent: body };
       });
+    /** As Google documents it: only a draft with a simple body has RAW. Each other draft gives INVALID_ARGUMENT. */
+    const rawOf = (m: FixtureMessage) => {
+      if (opts.raw === "refused" || m.attachments?.length) return { isError: true, content: [{ type: "text" as const, text: "Invalid argument." }], structuredContent: { error: { code: 400, status: "INVALID_ARGUMENT" } } };
+      const type = m.html ? 'multipart/alternative; boundary="b"' : "text/plain; charset=UTF-8";
+      const mime = `${header(m).map((h) => `${h.name}: ${h.value}`).join("\r\n")}\r\nContent-Type: ${type}\r\n\r\n${m.html ? `--b\r\nContent-Type: text/plain\r\n\r\n${m.text}\r\n--b--` : m.text}\r\n`;
+      const body = { id: `dr-${m.id}`, ...(opts.raw === "missing" ? {} : { raw: opts.raw === "mime" ? mime : Buffer.from(mime).toString("base64url") }) };
+      return { content: [{ type: "text" as const, text: JSON.stringify(body) }], structuredContent: body };
+    };
     server.registerTool("get_draft", { inputSchema: { draftId: z.string(), messageFormat: z.string().optional() } }, async ({ draftId, messageFormat }) => {
-      calls.push("get_draft");
+      calls.push("get_draft"); draftFormats.push(messageFormat ?? "PLAIN_TEXT");
       const m = box(account).find((x) => x.labels.includes("DRAFT") && `dr-${x.id}` === draftId);
       if (!m) return { isError: true, content: [{ type: "text", text: "Resource not found." }], structuredContent: { error: { code: 404, status: "NOT_FOUND" } } };
+      if (messageFormat === "RAW") return rawOf(m);
       const body = draftOf(m, messageFormat === "FULL_CONTENT" || messageFormat === "PLAIN_TEXT", messageFormat === "MINIMAL");
       return { content: [{ type: "text", text: JSON.stringify(body) }], structuredContent: body };
     });
@@ -238,7 +256,7 @@ export async function startFakeGmail(opts: { failSpamLookup?: boolean; profileAd
   } });
 
   return {
-    restBase, mcpUrl: mcp.url, attachmentReads, queries, bodyReads, snippetReads, writeCalls, calls: mcp.calls, api,
+    restBase, mcpUrl: mcp.url, attachmentReads, queries, bodyReads, snippetReads, writeCalls, draftFormats, calls: mcp.calls, api,
     tokenFor: (account: FixtureMessage["account"]) => `tok-${account}`,
     close: async () => { await mcp.close(); await new Promise<void>((r) => { rest.closeAllConnections(); rest.close(() => r()); }); },
   };

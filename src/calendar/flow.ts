@@ -7,6 +7,7 @@ import { assertWholeRequestItem, ownerBase, wholeRequestReview } from "../applic
 import type { Config } from "../config.js";
 import { WRITE_DONE_MESSAGE, WRITE_UNKNOWN_NOTE, WRITE_UNRECORDED_MESSAGE, writeUnknownMessage, type WriteExecution } from "../executions.js";
 import { eventIdOf, WARDEN_EVENT_ID } from "../event-id.js";
+import { UnsupportedWriteError } from "../google/mcp-read.js";
 import { NeedsReconnectError } from "../google/oauth.js";
 import { hostedConnectionOf, NO_CONNECTION_ID_MESSAGE, sameHostedConnection, type GoogleTokenSource } from "../ports/google-tokens.js";
 import type { EmailAccountRow, EmailAccountStore } from "../messages/email/accounts.js";
@@ -132,7 +133,7 @@ const PROVIDER = "Google Calendar";
  * that Warden cannot read is NOT proof.
  */
 const refusedByCalendar = (error: unknown): boolean =>
-  error instanceof CalendarScopeError || error instanceof NeedsReconnectError || (error instanceof Refusal && ID_TAKEN.includes(error.note)) ||
+  error instanceof CalendarScopeError || error instanceof NeedsReconnectError || error instanceof UnsupportedWriteError || (error instanceof Refusal && ID_TAKEN.includes(error.note)) ||
   (error instanceof SourceUnavailableError && (error.status === 429 || error.status === 401 || error.status === 403));
 /** The HTTP status of Google's answer, for the result entry of a give-back. The scope refusal comes from an HTTP 403. */
 const statusOfCalendar = (error: unknown): number | undefined =>
@@ -449,8 +450,9 @@ export class CalendarFlow {
     if (single && list.length > 1) throw new Refusal("clarify", "several_accounts", `Several Google accounts are connected. Give account: ${list.map((a) => a.id).join(", ")}.`);
     return list[0]!;
   }
-  private async calendarsOf(account: EmailAccountRow): Promise<ApiCalendar[]> {
-    try { return await this.deps.apiFor(account).calendars(); }
+  private async calendarsOf(account: EmailAccountRow, op: CalendarOperationName): Promise<ApiCalendar[]> {
+    const api = this.deps.apiFor(account);
+    try { return await (op === "create" && api.calendarsForWrite ? api.calendarsForWrite() : api.calendars()); }
     catch (error) { throw this.sourceRefusal(error, account); }
   }
   private sourceRefusal(error: unknown, account: EmailAccountRow): Refusal {
@@ -475,7 +477,7 @@ export class CalendarFlow {
     if (wanted !== "primary" && !CALENDAR_ID.test(wanted)) throw this.bad("Give a calendar ID from gcal_list_calendars, or primary.");
     const list = this.candidates(account, op);
     if (wanted === "primary" && list.length > 1) throw new Refusal("clarify", "several_accounts", `Several Google accounts are connected. Give account: ${list.map((a) => a.id).join(", ")}.`);
-    const lists = await Promise.allSettled(list.map((row) => this.calendarsOf(row)));
+    const lists = await Promise.allSettled(list.map((row) => this.calendarsOf(row, op)));
     for (const [i, row] of list.entries()) {
       const result = lists[i]!;
       const found = result.status === "fulfilled" ? result.value.find((c) => wanted === "primary" ? c.primary === true : c.id === wanted) : undefined;

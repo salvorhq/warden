@@ -23,7 +23,7 @@ type Connector = keyof typeof SCOPE;
 const COMBINATIONS: Connector[][] = [["gmail"], ["calendar"], ["drive"], ["gmail", "calendar"], ["gmail", "drive"], ["calendar", "drive"], ["gmail", "calendar", "drive"]];
 
 const check = (h: ReturnType<typeof hostedApp>) => checkAccount({ ...h.app.emailCheckDependencies, account: h.app.emailAccounts.get("work")!, accept: false });
-const gmailCalls = (h: ReturnType<typeof hostedApp>) => h.google.calls.filter((u) => new URL(u).hostname === "gmail.googleapis.com");
+const gmailCalls = (h: ReturnType<typeof hostedApp>) => h.google.calls.filter((u) => new URL(u).hostname.startsWith("gmail"));
 
 describe("hosted: each connector follows its own scope (review M9)", () => {
   it.each(COMBINATIONS.map((c) => [c.join(" + "), c] as const))("%s", async (_name, on) => {
@@ -134,23 +134,66 @@ describe("hosted: only a confirmed credential failure sets the shared needs_reco
     expect(seen).toHaveLength(2);
   });
 
+  /** The first token works. The MCP client then gets `failure` for its request number `at`. */
+  const failLater = (h: ReturnType<typeof hostedApp>, failure: Error, at = 2) => {
+    let count = 0;
+    h.tokens.fresh = async (id) => { if (++count >= at) throw failure; return `at-fictional-${id}`; };
+    return () => count;
+  };
+
+  it("a temporary failure or a lost authority at a later token request of the check leaves the status", async () => {
+    for (const failure of [namedError("GoogleTokenUnavailableError"), new NotCurrentError(), namedError("AbortError")]) {
+      // 2: the MCP handshake. 6: the label read, after the tool list.
+      for (const at of [2, 4, 6]) {
+        const h = hostedApp();
+        const before = h.app.emailAccounts.get("work")!;
+        const count = failLater(h, failure, at);
+        expect((await check(h)).status).toBe("unavailable");
+        expect(count()).toBeGreaterThanOrEqual(at);
+        expect(h.app.emailAccounts.get("work")).toEqual(before);
+        expect(h.app.emailSource.available()).toBe(true);
+      }
+    }
+  });
+
+  it("a failed refresh after a 401 of the MCP server is classified too", async () => {
+    const h = hostedApp();
+    const before = h.app.emailAccounts.get("work")!;
+    let count = 0;
+    h.tokens.fresh = async () => ++count === 1 ? "at-fictional-work" : "expired";
+    h.tokens.invalidate = async () => { throw namedError("GoogleTokenUnavailableError"); };
+    expect((await check(h)).status).toBe("unavailable");
+    expect(h.app.emailAccounts.get("work")).toEqual(before);
+  });
+
+  it("a confirmed credential failure at a later token request sets needs_reconnect; an upstream failure stays a Gmail problem", async () => {
+    const h = hostedApp();
+    failLater(h, namedError("NeedsReconnectError"));
+    expect((await check(h)).status).toBe("needs_reconnect");
+    expect(h.app.emailAccounts.get("work")!.status).toBe("needs_reconnect");
+    const down = hostedApp();
+    down.google.tool.answer = () => ({ isError: true, content: [] });
+    expect((await check(down)).status).toBe("unavailable");
+    expect(down.app.emailAccounts.get("work")!.status).toBe("unavailable");
+  });
+
   it("a temporary failure during a Gmail read after the check leaves the status too", async () => {
     const h = hostedApp();
     h.app.rules.setOwnerRule("*", "email:*", "allow");
     expect((await check(h)).status).toBe("ok");
     const before = h.app.emailAccounts.get("work")!;
-    // The token fails only once the Gmail adapter has started the search (the thread list), so the failure is in the
+    // The token fails only once the Gmail adapter has started the search (search_threads), so the failure is in the
     // intended read, after the read gate (review round 2, section 3).
     const reads: string[] = [];
     h.google.during.hook = (url) => {
       reads.push(url.pathname);
-      if (url.pathname === "/gmail/v1/users/me/threads") h.tokens.failure = namedError("GoogleTokenUnavailableError");
+      if (url.pathname === "/mcp/v1/search_threads") h.tokens.failure = namedError("GoogleTokenUnavailableError");
     };
     const r = await h.app.messages.search(h.ctx(), { query: "plan", purpose: "find the plan", source: "email" } as never) as { status: string };
     expect(r.status).toBe("not_available");
-    // Guard: the adapter reached the thread list, and the failure stopped the thread read after it.
-    expect(reads).toContain("/gmail/v1/users/me/threads");
-    expect(reads.some((p) => p.startsWith("/gmail/v1/users/me/threads/"))).toBe(false);
+    // Guard: the adapter reached the thread search, and the failure stopped the draft list after it.
+    expect(reads).toContain("/mcp/v1/search_threads");
+    expect(reads).not.toContain("/mcp/v1/list_drafts");
     expect(h.app.audit.tail(1)[0]!.entry.note).toBe("source_unavailable");
     expect(h.app.emailAccounts.get("work")).toEqual(before);
   });

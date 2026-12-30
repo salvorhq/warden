@@ -77,9 +77,13 @@ const ConfigSchema = z
         gmail_mcp: z.url().default("https://gmailmcp.googleapis.com/mcp/v1"),
         // the Google Calendar REST API v3.
         calendar_api: z.url().default("https://www.googleapis.com/calendar/v3"),
+        /** Google's Calendar MCP server. Only the hosted profile (Warden Cloud) reads it. */
+        calendar_mcp: z.url().default("https://calendarmcp.googleapis.com/mcp/v1"),
         // the Google Drive REST API v3 and its upload endpoint.
         drive_api: z.url().default("https://www.googleapis.com/drive/v3"),
         drive_upload: z.url().default("https://www.googleapis.com/upload/drive/v3"),
+        /** Google's Drive MCP server. Only the hosted profile (Warden Cloud) reads it. */
+        drive_mcp: z.url().default("https://drivemcp.googleapis.com/mcp/v1"),
         /** true accepts a changed Gmail MCP tool on its own and writes it to the audit log. A missing tool still blocks. Unset, it follows tool_changes.auto_accept (default false, strict pinning); false keeps strict pinning. */
         trusted: z.boolean().optional(),
       }).strict().prefault({}),

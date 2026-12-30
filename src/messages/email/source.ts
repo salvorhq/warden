@@ -4,8 +4,8 @@ import type { GoogleTokenFailure } from "../../ports/google-tokens.js";
 import { UpstreamError } from "../../upstream/mcp.js";
 import { SourceUnavailableError } from "../types.js";
 import type { EmailAccountRow, EmailAccountStore } from "./accounts.js";
-import { errorChain } from "./check.js";
-import type { Addr, AttachmentBytes, AttachmentRef, GmailAdapter, MessageBody, MessageMeta, MessageSnapshot, PartReadOptions, SnapshotPart } from "./adapter.js";
+import { errorChain, usesMcp } from "./check.js";
+import type { Addr, AttachmentBytes, AttachmentRef, DraftRevision, GmailAdapter, MessageBody, MessageMeta, MessageSnapshot, PartReadOptions, SnapshotPart } from "./adapter.js";
 
 export class AccountFailure extends Error {
   constructor(readonly account: string, readonly kind: "needs_reconnect" | "unavailable" | "transient", detail: string) {
@@ -45,11 +45,18 @@ export class EmailSource {
      * needs_reconnect (review M10). Absent (self-hosted): the core credential errors set it, as before.
      */
     tokenFailure?: (error: unknown) => GoogleTokenFailure;
+    /**
+     * The hosted profile: every account uses the Gmail MCP path, also a row with the path "api", and attachmentAdapterFor
+     * gives the file parts that the MCP path does not have. Absent (self-hosted): the path of the row, as before.
+     */
+    mcpOnly?: boolean;
   }) {}
 
   private usable(a: EmailAccountRow): boolean {
-    return a.status === "ok" && !(a.path === "mcp" && a.tool_blocked) && (!this.d.gmailScope || this.d.gmailScope(a.id));
+    return a.status === "ok" && !(usesMcp(this.d, a) && a.tool_blocked) && (!this.d.gmailScope || this.d.gmailScope(a.id));
   }
+  /** The path that Warden uses for this account now. The hosted profile uses MCP also for a row with the path "api". */
+  pathOf(a: EmailAccountRow): "mcp" | "api" { return usesMcp(this.d, a) ? "mcp" : "api"; }
   available(): boolean { return this.d.accounts.list().some((a) => this.usable(a)); }
   /** Inclusive rows support policy/identity checks, never source reads. */
   accountsInScope(ids: string[] | null, opts: { includeUnavailable?: boolean } = {}): EmailAccountRow[] {
@@ -76,7 +83,7 @@ export class EmailSource {
       const ready = (): EmailAccountRow => {
         const current = this.d.accounts.get(account.id);
         if (!current || current.status !== "ok" || current.path !== account.path || current.address !== account.address
-          || current.created_at !== account.created_at || (current.path === "mcp" && current.tool_blocked)) {
+          || current.created_at !== account.created_at || (usesMcp(this.d, current) && current.tool_blocked)) {
           throw new SourceUnavailableError("The email account is not ready.");
         }
         return current;
@@ -98,8 +105,8 @@ export class EmailSource {
       const now = this.d.accounts.get(account.id);
       if (sameAccount && now?.status === "needs_reconnect") throw new AccountFailure(account.id, "needs_reconnect", "The token check failed.");
       const status = statusOf(error);
-      if (account.path === "mcp" && status === 403) {
-        if (sameAccount) this.d.accounts.setStatus(account.id, "unavailable", "mcp_refused: run warden google path <id> api");
+      if (usesMcp(this.d, account) && status === 403) {
+        if (sameAccount) this.d.accounts.setStatus(account.id, "unavailable", this.d.mcpOnly ? "mcp_refused" : "mcp_refused: run warden google path <id> api");
         throw new AccountFailure(account.id, "unavailable", "Gmail MCP refused the account");
       }
       if (error instanceof SourceUnavailableError || error instanceof UpstreamError) {
@@ -146,8 +153,17 @@ export class EmailSource {
     return this.guard(account, () => this.d.adapterFor(account).threadOf(messageId));
   }
 
-  async body(account: EmailAccountRow, messageId: string): Promise<MessageBody | null> {
-    return this.guard(account, () => this.d.adapterFor(account).body(messageId));
+  async body(account: EmailAccountRow, messageId: string, draft?: DraftRevision): Promise<MessageBody | null> {
+    return this.guard(account, async () => {
+      const adapter = this.d.adapterFor(account);
+      const body = await (draft ? adapter.body(messageId, draft) : adapter.body(messageId));
+      // PENDING JAY'S DECISION (HAR-136 Gap #1: Gmail attachment bytes — no Gmail MCP tool)
+      // The hosted attachment handles need the file parts of the message, and only the Gmail API gives them. The text
+      // comes from MCP. A failure here leaves the attachments listed without a handle, and the message stays readable.
+      if (!this.d.mcpOnly || !this.d.attachmentAdapterFor || !body?.attachments.length || body.files || messageId.startsWith("d-")) return body;
+      const api = await this.d.attachmentAdapterFor(account).body(messageId).catch(() => null);
+      return api?.attachments.length ? { ...body, attachments: api.attachments, parts: api.parts, revisions: api.revisions, files: api.files } : body;
+    });
   }
 
   /** One current read of a message, through the Gmail API path (the hosted attachment fetch). */

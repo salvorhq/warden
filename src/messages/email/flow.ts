@@ -441,8 +441,11 @@ export class EmailFlow {
    */
   private async checkDraft(frame: Frame, account: EmailAccountRow, meta: MessageMeta): Promise<DraftCheck | undefined> {
     const known = this.checkOf(frame, account.id, meta);
-    if (!mayBeDraft(meta) || !meta.participantsValid || known && known.stop !== "over_budget"
-      || this.peopleDecision(frame, account.id, this.deps.source.participants(this.judged(frame, account.id, meta))).verdict !== "deliver") return known;
+    if (!mayBeDraft(meta) || !meta.participantsValid || known && known.stop !== "over_budget") return known;
+    // Before the check, a message without labels has no type. Its Bcc can be the only person that a rule allows, so the check runs when the
+    // rules could give it as a draft or as ordinary email. After the check, only the rules for its type count.
+    const views = known || meta.labelIds.includes("DRAFT") ? [this.judged(frame, account.id, meta)] : [meta, withoutBcc(meta)];
+    if (!views.some((view) => this.peopleDecision(frame, account.id, this.deps.source.participants(view)).verdict === "deliver")) return known;
     const result = await frame.origins.check(account, meta, frame.threads.get(messageKey(account.id, meta.threadId)) ?? []);
     if (result.stop === "failed" && !(result.error instanceof AccountFailure)) {
       if (!(result.error instanceof SourceUnavailableError)) throw result.error;

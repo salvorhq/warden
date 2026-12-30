@@ -787,6 +787,19 @@ describe("the Bcc of a draft", () => {
     }
   });
 
+  it.each([["on the list of drafts", true], ["absent from the list", false]] as const)(
+    "a draft without labels with its only allowed recipient in Bcc arrives, also under the default account rule (%s)", async (_name, listed) => {
+      for (const [resource, chat] of [[`email://addr/${hiddenPerson}`, hiddenPerson], ["email://domain/hidden.example", "@hidden.example"]] as const) {
+        const s = setup();
+        draft(s, "b", { To: "", Bcc: hiddenPerson }, { labelIds: undefined as unknown as string[] });
+        if (!listed) s.box.unlisted.add("b");
+        s.rule(resource, "allow", "*");
+        expect(subjects(await s.app.emailMessages.read(s.ctx(), { chat, ...P }))).toEqual(["Draft b"]);
+        s.rule(resource, "deny", "*");
+        expect(subjects(await s.app.emailMessages.read(s.ctx(yes()), { chat, ...P }))).toEqual([]);
+      }
+    });
+
   it("the Bcc of an original that is a draft counts, with and without labels", async () => {
     for (const labelIds of [["DRAFT"], undefined as unknown as string[]]) {
       const s = setup();

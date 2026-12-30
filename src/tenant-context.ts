@@ -16,7 +16,7 @@ import { DrivePolicy } from "./drive/policy.js";
 import { GMAIL_WRITE_TOOLS, gmailAccess } from "./gmail/accounts.js";
 import { GmailWriteApi } from "./gmail/api.js";
 import { GmailFlow } from "./gmail/flow.js";
-import { currentOrigins, draftOrigins, DraftRecords, messageOrigins, ownDraftHash, readOrigins, savedDraftHash } from "./gmail/origins.js";
+import { currentOrigins, draftOrigins, isForward, messageOrigins, ownDraftHash, savedDraftHash } from "./gmail/origins.js";
 import { GmailWritePolicy } from "./gmail/policy.js";
 import { FeedbackStore } from "./feedback.js";
 import { GMAIL_READONLY, grantedScopes } from "./google/oauth.js";
@@ -448,7 +448,7 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   const gmailWriteApi = !gmailWrites ? null : (a: EmailAccountRow) => new GmailWriteApi({ base: config.email.google.gmail_api, fetchImpl: gmailWrites,
     bearer: () => tokens.fresh(a.id), refresh: () => tokens.invalidate(a.id) });
   const emailMessages = new EmailFlow({ source: emailSource, policy: emailPolicy, config, now, lifecycle, attachments: attachmentStore, hosted: profile.hosted,
-    originsOf: (accountId, messages) => readOrigins(db, accountId, messages), ...(profile.hosted ? { connection } : {}) });
+    ...(profile.hosted ? { connection } : {}) });
   const extract = ports.attachmentText.slots;
   const attachments = new AttachmentService({ store: attachmentStore, audit, maxBytes: config.attachments.max_bytes, now, transaction, hosted: profile.hosted,
     text: textLimits(config.attachments.text),
@@ -519,8 +519,8 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   // Without the port, this context registers no Gmail connector, so it has no Gmail write path at all.
   const gmail = !gmailWriteApi ? null : new GmailFlow({ accounts: emailAccounts, tokens, now, lifecycle, ownerAliases: () => config.email.owner_aliases,
     savedDraftHash: (accountId, draftId) => savedDraftHash(db, accountId, draftId), ownDraftHash: (agent, accountId, draftId) => ownDraftHash(db, agent, accountId, draftId),
-    drafts: new DraftRecords(db), originsOf: (accountId, draftId, draft) => draftOrigins(db, accountId, draftId, draft),
-    originsOfMessage: (accountId, messageId, draft) => messageOrigins(db, accountId, messageId, draft), originsNow: (query) => currentOrigins(db, query),
+    originsOf: (draftId) => draftOrigins(db, draftId), isForward: (accountId, draftId) => isForward(db, accountId, draftId),
+    originsOfMessage: (messageId, threadId) => messageOrigins(db, messageId, threadId), originsNow: (query) => currentOrigins(db, query),
     policy: new GmailWritePolicy(rules, labels, emailPolicy, config.thresholds.purpose_fit_min),
     apiFor: gmailWriteApi });
   // A fixture source without a test folder is always on, as before this fix.

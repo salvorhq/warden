@@ -4,7 +4,7 @@ import type { Connector } from "../application/connector.js";
 import { approvalPath, approved, textWithin, type CallContext } from "../application/context.js";
 import type { Call, CallOpening, Lifecycle } from "../application/lifecycle.js";
 import { assertWholeRequestItem, ownerBase, wholeRequestReview } from "../application/owner.js";
-import { WRITE_DONE_MESSAGE, WRITE_UNKNOWN_NOTE, WRITE_UNRECORDED_MESSAGE, writeUnknownMessage, type WriteExecution, type WriteOutcome } from "../executions.js";
+import { WRITE_DONE_MESSAGE, WRITE_UNKNOWN_NOTE, WRITE_UNRECORDED_MESSAGE, writeUnknownMessage, type WriteExecution } from "../executions.js";
 import { reconsentCommand } from "../drive/accounts.js";
 import { NeedsReconnectError } from "../google/oauth.js";
 import type { EmailAccountRow, EmailAccountStore } from "../messages/email/accounts.js";
@@ -18,7 +18,7 @@ import { gmailAccess, type GmailAccess } from "./accounts.js";
 import { allPeople, GMAIL_ID, GmailHttpError, headerAddresses, NotSentError, rawView, sameDraft, type GmailWriteApi, type MailView, type RawDraft, type SavedDraft, type ThreadMessage, type WriteReads } from "./api.js";
 import { withoutHidden } from "./characters.js";
 import { bodyContent, checkEmail, emailHash, EmailInputError, exactMessageIds, MAX_BODY, MAX_SUBJECT, rawMessage, recipients, replyToHeader, replyToValue, subjectText, threadSubject, type EmailContent } from "./mime.js";
-import type { DraftAgent, DraftNow, DraftRecords, OriginQuery } from "./origins.js";
+import type { DraftAgent, OriginQuery } from "./origins.js";
 import type { GmailDecision, GmailTool, GmailWritePolicy } from "./policy.js";
 import { attachmentWords, cardText, emailBody, emailRows, GMAIL_CARD, mailBlocks, mailRows, oldRows, originalText, start, visibleLine, type GmailCard } from "./text.js";
 
@@ -70,9 +70,10 @@ export interface GmailScope {
   self: string | null;
   /** The ID of the draft that the call names. Absent: the call names no draft ID. */
   draftId?: string;
-  /** The message in `self`, when it is a draft or can be one. An unresolved save can have made it. Absent: it is not a draft. */
-  draft?: DraftNow;
-  /** The Message-ID that the email or draft answers. Another message of the thread must have it. */
+  /**
+   * The Message-ID that the email or draft answers or forwards. Another message of the thread must have it. For a saved draft, an email
+   * in another thread can have it too: the link of a forward draft is the only one that Gmail keeps.
+   */
   answers: string | null;
   /** The Gmail IDs of the original messages that a new email or a draft of Warden answers or forwards. */
   origins: string[];
@@ -131,13 +132,13 @@ interface Dependencies {
   savedDraftHash: (accountId: string, draftId: string) => string | null;
   /** The same, but only for a draft that this agent created through Warden and that no other agent changed. null: every other draft. */
   ownDraftHash: (agent: DraftAgent, accountId: string, draftId: string) => string | null;
-  /** The drafts and the saves without a known result. It gets each step of a draft change in the transaction of its audit entry. */
-  drafts: Pick<DraftRecords, "started" | "failed" | "created" | "updated" | "ended">;
   /** The IDs of the messages that a draft of Warden replies to or forwards. */
-  originsOf: (accountId: string, draftId: string, draft: DraftNow) => string[];
-  /** The same for a draft, or an email that Warden sent, that a call names by its message ID. `draft`: the message when it can be a draft, or null. */
-  originsOfMessage: (accountId: string, messageId: string, draft: DraftNow | null) => string[];
-  /** The original messages that Warden knows at this moment, for each check of the gate. */
+  originsOf: (draftId: string) => string[];
+  /** True when the audit log says that Warden saved this draft as a forward. The reply headers alone do not say it. */
+  isForward: (accountId: string, draftId: string) => boolean;
+  /** The same for a draft, or an email that Warden sent, that a call names by its message ID. `threadId`: its thread, or null for a message that is not a draft now. */
+  originsOfMessage: (messageId: string, threadId: string | null) => string[];
+  /** The original messages that the audit log has at this moment, for each check of the gate. */
   originsNow: (query: OriginQuery) => string[];
   now?: () => Date;
   lifecycle: Lifecycle;
@@ -247,7 +248,6 @@ const namesPeople = (op: Pick<GmailOperation, "tool" | "scope">, message: Pick<M
   if (known?.some((address) => !message.people?.includes(address))) return false;
   return message.addressed || message.id === op.scope.self && known?.length === 0 && op.tool !== "gmail_send_draft" && (DRAFT_TOOLS.has(op.tool) || message.labelIds.includes("DRAFT"));
 };
-const draftNow = ({ id, threadId, at }: MailView): DraftNow => ({ id, threadId, at });
 const knownPeople = (mail: MailView): GmailScope["known"] => ({ [mail.id]: mail.people ?? [] });
 const hasMessage = (thread: ThreadMessage[], messageId: string): boolean => thread.some((message) => exactMessageIds(message.messageId)?.includes(messageId));
 const isStored = (value: unknown): value is GmailOperation => {
@@ -366,7 +366,7 @@ export class GmailFlow {
       if (mail) {
         const unsent = mail.labelIds.includes("DRAFT");
         // The text of an earlier forward has the text of its original message too, so the people of that message count.
-        origins = [...new Set([mail.id, ...this.deps.originsOfMessage(account.id, mail.id, mayBeDraft(mail) ? draftNow(mail) : null)])];
+        origins = [...new Set([mail.id, ...this.deps.originsOfMessage(mail.id, mayBeDraft(mail) ? mail.threadId : null)])];
         if (!thread || origins.length > 1) await gate({ people: mail.people, threadId: forward ? null : mail.threadId, origins, known: knownPeople(mail) });
         if (unsent) throw new Refusal("not_available", "draft_source", DRAFT_SOURCE);
         if (mail.people === null) throw new Refusal("not_available", "unreadable_people", UNREAD_PEOPLE);
@@ -383,6 +383,12 @@ export class GmailFlow {
       let headline = kind === "send_message" ? "Send a new email." : "Save a new draft.";
       if (mail && forward) {
         if (!mail.complete) throw new Refusal("not_available", "too_large", "Warden cannot read the full text of the original message.");
+        if (kind === "create_draft") {
+          // Warden saves this draft without a question. The hidden link lets each later read check the original email (HAR-130).
+          const ids = exactMessageIds(mail.messageId) ?? [];
+          if (ids.length !== 1) throw new Refusal("not_available", "no_message_id", "The original message has no valid Message-ID, so Warden cannot save a draft that forwards it. The owner can forward it in Gmail.");
+          references = ids;
+        }
         const forwarded = this.forwarded(body, mail);
         body = forwarded.body; partial = forwarded.cut;
         subject ??= this.prefixed("Fwd", mail.subject);
@@ -435,7 +441,8 @@ export class GmailFlow {
       if (replyTo !== undefined) replyToHeader(replyTo);
       const removed = [...draft.attachments, ...draft.inlineFiles];
       if (given.threadId !== null && given.threadId !== draft.threadId) throw this.bad("The draft is in another thread. Warden cannot move a draft to another thread. Leave threadId out, or save a new draft.");
-      if (inReplyTo || references.length) this.sameSubject(given.subject, draft.subject);
+      // A forward has only References. Its subject can change, because it is not a part of the thread of the original.
+      if (inReplyTo || references.length && !this.deps.isForward(account.id, draftId)) this.sameSubject(given.subject, draft.subject);
       const email = checkEmail({ from: account.address, ...given, threadId: draft.threadId, inReplyTo, references, ...(replyTo === undefined ? {} : { replyTo }) }, false);
       const hash = emailHash(email);
       // Only a draft of this agent can go without a question, so only then Warden needs its exact bytes.
@@ -721,8 +728,8 @@ export class GmailFlow {
     const draft = await this.read(() => this.deps.apiFor(account).draft(draftId));
     if (!draft) throw new Refusal("not_available", "unknown_draft", null);
     const answers = answeredId(draft);
-    // A forward is in a thread of its own, so the audit log says which message it forwards.
-    const scope: GmailScope = { people: draft.people, threadId: draft.threadId, self: draft.id, draftId, draft: draftNow(draft), answers: answers ?? null, origins: this.deps.originsOf(account.id, draftId, draftNow(draft)), known: knownPeople(draft), saved: true };
+    // A forward is in a thread of its own. Its References name the original, and the audit log has the ones that it comes from.
+    const scope: GmailScope = { people: draft.people, threadId: draft.threadId, self: draft.id, draftId, answers: answers ?? null, origins: this.deps.originsOf(draftId), known: knownPeople(draft), saved: true };
     await gate(scope);
     if (answers === undefined) throw new Refusal("not_available", "unreadable_draft", unreadable);
     return { draft, scope };
@@ -734,9 +741,8 @@ export class GmailFlow {
     // A draft has the same checks here as in findDraft. An email that Warden sent needs its recorded original messages too.
     const answers = draft ? answeredId(mail) : null;
     // Without any label, the message can still be a draft.
-    const now = mayBeDraft(mail) ? draftNow(mail) : null;
-    const origins = this.deps.originsOfMessage(account.id, mail.id, now);
-    const scope: GmailScope = { people: mail.people, threadId: mail.threadId, self: mail.id, ...(now ? { draft: now } : {}), answers: answers ?? null, origins, known: knownPeople(mail), saved: true };
+    const origins = this.deps.originsOfMessage(mail.id, mayBeDraft(mail) ? mail.threadId : null);
+    const scope: GmailScope = { people: mail.people, threadId: mail.threadId, self: mail.id, answers: answers ?? null, origins, known: knownPeople(mail), saved: true };
     await gate(scope);
     if (answers === undefined) throw new Refusal("not_available", "unreadable_draft", KEEP_HEADERS);
     if (!mail.missing && !mail.addressed && !draft) throw new Refusal("not_available", "unknown_original", NO_ORIGINAL);
@@ -764,10 +770,6 @@ export class GmailFlow {
   /** The end of a call that a rule denies. When Warden only cannot read an address, the owner can still send the draft, so the agent hears how. */
   private denied(tool: GmailTool, decision: GmailDecision): Stopped { return new Stopped("denied", decision, this.deniedMessage(tool, decision)); }
   private deniedMessage(tool: GmailTool, decision: GmailDecision): string | null { return decision.unread && tool === "gmail_send_draft" ? UNREAD_SEND : null; }
-  /** The draft of the change. A stored request of an earlier version names only its draft ID, so the time is then unknown. */
-  private draftOf({ draft, draftId, self, threadId }: GmailScope): DraftNow | null {
-    return draft ?? (draftId !== undefined && self !== null && threadId !== null ? { id: self, threadId, at: null } : null);
-  }
   /** The account is still the same one, and it can still write. Local facts only, so no request comes between this and a write. */
   private usable(bound: GmailOperation["account"]): EmailAccountRow {
     const account = this.deps.accounts.get(bound.id);
@@ -794,20 +796,26 @@ export class GmailFlow {
     const found: Array<string[] | null> = [];
     let thread: ThreadMessage[] | null = null;
     let gone = false;
+    /** The emails of other threads that a saved draft names as its original. */
+    let elsewhere: string[] = [];
     if (threadId) {
       thread = await reads.thread(threadId);
       found.push(...(thread ?? []).map((message) => message.people));
       const others = (thread ?? []).filter((message) => message.id !== self);
-      gone = !thread || self !== null && others.length === thread.length || answers !== null && !hasMessage(others, answers) ||
-        thread.some((message) => !namesPeople(op, message));
+      gone = !thread || self !== null && others.length === thread.length || thread.some((message) => !namesPeople(op, message));
+      if (answers !== null && !hasMessage(others, answers)) {
+        const named = self === null ? null : await reads.byMessageId(answers);
+        elsewhere = (named ?? []).filter((id) => id !== self);
+        if (!elsewhere.length) gone = true;
+      }
     }
     const inThread = (thread ?? []).map((message) => message.id);
     const seen = new Set(inThread);
-    const query: OriginQuery = { account: op.account.id, draftId: draftId ?? null, threadId, draft: this.draftOf(op.scope), messageIds: [...new Set([...(self === null ? [] : [self]), ...inThread, ...origins])] };
+    const query: OriginQuery = { draftId: draftId ?? null, threadId, messageIds: [...new Set([...(self === null ? [] : [self]), ...inThread, ...origins, ...elsewhere])] };
     // Another call can record an original message at any moment, also during these reads. So the audit log is read again after them,
     // until it names no message that the gate did not read.
     for (;;) {
-      const missing = [...new Set([...origins, ...this.deps.originsNow(query)])].filter((id) => !seen.has(id));
+      const missing = [...new Set([...elsewhere, ...origins, ...this.deps.originsNow(query)])].filter((id) => !seen.has(id));
       if (!missing.length) break;
       for (const id of missing) {
         seen.add(id);
@@ -815,6 +823,8 @@ export class GmailFlow {
         if (original) found.push(original.people);
         // Without a person, the answer is not complete, and a rule could deny someone that it does not name.
         if (!original || !namesPeople(op, original)) gone = true;
+        // The search of Gmail can give another email. Then Warden does not know the original.
+        if (elsewhere.includes(id) && !exactMessageIds(original?.messageId ?? null)?.includes(answers!)) gone = true;
       }
     }
     // No request comes after this line. The rules and the account of this moment decide.
@@ -983,8 +993,7 @@ export class GmailFlow {
       const resource = this.resourceOf(op);
       const items: AuditItem[] = [{ resource, rule: decision.reason, rule_source: decision.ruleSource, decision: decision.kind, account: op.account.id, outcome: "intent" }];
       if (claimed) items.push({ resource: GMAIL_REQUEST_ITEM, rule: "query approval", decision: "ask", outcome: "claimed" });
-      const { commandId } = ledger.begin({ item: request ? GMAIL_REQUEST_ITEM : null, claimed: claimed ? [GMAIL_REQUEST_ITEM] : [], items, resource, tool: op.tool });
-      if (op.call.kind === "create_draft") this.deps.drafts.started({ id: commandId, account: op.account.id, threadId: op.call.email.threadId, origins: op.scope.origins, at: (this.deps.now?.() ?? new Date()).toISOString() });
+      ledger.begin({ item: request ? GMAIL_REQUEST_ITEM : null, claimed: claimed ? [GMAIL_REQUEST_ITEM] : [], items, resource, tool: op.tool });
       return { decision, account };
     });
   }
@@ -1009,9 +1018,7 @@ export class GmailFlow {
     const record = (work: () => GmailResponse) => frame.call.result(work, () => ({ ...EMPTY(), message: WRITE_UNRECORDED_MESSAGE }));
     if ("error" in sent) {
       // Only proof that Gmail made no change gives the approval back.
-      if (frame.call.write!.outcome !== "failed_before_send") {
-        return record(() => this.finish(frame, WRITE_UNKNOWN_NOTE, this.unknownMessage(op.tool)));
-      }
+      if (frame.call.write!.outcome !== "failed_before_send") return record(() => this.finish(frame, WRITE_UNKNOWN_NOTE, this.unknownMessage(op.tool)));
       let refusal: Refusal;
       try { refusal = this.sourceRefusal(sent.error); } catch { refusal = new Refusal("not_available", "operation_failed", null); }
       frame.retry = refusal.retry;
@@ -1128,7 +1135,6 @@ export class GmailFlow {
         if (frame.answer) { if (frame.answerChanged) item.approval = frame.answer; else item.ignored_answer = frame.answer; }
         frame.entry.items.push(item);
       }
-      if (op && step && !isCleared(op)) this.recordDraft(op, step, result);
       const pending = request && op ? this.pendingInfo(request, frame.retry) : null;
       const status: Status = result || request?.items[0]?.state === "pending" ? "ok" : "not_available";
       if (!result && outcome !== "pending") frame.entry.note = outcome;
@@ -1145,17 +1151,6 @@ export class GmailFlow {
         thread_id: result?.threadId ?? null, label_ids: result?.labelIds ?? null, written: !!result, pending,
         message: message ?? (outcome === "already_delivered" ? "This request was already used. Submit a new request." : null) };
     });
-  }
-  /** Only a confirmed result changes what Warden knows about a draft. A save with an unknown result stays unresolved. */
-  private recordDraft({ call, account, scope }: GmailOperation, step: { commandId: string; outcome?: WriteOutcome }, result: Result | undefined): void {
-    const { drafts } = this.deps;
-    if (call.kind === "create_draft" && step.outcome === "failed_before_send") drafts.failed(step.commandId);
-    if (!result) return;
-    const { draftId, messageId, threadId } = result;
-    if (call.kind === "create_draft") drafts.created(step.commandId, { account: account.id, draftId: draftId!, messageId, threadId, origins: scope.origins });
-    else if (call.kind === "update_draft") drafts.updated({ account: account.id, draftId: call.draftId, messageId, threadId });
-    else if (call.kind === "delete_draft") drafts.ended(account.id, call.draftId, "deleted");
-    else if (call.kind === "send_draft") drafts.ended(account.id, call.draftId, "sent");
   }
   private pendingInfo(request: PendingRequest, retry = "Call check_request to retry this approved request."): PendingInfo | null {
     const state = request.items[0]?.state;

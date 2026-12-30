@@ -2,14 +2,15 @@ import { z } from "zod";
 import type { UpstreamMcp } from "../../upstream/mcp.js";
 import { UpstreamToolNotFoundError } from "../../upstream/mcp.js";
 import { SourceUnavailableError } from "../types.js";
-import { participantFields, type GmailAdapter, type MessageBody, type MessageMeta, type ThreadMeta } from "./adapter.js";
+import type { DraftOriginSource } from "./draft-origins.js";
+import { bccField, participantFields, type GmailAdapter, type MessageBody, type MessageMeta, type ThreadMeta } from "./adapter.js";
 
 /** The only Gmail MCP tools Warden calls. All are read-only. */
 export const GMAIL_ALLOWLIST = ["search_threads", "get_thread", "get_message", "list_labels", "list_drafts", "get_draft"] as const;
 
 const messageSchema = z.object({
   id: z.string().min(1), messageId: z.string().min(1).optional(), threadId: z.string().min(1).optional(), sender: z.string().optional(),
-  toRecipients: z.array(z.string()).optional(), ccRecipients: z.array(z.string()).optional(),
+  toRecipients: z.array(z.string()).optional(), ccRecipients: z.array(z.string()).optional(), bccRecipients: z.array(z.string()).optional(),
   date: z.string().optional(), labelIds: z.array(z.string()).optional(), subject: z.string().optional(),
   plaintextBody: z.string().optional(), htmlBody: z.string().optional(),
   attachments: z.array(z.object({ filename: z.string().optional(), mimeType: z.string().optional() })).optional(),
@@ -21,18 +22,33 @@ function parse<T>(schema: z.ZodType<T>, value: unknown): T {
   if (!result.success) throw new SourceUnavailableError("Gmail MCP returned an invalid response.");
   return result.data;
 }
-/** `thread`: the thread that Gmail listed the message in. */
-function toMeta(m: McpMessage, thread: string | null): MessageMeta {
+function toMeta(m: McpMessage): MessageMeta {
   const at = new Date(m.date ?? 0);
   if (!Number.isFinite(at.getTime())) throw new SourceUnavailableError("Gmail MCP returned an invalid date.");
-  return { id: m.id, threadId: m.threadId ?? m.id, ...(m.threadId === undefined ? { inThread: thread } : {}),
+  return { id: m.id, threadId: m.threadId ?? m.id,
     ...participantFields(m.sender ?? "", m.toRecipients ?? [], m.ccRecipients ?? []),
     at: at.toISOString(), labelIds: m.labelIds ?? [] };
 }
 function draftMeta(d: McpMessage): MessageMeta {
-  const meta = toMeta({ ...d, id: `d-${d.id}` }, null);
-  return { ...meta, labelIds: [...new Set([...meta.labelIds, "DRAFT"])] };
+  const meta = toMeta({ ...d, id: `d-${d.id}` });
+  const bcc = bccField(d.bccRecipients ?? []);
+  return { ...meta, labelIds: [...new Set([...meta.labelIds, "DRAFT"])], ...(bcc !== undefined ? { bcc } : {}), ...(d.messageId ? { draftMessageId: d.messageId } : {}) };
 }
+const addressesOf = (m: MessageMeta): string => JSON.stringify([m.from ? [m.from] : [], m.to, m.cc].map((list) => list.map((a) => a.address).sort()));
+/**
+ * The check of the original email on the MCP path. Google's tools give no reply headers in a metadata view, get_thread leaves drafts
+ * out, and no tool searches for a Message-ID. So each step reads the Gmail API, with the read-only token that also reads attachments.
+ * Google does not say that both paths have the same draft IDs. So the draft of the API must be the draft of the MCP answer: the same
+ * message ID, or the same people when the MCP answer has no message ID. Without this proof, Warden holds the draft back.
+ */
+export const mcpOrigins = (api: DraftOriginSource): DraftOriginSource => ({
+  ...api,
+  headers: async (draft, spend) => {
+    const found = await api.headers(draft, spend);
+    if (!found || !draft.id.startsWith("d-")) return found;
+    return (draft.draftMessageId !== undefined ? found.id === draft.draftMessageId : addressesOf(found) === addressesOf(draft)) ? found : null;
+  },
+});
 const cursorSchema = z.object({ t: z.string().nullable(), d: z.string().nullable() });
 
 /** both lists share a bounded page, because search_threads excludes drafts. */
@@ -71,7 +87,7 @@ export class GmailMcpAdapter implements GmailAdapter {
         view: "THREAD_VIEW_METADATA_ONLY", ...(cursor.t ? { pageToken: cursor.t } : {}) });
       const r = parse(z.object({ threads: z.array(threadSchema).optional(), nextPageToken: z.string().optional() }), response);
       if ((r.threads?.length ?? 0) > pageSize) throw new SourceUnavailableError("Gmail exceeded the requested page size.");
-      threads.push(...(r.threads ?? []).map((t) => ({ id: t.id, messages: (t.messages ?? []).map((m) => toMeta(m, t.id)) })));
+      threads.push(...(r.threads ?? []).map((t) => ({ id: t.id, messages: (t.messages ?? []).map(toMeta) })));
       cursor.t = r.nextPageToken || null;
     }
     const remaining = size - threads.length;
@@ -100,7 +116,7 @@ export class GmailMcpAdapter implements GmailAdapter {
     const response = await this.call("get_thread", { threadId: id, messageFormat: "METADATA_ONLY" }, true);
     if (response === null) return null;
     const r = parse(threadSchema, response);
-    return { id: r.id, messages: (r.messages ?? []).map((m) => toMeta(m, r.id)) };
+    return { id: r.id, messages: (r.messages ?? []).map(toMeta) };
   }
 
   async threadOf(messageId: string): Promise<string | null> {

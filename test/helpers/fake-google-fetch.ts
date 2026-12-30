@@ -51,6 +51,8 @@ const b64url = (text: string) => Buffer.from(text, "utf8").toString("base64url")
 export interface FakePart { partId?: string; filename: string; attachmentId: string; text: string; size?: number | null; contentId?: string }
 export interface FakeMail {
   labelIds?: string[];
+  /** The Bcc header, as a draft can have it. */
+  bcc?: string;
   from: string; to: string[]; cc: string[];
   /** The attachment parts as Google gives them now. A test can change or remove them between delivery and fetch. */
   parts: FakePart[];
@@ -92,6 +94,7 @@ export function fakeGoogle(c: Canaries = canaries(), o: { duplicate?: boolean; m
     parts, gone: false, otherId: false, internalDate: "1797242400000" };
   const during: FakeGoogle["during"] = {};
   const headers = () => [
+    ...(mail.bcc === undefined ? [] : [{ name: "Bcc", value: mail.bcc }]),
     { name: "From", value: mail.from },
     { name: "To", value: mail.to.join(", ") },
     ...(mail.cc.length ? [{ name: "Cc", value: mail.cc.join(", ") }] : []),

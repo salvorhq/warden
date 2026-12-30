@@ -33,6 +33,8 @@ const DOT_ATOM = `${ATOM}(?:\\.${ATOM})*`;
 const MESSAGE_ID = new RegExp(`^<(?:${DOT_ATOM}|"[!#-;=?A-Z^-~\\[\\]]+")@(?:${DOT_ATOM}|\\[[!-;=?A-Z^-~]+\\])>$`);
 const MAX_MESSAGE_ID = 502;
 const isMessageId = (value: string): boolean => value.length <= MAX_MESSAGE_ID && MESSAGE_ID.test(value);
+/** Every valid message ID in a header, also next to text that RFC 5322 does not permit. For a lookup only, never for a header that goes out. */
+export const messageIds = (header: string): string[] => (header.match(/<[^<>]*>/g) ?? []).filter(isMessageId);
 const CONTROL = /\p{Cc}/u;
 /** The approval must show the exact text that goes out. So Warden refuses each character that is not in the allowlist. */
 function readable(label: string, value: string, where: "line" | "subject" | "text"): void {

@@ -1,0 +1,152 @@
+import { afterEach, describe, expect, it } from "vitest";
+import { EmailAccountStore } from "../src/messages/email/accounts.js";
+import { EmailFlow } from "../src/messages/email/flow.js";
+import { GmailApiAdapter } from "../src/messages/email/gmail-api.js";
+import { GMAIL_ALLOWLIST, GmailMcpAdapter } from "../src/messages/email/gmail-mcp.js";
+import { EmailPolicy } from "../src/messages/email/policy.js";
+import { EmailSource } from "../src/messages/email/source.js";
+import { LabelStore } from "../src/messages/labels.js";
+import { MESSAGE_QUERY_ITEM } from "../src/messages/types.js";
+import { AgentStore } from "../src/agents.js";
+import { SqliteAuditLog } from "../src/audit.js";
+import { PendingStore } from "../src/pending.js";
+import { RuleStore } from "../src/rules.js";
+import { UpstreamMcp } from "../src/upstream/mcp.js";
+import { FakeApprover, lifecycleFor, StubResolver, tempDb, testConfig } from "./helpers.js";
+import { startFakeGmail } from "./helpers/fake-gmail.js";
+import type { FixtureMessage } from "./fixtures/mailbox.js";
+
+/** HAR-130 on the Gmail MCP path: MCP finds the drafts, and the Gmail API gives the headers and the original email. */
+const NEW = "new@third.example";
+const BANK = "teller@bank.example";
+const NOTE = "Some drafts were not checked. Narrow the search.";
+const P = { purpose: "Review the fictional budget" };
+let fake: Awaited<ReturnType<typeof startFakeGmail>>;
+afterEach(async () => { await fake?.close(); });
+
+const message = (id: string, over: Partial<FixtureMessage>): FixtureMessage => ({ account: "salvor", id, threadId: `t-${id}`, from: BANK, to: ["alex@salvor.example"], cc: [],
+  date: "2026-10-13T08:00:00Z", subject: `Email ${id}`, text: "Words", labels: ["INBOX"], headers: { "Message-ID": `<${id}@bank.example>` }, ...over });
+const draft = (over: Partial<FixtureMessage> = {}) => message("fwd", { from: "alex@salvor.example", to: [NEW], subject: "Draft", labels: ["DRAFT"], date: "2026-10-13T09:00:00Z", headers: { References: "<bank@bank.example>" }, ...over });
+const plain = message("plain", { from: NEW, subject: "Plain" });
+const mailbox = (...drafts: FixtureMessage[]) => [message("bank", {}), plain, ...(drafts.length ? drafts : [draft()])];
+
+async function setup(opts: Parameters<typeof startFakeGmail>[0] & { noApi?: boolean } = {}) {
+  fake = await startFakeGmail({ mailbox: mailbox(), ...opts });
+  const db = tempDb(); const config = testConfig(); const rules = new RuleStore(db);
+  const accounts = new EmailAccountStore(db); accounts.add("salvor", "alex@salvor.example", "mcp"); accounts.setStatus("salvor", "ok");
+  const auth = { bearer: async () => fake.tokenFor("salvor"), refresh: async () => {} };
+  const source = new EmailSource({ accounts, ensureReady: async () => {}, ownerAliases: () => [], config: config.email,
+    adapterFor: () => new GmailMcpAdapter(new UpstreamMcp({ url: fake.mcpUrl, allowlist: GMAIL_ALLOWLIST, ...auth }), async () => {}),
+    ...(opts.noApi ? {} : { attachmentAdapterFor: () => new GmailApiAdapter({ base: fake.restBase, ...auth }) }) });
+  const now = () => new Date("2026-10-14T00:00:00Z");
+  const audit = new SqliteAuditLog(db);
+  const flow = new EmailFlow({ source, policy: new EmailPolicy(rules, new LabelStore(db), 0.7), config, now, lifecycle: lifecycleFor(db, { pending: new PendingStore(db, now), audit, resolver: new StubResolver({}), now }) });
+  const agent = new AgentStore(db).add("claude-code").agent;
+  const ctx = (approve = false) => ({ agent, approver: approve ? new FakeApprover("elicitation", () => ({ kind: "answered", answers: { [MESSAGE_QUERY_ITEM]: "allow_once" } })) : new FakeApprover("elicitation") });
+  const rule = (resource: string, decision: "allow" | "ask" | "deny") => rules.setOwnerRule("claude-code", resource, decision);
+  rule(`email://addr/${NEW}`, "allow");
+  const read = (approve = false, input: { chat?: string; around?: string } = {}) => {
+    if (approve) rule(`email://addr/${NEW}`, "ask");
+    return flow.read(ctx(approve), { chat: NEW, ...input, ...P });
+  };
+  return { accounts, flow, ctx, rule, read, audit };
+}
+const subjects = (r: { chats: Array<{ messages: Array<{ subject?: string }> }> }) => r.chats.flatMap((c) => c.messages).map((m) => m.subject).sort();
+const usable = (s: Awaited<ReturnType<typeof setup>>) => expect(s.accounts.get("salvor")!.status).toBe("ok");
+
+describe("a draft on the Gmail MCP path", () => {
+  it("the rules for the original count: the draft IDs of both paths are the same", async () => {
+    const s = await setup();
+    expect(subjects(await s.read())).toEqual(["Plain"]);
+    s.rule("email://domain/bank.example", "allow");
+    expect(subjects(await s.read())).toEqual(["Draft", "Plain"]);
+    s.rule("email://domain/bank.example", "ask");
+    expect(subjects(await s.read())).toEqual(["Plain"]);
+    expect(subjects(await s.read(true))).toEqual(["Draft", "Plain"]);
+    s.rule("email://domain/bank.example", "deny");
+    expect(subjects(await s.read(true))).toEqual(["Plain"]);
+  });
+
+  it("without a message ID in the MCP answer, the same people prove that it is the same draft", async () => {
+    const s = await setup({ omitDraftMessageId: true });
+    s.rule("email://domain/bank.example", "allow");
+    expect(subjects(await s.read())).toEqual(["Draft", "Plain"]);
+  });
+
+  it.each([["missing", false], ["other", false], ["other", true]] as const)("another draft ID in the Gmail API (%s, no message ID: %s) holds the draft back, and the account stays usable", async (apiDrafts, omitDraftMessageId) => {
+    const s = await setup({ apiDrafts, omitDraftMessageId });
+    s.rule("email://domain/bank.example", "allow");
+    for (const approve of [false, true]) {
+      const r = await s.read(approve);
+      expect(r).toMatchObject({ status: "ok", message: NOTE, pending: null });
+      expect(subjects(r)).toEqual(["Plain"]);
+      usable(s);
+    }
+  });
+
+  it.each([/^\/drafts\/dr-fwd$/, /^\/messages$/, /^\/messages\/bank$/])("a refusal of the Gmail API for %s holds only the draft back, and the account stays usable", async (path) => {
+    const s = await setup();
+    s.rule("email://domain/bank.example", "allow");
+    fake.api.refuse = { path, status: 403, reason: "forbidden" };
+    for (const approve of [false, true]) {
+      const r = await s.read(approve);
+      expect(r).toMatchObject({ status: "ok", message: NOTE, pending: null });
+      expect(subjects(r)).toEqual(["Plain"]);
+      usable(s);
+    }
+  });
+
+  it.each(["rateLimitExceeded", "userRateLimitExceeded"])("a 403 with %s keeps the approval, and the account stays usable", async (reason) => {
+    const s = await setup();
+    fake.api.refuse = { path: /^\/drafts\/dr-fwd$/, status: 403, reason };
+    const failed = await s.read(true);
+    expect(failed).toMatchObject({ status: "not_available", chats: [], pending: { request_id: expect.any(String) } });
+    usable(s);
+    fake.api.refuse = null;
+    expect(subjects(await s.flow.resume(s.ctx(), failed.pending!.request_id))).toEqual(["Draft", "Plain"]);
+  });
+
+  it("without the lookups of the Gmail API, each draft stays back, and other email arrives", async () => {
+    const s = await setup({ noApi: true });
+    s.rule("email:salvor:*", "allow");
+    expect(await s.read()).toMatchObject({ status: "ok", message: NOTE });
+    expect(subjects(await s.read(true))).toEqual(["Plain"]);
+  });
+
+  it("a reply draft without reply headers: the Gmail API gives its thread", async () => {
+    const s = await setup({ mailbox: [message("bank", { threadId: "t-b" }), plain, draft({ threadId: "t-b", headers: {} })] });
+    expect(subjects(await s.read())).toEqual(["Plain"]);
+    s.rule("email://domain/bank.example", "allow");
+    expect(subjects(await s.read())).toEqual(["Draft", "Plain"]);
+    expect(fake.api.calls).toContain("/threads/t-b");
+  });
+
+  it.each([false, true])("Bcc counts for a rule, an address and a name (MCP leaves Bcc out: %s)", async (omitDraftBcc) => {
+    const s = await setup({ omitDraftBcc, mailbox: mailbox(draft({ to: [], headers: { Bcc: "Quiet Person <quiet@hidden.example>" } })) });
+    s.rule("email:salvor:*", "allow");
+    for (const chat of ["quiet@hidden.example", "@hidden.example", "Quiet Person"]) {
+      const r = await s.read(false, { chat });
+      expect(subjects(r), chat).toEqual(["Draft"]);
+      expect(r.chats[0]!.name).toBe("me");
+      expect(JSON.stringify(r)).not.toMatch(/quiet|bcc/i);
+    }
+    s.rule("email://addr/quiet@hidden.example", "deny");
+    expect(subjects(await s.read(false, { chat: "@hidden.example" }))).toEqual([]);
+    expect(subjects(await s.read(false, { chat: "alex@salvor.example" }))).not.toContain("Draft");
+  });
+
+  it("a draft that get_thread gives without labels is a draft when the Gmail API lists it", async () => {
+    const s = await setup({ threadDrafts: "unmarked", mailbox: [message("bank", { threadId: "t-b" }), message("mine", { from: NEW, subject: "Mine", threadId: "t-b" }), draft({ threadId: "t-b" })] });
+    const around = "email://salvor/msg/mine";
+    expect(subjects(await s.read(false, { around }))).toEqual(["Mine"]);
+    // The draft got the check of a draft: Warden read its headers in the Gmail API.
+    expect(fake.api.calls).toContain("/messages/fwd");
+  });
+
+  it("other email without labels stays visible when the Gmail API refuses the list of drafts", async () => {
+    const s = await setup({ mailbox: [message("bank", {}), { ...plain, labels: [] }] });
+    fake.api.refuse = { path: /^\/drafts$/, status: 403, reason: "forbidden" };
+    expect(subjects(await s.read())).toEqual(["Plain"]);
+    usable(s);
+  });
+});

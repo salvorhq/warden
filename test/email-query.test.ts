@@ -24,14 +24,14 @@ describe("buildGmailQuery", () => {
   it("adds selectors, sender, times and categories", () => {
     const r = buildGmailQuery({ ...base, selector: { kind: "addr", address: "marta@lawfirm.example" }, from: "me",
       since: "2026-10-12T00:00:00.000Z", until: "2026-10-13T00:00:00.000Z", categories: ["primary", "updates"] });
-    expect(r.q).toBe("in:anywhere {category:primary category:updates} {from:marta@lawfirm.example to:marta@lawfirm.example cc:marta@lawfirm.example} from:me after:1791763200 before:1791849600");
+    expect(r.q).toBe("in:anywhere {category:primary category:updates} {from:marta@lawfirm.example to:marta@lawfirm.example cc:marta@lawfirm.example bcc:marta@lawfirm.example} from:me after:1791763200 before:1791849600");
   });
 
   it("quotes names and adds a domain selector", () => {
     expect(buildGmailQuery({ ...base, selector: { kind: "name", name: 'Marta "M" Example' } }).q)
-      .toBe('in:anywhere {from:"Marta M Example" to:"Marta M Example" cc:"Marta M Example"}');
+      .toBe('in:anywhere {from:"Marta M Example" to:"Marta M Example" cc:"Marta M Example" bcc:"Marta M Example"}');
     expect(buildGmailQuery({ ...base, selector: { kind: "domain", domain: "lawfirm.example" } }).q)
-      .toBe("in:anywhere {from:lawfirm.example to:lawfirm.example cc:lawfirm.example}");
+      .toBe("in:anywhere {from:lawfirm.example to:lawfirm.example cc:lawfirm.example bcc:lawfirm.example}");
   });
 
   it("limits the inbox when asked and caps the negative filter", () => {

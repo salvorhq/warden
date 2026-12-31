@@ -56,16 +56,29 @@ const ENVELOPE = "warden_payload";
  * field still holds content. The order of the fields has no meaning: a host can store the JSON again, with a field of its own.
  */
 const DONE = "done";
+/** The connector of a row whose stored text is not valid JSON. No connector has this ID, so nobody can run the request, and the owner can only deny it. */
+const UNREADABLE = "unreadable";
+/** The stored fields. undefined: the text is not valid JSON. */
+function parseStored(json: string): Record<string, unknown> | null | undefined {
+  try { return JSON.parse(json) as Record<string, unknown> | null; } catch { return undefined; }
+}
 /** SQL: the rows that holdsContent accepts. */
-const HOLDS_CONTENT = `CASE WHEN json_valid(operation) THEN json_extract(operation, '$.${ENVELOPE}') = 1 AND json_type(operation, '$.${DONE}') IS NOT NULL END`;
+const HOLDS_CONTENT = `CASE WHEN json_valid(operation) THEN json_extract(operation, '$.${ENVELOPE}') = 1 AND json_type(operation, '$.${DONE}') IS NOT NULL ELSE operation <> '' END`;
 const marksContent = (value: Record<string, unknown> | null): boolean => value?.[ENVELOPE] === 1 && Object.hasOwn(value, DONE);
-const holdsContent = (json: string | null): boolean => json !== null && marksContent(JSON.parse(json) as Record<string, unknown> | null);
+/** Text that is not valid JSON counts as content: nobody can say what it holds. */
+const holdsContent = (json: string | null): boolean => {
+  if (!json) return false;
+  const value = parseStored(json);
+  return value === undefined || marksContent(value);
+};
 /** The caller is in the transaction that closes the request, so this error also takes the change of the state back. */
 const contentStays = () => new Error("Warden could not remove the content of a finished request.");
 
 function readPayload(json: string | null): PendingPayload | null {
   if (!json) return null;
-  const value = JSON.parse(json) as Record<string, unknown> | null;
+  const value = parseStored(json);
+  // Not null and not a row without a connector: a vault request or an old row would then take it.
+  if (value === undefined) return { connector: UNREADABLE, version: null, payload: null, temporary: true };
   if (value && typeof value === "object" && value[ENVELOPE] === 1 && typeof value.connector === "string") {
     return { connector: value.connector, version: typeof value.version === "number" ? value.version : null, payload: value.payload ?? null,
       ...(marksContent(value) ? { temporary: true as const } : {}),
@@ -98,7 +111,7 @@ const isCleared = (stored: PendingPayload | null): boolean => (stored?.payload a
 
 /** The counter sits next to the payload in the envelope, so the connector never sees it. */
 function readConnections(json: string | null): string | undefined {
-  const value = json ? JSON.parse(json) as Record<string, unknown> | null : null;
+  const value = json ? parseStored(json) : null;
   return value?.[ENVELOPE] === 1 && typeof value.connections === "string" ? value.connections : undefined;
 }
 
@@ -163,8 +176,10 @@ export class PendingStore {
     return this.db.transaction(() => {
       const row = statement(this.db, "SELECT operation, expires_at FROM pending_requests WHERE id = ?").get(id) as { operation: string | null; expires_at: string } | undefined;
       const stored = readPayload(row?.operation ?? null);
-      if (!row || !stored || isCleared(stored)) return false;
+      if (!row || !stored) return false;
+      // The mark comes first: a payload that says it is cleared can still have content next to it.
       const held = holdsContent(row.operation);
+      if (!held && isCleared(stored)) return false;
       const found = held ? undefined : this.clearRuleOf(stored);
       if (!held && !found) return false;
       const states = (statement(this.db, "SELECT state FROM pending_items WHERE request_id = ?").all(id) as Array<{ state: ItemState }>).map((item) => item.state);
@@ -370,15 +385,18 @@ export class PendingStore {
     }).immediate();
   }
 
-  /** Replaces the content of a request with its metadata (PayloadCodec.finished), whatever its state. The items and the write commands do not change. It throws when the content is still there after it. */
+  /** Replaces the content of a request with its metadata (PayloadCodec.finished), whatever its state. The items and the write commands do not change. It throws when the row does not hold exactly the finished payload after it. */
   private clearContent(id: string): boolean {
     const read = () => (statement(this.db, "SELECT operation FROM pending_requests WHERE id = ?").get(id) as { operation: string | null } | undefined)?.operation ?? null;
     const operation = read();
     if (!holdsContent(operation)) return false;
-    const { [DONE]: done, ...envelope } = JSON.parse(operation!) as Record<string, unknown>;
+    const value = parseStored(operation!);
+    const { [DONE]: done, ...envelope } = value ?? {};
+    // Nothing of a text that is not valid JSON stays.
+    const finished = value ? JSON.stringify({ ...envelope, payload: done }) : envelopeOf({ connector: UNREADABLE, version: null, payload: null });
     // The agent writes the purpose and the task ID, so they can repeat the content and go with it.
-    const { changes } = statement(this.db, "UPDATE pending_requests SET operation = ?, purpose = '', task_id = NULL WHERE id = ?").run(JSON.stringify({ ...envelope, payload: done }), id);
-    if (changes !== 1 || holdsContent(read())) throw contentStays();
+    const { changes } = statement(this.db, "UPDATE pending_requests SET operation = ?, purpose = '', task_id = NULL WHERE id = ?").run(finished, id);
+    if (changes !== 1 || read() !== finished) throw contentStays();
     return true;
   }
 

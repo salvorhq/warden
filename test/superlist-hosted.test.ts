@@ -526,6 +526,79 @@ describe("Superlist list names and the stored JSON of the host", () => {
     expectGone(h, id, end);
   });
 
+  it.each(ENDS)("%s rolls back when the database puts the old payload back, and the next sweep removes it", async (end) => {
+    const h = make();
+    const id = await open(h, end);
+    const [before, stored, entries] = [h.state(id), operation(h, id), h.audit().length];
+    // Only the payload comes back. The mark of the temporary content stays away, so the mark alone does not show the failure.
+    h.db.exec(`CREATE TRIGGER payload_restored AFTER UPDATE OF operation ON pending_requests WHEN json_type(NEW.operation, '$.done') IS NULL
+      BEGIN UPDATE pending_requests SET operation = json_set(NEW.operation, '$.payload', json_extract(OLD.operation, '$.payload')) WHERE id = NEW.id; END`);
+    if (end === "delivery") expect(await finish(h, id, end)).toMatchObject({ status: "upstream_error", superlist: null });
+    else {
+      await expect(finish(h, id, end)).rejects.toThrow("could not remove the content");
+      expect(h.audit()).toHaveLength(entries);
+    }
+    const expectOpen = () => {
+      expect(h.app.pending.peek(id)).toMatchObject({ purpose: PURPOSE, items: [{ state: before }] });
+      expect(operation(h, id)).toBe(stored);
+      expect(JSON.stringify(h.audit())).not.toContain("Acme launch");
+      expect(JSON.stringify(h.audit())).not.toContain(PURPOSE);
+    };
+    expectOpen();
+    clock = START + 1000 * 3_600_000;
+    expect(() => h.app.pending.sweep()).toThrow("could not remove the content");
+    expectOpen();
+    h.db.exec("DROP TRIGGER payload_restored");
+    h.app.pending.sweep();
+    expectGone(h, id, "expiry");
+  });
+
+  it.each(ENDS)("%s removes the content of a request that says it is cleared already", async (end) => {
+    const h = make();
+    const id = await open(h, end);
+    h.db.prepare("UPDATE pending_requests SET operation = json_set(operation, '$.payload.cleared', json('true')) WHERE id = ?").run(id);
+    expect(h.app.pending.peek(id)!.payload).toMatchObject({ temporary: true, payload: { cleared: true } });
+    await finish(h, id, end);
+    expectGone(h, id, end);
+  });
+
+  describe("stored JSON that is not valid", () => {
+    const broken = async () => {
+      const h = make();
+      const id = await h.ask(read);
+      h.db.prepare("UPDATE pending_requests SET operation = substr(operation, 1, length(operation) - 1) WHERE id = ?").run(id);
+      expect(operation(h, id)).toContain("Acme launch");
+      return { h, id };
+    };
+
+    it.each(["sweep", "read"] as const)("the expiry stays and the content goes: %s", async (how) => {
+      const { h, id } = await broken();
+      // One damaged row must not stop the sweep for the others.
+      const other = how === "sweep" ? await h.ask({ tool: "superlist_get_list", list_uuid: HOME }) : undefined;
+      clock += 1000 * 3_600_000;
+      if (how === "sweep") h.app.pending.sweep(); else h.app.pending.get(id);
+      expectGone(h, id, "expiry");
+      expect(h.audit().filter((entry) => entry.request_id === id && entry.status === "expired")).toMatchObject([{ purpose: null, task_id: null }]);
+      if (other) expect(h.app.pending.peek(other)!.items[0]!.state).toBe("expired");
+      // It names no connector, and it is no vault request, which has no payload.
+      expect(h.app.pending.peek(id)!.payload).toEqual({ connector: "unreadable", version: null, payload: null });
+      const stored = operation(h, id);
+      h.app.pending.sweep();
+      expect(operation(h, id)).toBe(stored);
+    });
+
+    it("before the expiry, a sweep changes nothing, and the owner can only deny the request", async () => {
+      const { h, id } = await broken();
+      const stored = operation(h, id);
+      h.app.pending.sweep();
+      expect(operation(h, id)).toBe(stored);
+      expect(h.app.owner.show(id)).toMatchObject({ unreadable: true });
+      expect(() => h.app.owner.decide(id, "allow_once")).toThrow("can only deny");
+      h.app.owner.decide(id, "deny");
+      expectGone(h, id, "deny");
+    });
+  });
+
   it("one request that cannot be cleared does not keep the content of the others", async () => {
     const h = make();
     const [stuck, other] = [await h.ask(read), await h.ask({ tool: "superlist_get_list", list_uuid: HOME })];

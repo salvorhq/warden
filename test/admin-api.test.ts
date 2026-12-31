@@ -1,12 +1,14 @@
 import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { buildApp } from "../src/app.js";
 import { AuditChainMonitor } from "../src/application/audit-chain.js";
 import { OwnerDecisionError } from "../src/application/lifecycle.js";
 import { hostedWording, selfHostedWording } from "../src/approvals/wording.js";
 import type { AuditEntry } from "../src/audit.js";
+import type { CheckResult } from "../src/messages/types.js";
+import { WhatsAppSource, type ReaderTransport } from "../src/messages/whatsapp.js";
 import { SettingRefusedError } from "../src/ports/admin.js";
 import { noApprovalNotifier, webApprovalNotifier } from "../src/ports/approval-notify.js";
 import { LocalConfigProvider, type ConfigProvider } from "../src/ports/config.js";
@@ -27,10 +29,10 @@ const noSettings: ConfigProvider = {
 const entries = (app: { audit: { tail(n: number): Array<{ entry: AuditEntry }> } }) => app.audit.tail(1000).map((row) => row.entry);
 
 describe("the local AdminApi", () => {
-  it("has the eight command groups, and each command is async", async () => {
+  it("has the command groups, and each command is async", async () => {
     const app = makeApp();
     const { admin, close } = localAdmin(app, { settings: noSettings, webTokenPath: join(dir, "web-token") });
-    expect(Object.keys(admin).sort()).toEqual(["agents", "approvals", "audit", "connections", "rules", "trust", "vault", "webToken"]);
+    expect(Object.keys(admin).sort()).toEqual(["agents", "approvals", "audit", "beeper", "connections", "rules", "trust", "vault", "webToken"]);
     expect(admin.agents.list()).toBeInstanceOf(Promise);
     expect(await admin.agents.list()).toEqual([]);
     close();
@@ -133,6 +135,92 @@ describe("the local AdminApi", () => {
     expect((await admin.webToken.ensure())).toEqual({ token: first.token, created: false });
     expect(await admin.webToken.rotate()).not.toBe(first.token);
     close();
+  });
+});
+
+describe("WhatsApp status on local owner pages", () => {
+  const ready: CheckResult = { ok: true, chats: 831, textMessages: 1234, lastMessageAt: "2026-12-27T12:00:00Z" };
+  const failed: CheckResult = { ok: false, cause: "schema", detail: "Unknown schema." };
+  const delayed = (ms: number, result: CheckResult) => () => new Promise<CheckResult>((resolve) => setTimeout(() => resolve(result), ms));
+
+  function start(transport: ReaderTransport, options: { warmWhatsApp?: boolean } = { warmWhatsApp: true }) {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const app = makeApp({}, undefined, { messageSource: new WhatsAppSource(transport) });
+    const local = localAdmin(app, { settings: noSettings, ...options });
+    onTestFinished(() => { local.close(); app.close(); vi.useRealTimers(); });
+    return { status: local.admin.connections.status, close: local.close };
+  }
+
+  it("uses the startup result at 750 ms and saves the late answer for the next slow check", async () => {
+    const transport = vi.fn<ReaderTransport>().mockResolvedValueOnce(ready)
+      .mockImplementationOnce(delayed(5000, failed)).mockImplementationOnce(delayed(5000, ready));
+    const { status } = start(transport);
+    expect(transport).toHaveBeenCalledExactlyOnceWith("check", {});
+    await vi.advanceTimersByTimeAsync(0);
+
+    const answer = vi.fn();
+    const page = status().then(({ whatsapp }) => answer(whatsapp));
+    await vi.advanceTimersByTimeAsync(749);
+    expect(answer).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(answer).toHaveBeenCalledExactlyOnceWith(ready);
+    await page;
+    expect((await status()).whatsapp).toEqual(ready);
+    expect(transport).toHaveBeenCalledTimes(2);
+
+    await vi.advanceTimersByTimeAsync(4250);
+    const next = status();
+    await vi.advanceTimersByTimeAsync(750);
+    expect((await next).whatsapp).toEqual(failed);
+    expect(transport).toHaveBeenCalledTimes(3);
+  });
+
+  it("returns all fields of a fast answer, including a failure", async () => {
+    const transport = vi.fn<ReaderTransport>().mockResolvedValueOnce(failed)
+      .mockImplementationOnce(delayed(300, ready)).mockResolvedValueOnce(failed);
+    const { status } = start(transport);
+    await vi.advanceTimersByTimeAsync(0);
+    const page = status();
+    await vi.advanceTimersByTimeAsync(300);
+    expect((await page).whatsapp).toEqual(ready);
+    expect((await status()).whatsapp).toEqual(failed);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("shares one reader check across concurrent pages", async () => {
+    const transport = vi.fn<ReaderTransport>().mockResolvedValueOnce(failed).mockImplementation(delayed(300, ready));
+    const { status } = start(transport);
+    await vi.advanceTimersByTimeAsync(0);
+    const pages = Promise.all([status(), status()]);
+    await vi.advanceTimersByTimeAsync(300);
+    expect((await pages).map((page) => page.whatsapp)).toEqual([ready, ready]);
+    expect(transport).toHaveBeenCalledTimes(2);
+  });
+
+  it("waits for the slow startup check when no result exists", async () => {
+    const transport = vi.fn<ReaderTransport>(delayed(5000, ready));
+    const { status } = start(transport);
+    const answer = vi.fn();
+    const page = status().then(({ whatsapp }) => answer(whatsapp));
+    await vi.advanceTimersByTimeAsync(4999);
+    expect(answer).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    await page;
+    expect(answer).toHaveBeenCalledExactlyOnceWith(ready);
+    expect(transport).toHaveBeenCalledTimes(1);
+  });
+
+  it("skips the startup check by default and clears the page timer on close", async () => {
+    const transport = vi.fn<ReaderTransport>().mockResolvedValueOnce(ready).mockImplementationOnce(delayed(5000, failed));
+    const { status, close } = start(transport, {});
+    expect(transport).not.toHaveBeenCalled();
+    await status();
+    const page = status();
+    expect(vi.getTimerCount()).toBe(2);
+    close();
+    expect(vi.getTimerCount()).toBe(1);
+    await vi.advanceTimersByTimeAsync(5000);
+    await page;
   });
 });
 

@@ -24,8 +24,8 @@ export const QUICKSTART: readonly (readonly [string, string])[] = [
 export const HELP_GROUPS: [heading: string, entries: HelpEntry[]][] = [
   ["Setup and help", [
     ["--version", "Show the Warden version"],
-    ["connect", "Choose an integration in a terminal", "[google|granola|notion|superlist|whatsapp] [args...]"],
-    ["doctor", "Check sources. --fix shows steps only", "[service|google|granola|notion|superlist|whatsapp]", "[--fix]", "[--json]"],
+    ["connect", "Choose an integration in a terminal", "[google|granola|notion|superlist|beeper|whatsapp] [args...]"],
+    ["doctor", "Check sources. --fix shows steps only", "[service|google|granola|notion|superlist|beeper|whatsapp]", "[--fix]", "[--json]"],
     ["help", "Show this text"],
     ["setup", "Step by step. --help lists every flag", "[--interactive]", "[--defaults]", "[--home <dir>]", "[--skip <step>]..."],
     ["setup --name <name>", "From flags. Asks only for a missing key", "[--alias <alias>]...", "[--no-tailscale]", "[--port 7410]",
@@ -42,7 +42,12 @@ export const HELP_GROUPS: [heading: string, entries: HelpEntry[]][] = [
     ["google reconsent", "Sign in again and add missing scopes", "[<id>]", "[--paste]"],
     ["google setup", "Check the Google sign-in setup", "[--host <dns-name>]", "[--write-config]"],
   ]],
-  ["Granola, Notion, Superlist and WhatsApp", [
+  ["Beeper, Granola, Notion, Superlist and WhatsApp", [
+    ["beeper accounts", "Choose the accounts that agents can use", "[<id>...]", "[--none]"],
+    ["beeper connect", "Connect to Beeper. It asks for the token", "[--url <address>]"],
+    ["beeper disconnect", "Delete the token and the Allow rules"],
+    ["beeper resolve <command-id>", "Close a send with no known result", "<--sent | --not-sent>"],
+    ["beeper status", "Show the connection and open sends", "[--json]"],
     ["granola check", "Compare tools with the pinned list", "[--accept]"],
     ["granola connect", "Sign in to Granola (read-only notes)", "[--paste]"],
     ["granola disconnect", "Delete the sign-in and its allow rules"],
@@ -56,12 +61,16 @@ export const HELP_GROUPS: [heading: string, entries: HelpEntry[]][] = [
     ["whatsapp enable", "Set up the reader on macOS"],
   ]],
   ["Hosted Warden bridge", [
+    ["bridge beeper accounts", "Choose the accounts that agents can read", "[<id>... | --none]"],
+    ["bridge beeper chats", "Show the chat IDs for the local limits", "[<words>]"],
+    ["bridge beeper connect", "Connect to Beeper. It asks for the token", "[--url <origin>]"],
+    ["bridge beeper disconnect", "Remove the Beeper token from this Mac"],
     ["bridge disconnect", "Revoke Mac, remove its token and service", "[--local-only (does not revoke)]"],
     ["bridge pair", "Pair this Mac and start its service", "[--url <origin>]", "[--label <name>]"],
     ["bridge pause", "Stop all bridge access to this Mac"],
     ["bridge resume", "Let the bridge connect again"],
     ["bridge start", "Run the bridge in this terminal"],
-    ["bridge status", "Show the pair, reader and connection", "[--json]"],
+    ["bridge status", "Show the pair, sources and connection", "[--json]"],
   ]],
   ["Agents and tokens", [
     ["agent add", "Set up an agent in a terminal"],
@@ -70,6 +79,7 @@ export const HELP_GROUPS: [heading: string, entries: HelpEntry[]][] = [
     ["agent list", "Show agents without tokens"],
     ["agent remove <id>", "Revoke the agent token"],
     ["agent rename <old-id> <new-id>", "Keep the token, rules and requests"],
+    ["mcp stdio --url <address>", "Relay a stdio client to Warden", "(token in WARDEN_MCP_TOKEN)"],
     ["token rotate <agent-id|web|funnel>", "Replace a token. The old one stops"],
     ["token show <agent-id>", "Copy the saved token. --print prints it", "[--print]"],
     ["token show web", "Show the web access token"],

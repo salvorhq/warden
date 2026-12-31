@@ -17,12 +17,22 @@ const NEW_SYNTAX = `
   agent list | remove <id> | rename <old-id> <new-id>
   approve
   approval
-  connect [google|granola|notion|superlist|whatsapp] [args...]
+  connect [google|granola|notion|superlist|beeper|whatsapp] [args...]
   approval <allow|deny> <request-id> [--resource <uri>]
   approval list | show <request-id>
   audit tail [n] [--utc] [-f | --follow] [--json] | verify
+  beeper accounts [<id>...] [--none]
+  beeper connect [--url <address>]
+  beeper disconnect
+  beeper resolve <command-id> <--sent | --not-sent>
+  beeper status [--json]
+  bridge beeper accounts [<id>... | --none]
+  bridge beeper chats [<words>]
+  bridge beeper connect [--url <origin>]
+  bridge beeper disconnect
   bridge disconnect [--local-only] | pause | resume | start | status [--json]
   bridge pair [--url <origin>] [--label <name>]
+  mcp stdio --url <address>
   chat label <chat> <label> | unlabel <chat> <label>
   chat list [--recent] [--label <name>] [--archived]
   label list
@@ -45,7 +55,7 @@ const NEW_SYNTAX = `
   service restart [--no-reader]
   service serve | start | status | stop
   --version
-  doctor [service|google|granola|notion|superlist|whatsapp] [--fix] [--json]
+  doctor [service|google|granola|notion|superlist|beeper|whatsapp] [--fix] [--json]
   help
   setup --name <name> [--alias <alias>]... [--no-tailscale] [--port 7410] [--home <dir>] [--agent <id>] [--funnel-port 10000] [--no-service]
   setup [--interactive] [--defaults] [--home <dir>] [--skip <step>]...
@@ -156,7 +166,7 @@ describe("usage text", () => {
     for (const command of ["approve", "approval", "agent add", "connect"]) {
       expect(help.split("\n").find(line => line.startsWith("  " + command + "  "))).toContain("terminal");
     }
-    expect(help).toContain("[google|granola|notion|superlist|whatsapp] [args...]");
+    expect(help).toContain("[google|granola|notion|superlist|beeper|whatsapp] [args...]");
   });
 
   it("names every command, flag and argument of the new grammar", async () => {
@@ -178,8 +188,8 @@ describe("usage text", () => {
   });
 
   it("puts every command under a noun, except the top-level commands", async () => {
-    const nouns = new Set(["agent", "approval", "audit", "bridge", "chat", "label", "data", "email", "feedback", "funnel", "google", "granola",
-      "notion", "rule", "service", "superlist", "token", "trust", "vault", "web", "whatsapp"]);
+    const nouns = new Set(["agent", "approval", "audit", "beeper", "bridge", "chat", "label", "data", "email", "feedback", "funnel", "google", "granola",
+      "mcp", "notion", "rule", "service", "superlist", "token", "trust", "vault", "web", "whatsapp"]);
     for (const line of NEW_SYNTAX.trim().split("\n")) {
       const [first, second] = line.trim().split(" ");
       if (line.trim() === "approval" || ["approve", "connect", "setup", "uninstall", "update", "doctor", "help", "--version"].includes(first!)) continue;

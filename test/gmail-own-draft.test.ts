@@ -141,6 +141,13 @@ describe("an allow rule and gmail_update_draft", () => {
     s.app.agents.add("claude-code", { approvalMode: "owner" });
     await asks(s, id);
   });
+  it("never covers a new agent with the ID of a removed agent, also when the clock stands still", async () => {
+    const s = world();
+    const id = await create(s);
+    s.app.agents.remove("claude-code");
+    s.app.agents.add("claude-code", { approvalMode: "owner" });
+    await asks(s, id);
+  });
   it("a deny and an ask rule keep their effect on an own draft", async () => {
     const s = world();
     const id = await create(s);

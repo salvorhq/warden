@@ -1,3 +1,4 @@
+import { GOOGLE_TOOLS } from "../helpers/google-tools.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { ElicitRequestSchema, type JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
@@ -94,7 +95,8 @@ describe("form experiments", () => {
   });
 
   it("sends progress before the form", async () => {
-    const { frames, call } = await fixture();
+    const { client, frames, call } = await fixture();
+    await client.listTools(); // As a real client does. Without it, the first call carries tools/list_changed.
     await call("progress", true);
     const methods = frames.filter(f => "method" in f).map(f => (f as { method: string }).method);
     expect(methods).toEqual(["ping", "notifications/progress", "elicitation/create"]);
@@ -148,7 +150,7 @@ describe("form experiments", () => {
 
   it("does not advertise expired experiments", async () => {
     const { client } = await fixture({ until: new Date(Date.now() - 1000).toISOString() });
-    expect((await client.listTools()).tools.map(t => t.name)).toEqual(["ask", "request_data", "check_request", "search_messages", "get_messages", "get_attachment", "message_digest", "gcal_list_calendars", "gcal_list_events", "gcal_get_event", "submit_feedback"]);
+    expect((await client.listTools()).tools.map(t => t.name).sort()).toEqual([...GOOGLE_TOOLS, "ask", "request_data", "check_request", "search_messages", "get_messages", "get_attachment", "message_digest", "submit_feedback"].sort());
   });
 
   it("rejects overlapping experiments and releases the slot after a timeout", async () => {

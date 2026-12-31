@@ -5,6 +5,7 @@ import { pathToFileURL } from "node:url";
 import { assertSchemaSupported, migrateSchema } from "./store/sqlite/migrations/index.js";
 export { MEMORY_TOOLS, MEMORY_KINDS, MEMORY_CAPTURE_METHODS } from "./store/sqlite/migrations/001-adopt-legacy.js";
 import { assertLiveDbAllowed, type LiveDbGuard } from "./live-db-guard.js";
+import { filePresent } from "./ports/secret-files.js";
 import type { SqlDatabase, SqlStatement } from "./ports/sql.js";
 
 // Compile-time checks: a better-sqlite3 Database and Statement keep the SqlDatabase port (src/ports/sql.ts).
@@ -62,13 +63,14 @@ export function openDb(path: string, guard?: LiveDbGuard, options: OpenOptions =
 /** Never create or migrate the database. Without a WAL, immutable mode avoids sidecar files.
  * An active or leftover WAL can contain committed changes. Use normal SQLite locks to read it.
  * SQLite may create or rebuild the -shm index even on a read-only connection.
+ * undefined: the file is confirmed absent. It throws when Warden cannot tell, such as for a folder without access.
  */
 export async function openDiagnosticDb(path: string, guard?: LiveDbGuard) {
   assertLiveDbAllowed(path, guard);
-  if (!existsSync(path)) return;
+  if (!filePresent(path)) return;
   const { DatabaseSync } = await import("node:sqlite");
   const uri = pathToFileURL(path);
-  if (!existsSync(path + "-wal")) uri.searchParams.set("immutable", "1");
+  if (!filePresent(path + "-wal")) uri.searchParams.set("immutable", "1");
   const db = new DatabaseSync(uri.href, { readOnly: true });
   try {
     db.exec("PRAGMA busy_timeout = 5000");

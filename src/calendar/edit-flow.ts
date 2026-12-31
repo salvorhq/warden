@@ -1,6 +1,6 @@
 import type { Call, CallOpening, Lifecycle } from "../application/lifecycle.js";
 import { EDIT_CARD, type Connector } from "../application/connector.js";
-import { approvalPath, approved, textWithin, type CallContext } from "../application/context.js";
+import { approved, changePath, textWithin, type CallContext } from "../application/context.js";
 import { assertWholeRequestItem, ownerBase, wholeRequestReview } from "../application/owner.js";
 import type { AuditArgs, AuditEntry, AuditItem } from "../audit.js";
 import type { Config } from "../config.js";
@@ -244,7 +244,8 @@ export class CalendarEditFlow {
     if (decision.kind === "allow") return this.execute(frame, false);
     // The event can change during the purpose check too. The owner gets no request for an event that is not the shown one.
     await this.reread(frame);
-    const request = frame.call.ask({ question: headline, items: [requestItem()], payload: op });
+    const request = frame.call.ask({ question: headline, items: [requestItem()], payload: op, reuse: true });
+    frame.op = frame.call.payloadOf<EditOperation>(request) ?? op;
     await this.prompt(frame, request);
     return this.complete(frame);
   }
@@ -260,7 +261,7 @@ export class CalendarEditFlow {
   }
   private async prompt(frame: Frame, request: PendingRequest): Promise<void> {
     // Chat approval lets an agent answer for itself, so a change never uses it.
-    const path = approvalPath(frame.ctx);
+    const path = changePath(frame.ctx);
     frame.entry.approval_path = path === "chat" ? "owner" : path; frame.entry.weak = false;
     if (request.items[0]?.state !== "pending") return;
     const result = await frame.call.prompt({ question: cardText(editCard(frame.op!)), purpose: request.purpose, items: [requestItem()], calendar: { create: false, edit: true } });
@@ -293,7 +294,7 @@ export class CalendarEditFlow {
     try {
       const decision = this.decide(op, frame.ctx.agent.id);
       if (decision.kind === "deny") throw new Stopped("denied", decision);
-      if (approvalPath(frame.ctx) === "elicitation") await this.reread(frame);
+      if (changePath(frame.ctx) === "elicitation") await this.reread(frame);
     } catch (error) { if (waits()) throw error; }
     frame.rechecks = false;
   }

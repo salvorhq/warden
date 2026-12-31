@@ -421,12 +421,20 @@ it("closes row actions on Escape or exit and restores focus on Escape", () => {
 
 it("uses the browser time zone and AM or PM for full dates and tooltips", () => {
   const date = new Date(2026, 6, 1, 15, 20);
-  const time = { getAttribute: () => date.toISOString(), hasAttribute: () => true, title: "", textContent: "" };
+  const time = { getAttribute: () => date.toISOString(), hasAttribute: (name: string) => name === "data-full", title: "", textContent: "" };
   const relative = { ...time, hasAttribute: () => false, textContent: "1h ago" };
   load({}, { "time[datetime]": [time, relative] });
   expect(time.textContent).toContain("3:20 PM");
   expect(relative.title).toBe(time.textContent);
   expect(relative.textContent).toBe("1h ago");
+});
+
+it.each([[59, 0, /3:20:59\sPM UTC/], [59, 250, /3:20:59\.250\sPM UTC/], [0, 0, /3:20:00\sPM UTC/]])("keeps the exact time of a search limit: %s s, %s ms", (seconds, ms, shown) => {
+  const date = new Date(2026, 6, 1, 15, 20, seconds, ms);
+  const time = { getAttribute: () => date.toISOString(), hasAttribute: (name: string) => name === "data-exact", title: "", textContent: "" };
+  load({}, { "time[datetime]": [time] });
+  expect(time.textContent).toMatch(shown);
+  expect(time.title).toBe(time.textContent);
 });
 
 describe("Salvor Toast", () => {

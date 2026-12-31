@@ -140,7 +140,8 @@ describe("transport and auth", () => {
   });
 
   it("lists approve_request for each agent, unless the owner turned chat approval off", async () => {
-    const names = async (agent: string) => (await (await connect(agent)).listTools()).tools.map((t) => t.name).sort();
+    // The Google write tools and Drive tools have their own test: google-tools-listed.test.ts.
+    const names = async (agent: string) => (await (await connect(agent)).listTools()).tools.map((t) => t.name).filter((n) => !/^(gdrive|gmail)_|^gcal_(create|update|delete|respond)_/.test(n)).sort();
     expect(await names("codex")).toEqual(["approve_request", "ask", "check_request", "gcal_get_event", "gcal_list_calendars", "gcal_list_events", "get_attachment", "get_messages", "message_digest", "request_data", "search_messages", "submit_feedback"]);
     expect(await names("off")).toEqual(["ask", "check_request", "gcal_get_event", "gcal_list_calendars", "gcal_list_events", "get_attachment", "get_messages", "message_digest", "request_data", "search_messages", "submit_feedback"]);
   });

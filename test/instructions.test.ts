@@ -41,6 +41,17 @@ describe("server instructions", () => {
     expect(write).toContain("Every new event needs the owner's approval");
   });
 
+  it("googleListed: names the Google tools for every account state, and says what a refused call returns", () => {
+    const text = buildInstructions(["vault"], { googleListed: true, calendarWrite: true, calendarEdit: true, driveEdit: true, gmailWrite: true });
+    // The covered data still follows the real state.
+    expect(text).not.toMatch(/that it covers:[^.]*Google/);
+    for (const tool of ["gcal_create_event", "gcal_update_event", "gdrive_create_file", "gdrive_trash_file", "gmail_send_message"]) expect(text).toContain(tool);
+    expect(text).toContain("Warden always lists its Google Calendar, Google Drive and Gmail change tools.");
+    expect(text).toContain("the call changes nothing and returns the reason and what the owner must do.");
+    expect(buildInstructions(["vault"], { googleListed: true })).toContain("Warden always lists its Google Calendar and Google Drive tools.");
+    expect(buildInstructions(["vault"])).not.toContain("always lists");
+  });
+
   it("gives the Warden-first, fallback and no-duplicate order", () => {
     const text = buildInstructions(["vault"]);
     expect(text).toMatch(/^Warden is the first place to look for the owner's private data/);

@@ -49,7 +49,7 @@ describe("a new draft without a rule", () => {
     expect(done).toMatchObject({ status: "ok", approval_path: "none", weak: false, request_id: null, write: { outcome: "succeeded" },
       args: { account: "work", written: true, draft_id: expect.any(String), stored_sha256: expect.any(String), content_sha256: expect.any(String) } });
     expect(done.items).toEqual([expect.objectContaining({ resource: "email:work:*", decision: "allow", rule_source: "default", outcome: "written",
-      rule: "rule: allow (no rule asks, and a new draft sends nothing); purpose fits (0.90)" })]);
+      rule: "rule: allow (default, a new draft needs no approval); purpose fits (0.90)" })]);
     expect(JSON.stringify(entries)).not.toContain("kim@");
     expect(s.app.audit.verify().ok).toBe(true);
   });
@@ -536,7 +536,7 @@ describe("the texts", () => {
       expect(access, String(hosted)).toContain(`A new draft needs no approval, unless an Ask rule for drafts covers it${hosted ? "" : " or the purpose does not fit"}.`);
       const page = rulesPage([], [], "csrf", now, undefined, undefined, undefined, undefined, undefined, hosted).html;
       expect(page).toContain("A change to your data still asks you, unless a custom rule allows that exact change.");
-      expect(page, String(hosted)).toContain(`A new Gmail draft needs no approval, unless a custom Ask rule with the action “Adding” covers it${hosted ? "" : " or the purpose does not fit"}. “Ask me” here does not ask before a new draft. A Deny rule still blocks it.`);
+      expect(page, String(hosted)).toContain(`A new ${hosted ? "Gmail draft" : "draft in Gmail or Beeper"} needs no approval, unless a custom Ask rule with the action “Adding” covers it${hosted ? "" : " or the purpose does not fit"}. “Ask me” here does not ask before a new draft. A Deny rule still blocks it.`);
     }
   });
 });

@@ -116,10 +116,10 @@ describe("the messages to an MCP client that shows forms", () => {
     expect(with_.text).toBe(without.text);
     expect(with_.s.audits().filter((e) => e.request_id).map((e) => e.approval_path)).not.toContain("elicitation");
   });
-  it.each(TOOLS)("%s on a file still asks in the form", async (tool) => {
+  it.each(TOOLS)("%s on a file opens no form either: the owner answers in Warden", async (tool) => {
     const { s, first, forms } = await talk(tool, CALLS[tool].file, false, "allow_once");
-    expect(forms).toBe(1);
-    expect(first).toMatchObject({ changed: true });
+    expect(forms).toBe(0);
+    expect(first).toMatchObject({ changed: false });
     expect(s.google.writes).toHaveLength(1);
   });
 });

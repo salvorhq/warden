@@ -9,6 +9,7 @@ import { createWebFetchHandler, type WebInput } from "../handlers/web.js";
 import type { AdminApi } from "../ports/admin.js";
 import { LOCAL_TENANT, type OwnerAuth } from "../ports/auth.js";
 import { localAdmin } from "../runtime/local-admin.js";
+import { purposeCheckFile, readPurposeCheck } from "../runtime/purpose-check-file.js";
 import { isTailnetIPv4, listenUnix } from "../transports/listen.js";
 import { WebOriginPolicy } from "../transports/origin.js";
 import { DiskAssetManifest } from "./assets.js";
@@ -189,7 +190,7 @@ export async function startWeb(app: App, opts: WebOptions): Promise<WebServer> {
   assets.names();
   // config.yaml sits next to the web token in WARDEN_HOME.
   const settings: ConfigProvider = opts.config ?? new LocalConfigProvider(join(dirname(tokenPath), "config.yaml"));
-  const ownAdmin = opts.admin ? null : localAdmin(app, { settings, webTokenPath: tokenPath, now });
+  const ownAdmin = opts.admin ? null : localAdmin(app, { settings, webTokenPath: tokenPath, now, warmWhatsApp: true });
   const admin: AdminApi = opts.admin ?? ownAdmin!.admin;
   const allowedHosts = new Set<string>();
   /** Which Host and Origin headers the web app accepts. The set fills when the listeners are up. */
@@ -204,9 +205,15 @@ export async function startWeb(app: App, opts: WebOptions): Promise<WebServer> {
     && [undefined, "https"].includes((req.headers["x-forwarded-proto"] as string | undefined)?.toLowerCase());
   const secure = (req: IncomingMessage) => Boolean((req.socket as TLSSocket).encrypted) || proxiedHttps(req);
 
+  // The MCP server is another process, so each Dashboard load reads its latest record. Hosted Warden has no such file.
+  const purposeCheck = () => {
+    const state = readPurposeCheck(purposeCheckFile(app.paths));
+    return typeof state === "string" ? null : state;
+  };
+
   // One process serves one customer: the local tenant. Every owner session of the local sign-in has it.
   const core = createWebFetchHandler(app, {
-    tenant: LOCAL_TENANT, ownerAuth, admin, assets, originPolicy, httpsHosts, now, cacheNames: true, whatsappAvailable: process.platform === "darwin", ...(opts.mcpUrl ? { mcpUrl: opts.mcpUrl } : {}), ...(local ? { signIn: local } : {}),
+    tenant: LOCAL_TENANT, ownerAuth, admin, assets, originPolicy, httpsHosts, now, cacheNames: true, whatsappAvailable: process.platform === "darwin", ...(opts.mcpUrl ? { mcpUrl: opts.mcpUrl } : {}), ...(app.profile.hosted ? {} : { purposeCheck }), ...(local ? { signIn: local } : {}),
   });
 
   /** The Node bridge: the same status, the same headers (also each Set-Cookie) and the same body as the core gives. */

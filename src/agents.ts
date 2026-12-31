@@ -72,8 +72,9 @@ export class AgentStore {
    * `chatByDefault`: chat approval is on for each agent, unless its approval mode is "owner". The stored chat_approval cannot
    * tell the old default from a choice, so it does not count then. Self-hosted Warden sets it. Without it, chat approval
    * needs its own flag, and the native flag of an old row turns it off.
+   * `now`: the clock of the requests, because a repeated change compares the age of an agent with the age of a request.
    */
-  constructor(private readonly db: SqlDatabase, private readonly options: { chatByDefault?: boolean } = {}) {}
+  constructor(private readonly db: SqlDatabase, private readonly options: { chatByDefault?: boolean; now?: () => Date } = {}) {}
 
   private row({ native_approval, label, client, ...r }: DbRow): AgentRow {
     const { chatByDefault } = this.options;
@@ -96,14 +97,31 @@ export class AgentStore {
     if (opts.label !== undefined && !isAgentLabel(opts.label)) throw new Error("Invalid agent name");
     if (opts.client !== undefined && !isAgentClient(opts.client)) throw new Error("Invalid agent client");
     const token = `wdn_${randomBytes(32).toString("base64url")}`;
-    const createdAt = new Date().toISOString();
     const { chatByDefault } = this.options;
     const mode = chatByDefault && opts.chatApproval === false ? "owner" : opts.approvalMode ?? "client";
     const chat = opts.chatApproval ?? (chatByDefault === true && mode !== "owner");
-    statement(this.db, "INSERT INTO agents (id, token_hash, approval_mode, chat_approval, prompt_wait_s, created_at, label, client) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
-      .run(id, hashToken(token), mode,
-        chat ? 1 : 0, opts.promptWaitS ?? null, createdAt, opts.label ?? null, opts.client ?? null);
-    return { agent: this.get(id)!, token };
+    return this.db.transaction(() => {
+      statement(this.db, "INSERT INTO agents (id, token_hash, approval_mode, chat_approval, prompt_wait_s, created_at, label, client) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+        .run(id, hashToken(token), mode,
+          chat ? 1 : 0, opts.promptWaitS ?? null, this.newCreationTime(id), opts.label ?? null, opts.client ?? null);
+      return { agent: this.get(id)!, token };
+    }).immediate();
+  }
+
+  /**
+   * The creation time tells an agent from another one that had its ID (ownDraftHash, and the reuse of a waiting request). So no
+   * two agents get the same one, also when the clock stands still or goes back. It is the time of the clock, or the first later
+   * millisecond that is after each request of this ID and that no agent has, in the table or in the audit log.
+   */
+  private newCreationTime(id: string): string {
+    const last = statement(this.db, "SELECT max(created_at) AS at FROM pending_requests WHERE agent = ?").get(id) as { at: string | null };
+    let time = (this.options.now?.() ?? new Date()).getTime();
+    if (last.at !== null) time = Math.max(time, Date.parse(last.at) + 1 || 0);
+    for (;; time++) {
+      const at = new Date(time).toISOString();
+      if (!statement(this.db, "SELECT 1 FROM agents WHERE created_at = ?").get(at) &&
+          !statement(this.db, "SELECT 1 FROM audit WHERE instr(entry, ?) > 0 LIMIT 1").get(`"agent_added_at":"${at}"`)) return at;
+    }
   }
 
   verify(token: string): AgentRow | undefined {

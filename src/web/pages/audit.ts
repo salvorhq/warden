@@ -32,7 +32,9 @@ const tagOf = (entry: AuditEntry, wait?: WaitLookup) => {
 /** grouped is the default view. flat lists every entry on its own row, as before. */
 export type AuditView = "grouped" | "flat";
 export type AuditSort = "newest" | "oldest";
-export type AuditFilter = { query?: string; search?: string; kind: AuditKind; agent: string; limit: number; decision?: string; integration?: ServiceId | ""; sort?: AuditSort; view: AuditView };
+export type AuditFilter = { query?: string; search?: string; kind: AuditKind; agent: string; limit: number; decision?: string; integration?: ServiceId | ""; sort?: AuditSort; view: AuditView;
+  /** true: this Warden has Beeper, so the integration filter offers it. */
+  beeper?: boolean };
 
 export type AuditRow = { seq: number; entry: AuditEntry };
 
@@ -144,7 +146,7 @@ ${chain.ok ? "" : html`<p class="flash error" role="alert">${warning}</p>`}
 <form method="get" action="/audit" class="filters" role="search">
 <input type="search" name="q" value="${filter.search}" placeholder="Search activity" aria-label="Search activity" maxlength="160">
 <select name="agent" aria-label="Agent" data-autosubmit><option value="">All agents</option>${agents.map((a) => html`<option value="${a}"${selected(filter.agent === a)}>${nameOf(a)}</option>`)}</select>
-<select name="integration" aria-label="Integration" data-autosubmit><option value="">All integrations</option>${activityServices(superlist).map((id) => html`<option value="${id}"${selected(filter.integration === id)}>${SERVICE_NAME[id]}</option>`)}</select>
+<select name="integration" aria-label="Integration" data-autosubmit><option value="">All integrations</option>${activityServices(superlist).filter((id) => id !== "beeper" || filter.beeper).map((id) => html`<option value="${id}"${selected(filter.integration === id)}>${SERVICE_NAME[id]}</option>`)}</select>
 <select name="decision" aria-label="Decision or status" data-autosubmit><option value="">All decisions</option>${Object.entries(AUDIT_DECISIONS).map(([d, label]) => html`<option value="${d}"${selected(choice === d)}>${label}</option>`)}</select>
 <select name="sort" aria-label="Sort by" data-autosubmit><option value="newest"${selected(!oldest)}>Newest first</option><option value="oldest"${selected(oldest)}>Oldest first</option></select>
 <details class="more-filters"><summary class="button">${glyph("rules")}More filters${more ? html`<span class="badge">${more}<span class="sr"> on</span></span>` : ""}</summary><div class="menu-panel">

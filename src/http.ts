@@ -31,7 +31,9 @@ interface Session {
   lastSeen: number;
   lifetime: AbortController;
   getStreams: Set<ServerResponse>;
-  /** The open tool calls by their JSON-RPC ID. A signal aborts when the client closed the stream of the call. */
+  /** The standalone GET stream is open now. */
+  streamOpened: () => void;
+  /** The open tool calls and pings by their JSON-RPC ID. A signal aborts when the client closed the stream of the call. */
   calls: Map<string | number, AbortSignal>;
 }
 
@@ -97,10 +99,10 @@ function readBody(req: IncomingMessage, hasSession: boolean): Promise<unknown> {
   });
 }
 
-/** The JSON-RPC IDs of the tool calls in one POST body. */
-function toolCallIds(body: unknown): Array<string | number> {
+/** The JSON-RPC IDs of the tool calls and pings in one POST body. Both can carry a change of the tool list. */
+function trackedIds(body: unknown): Array<string | number> {
   return (Array.isArray(body) ? body : [body]).flatMap((message: { method?: unknown; id?: unknown } | null | undefined) =>
-    message?.method === "tools/call" && (typeof message.id === "string" || typeof message.id === "number") ? [message.id] : []);
+    (message?.method === "tools/call" || message?.method === "ping") && (typeof message.id === "string" || typeof message.id === "number") ? [message.id] : []);
 }
 
 export async function startHttp(
@@ -184,8 +186,15 @@ export async function startHttp(
         if (req.method === "GET") {
           session.getStreams.add(res);
           res.once("close", () => session.getStreams.delete(res));
+          // handleRequest() ends together with the stream, so the start of the answer says that the stream is open.
+          const writeHead = res.writeHead;
+          res.writeHead = ((...args: Parameters<typeof writeHead>) => {
+            const written = writeHead.apply(res, args);
+            if (res.statusCode === 200) setImmediate(session.streamOpened);
+            return written;
+          }) as typeof writeHead;
         }
-        const calls = toolCallIds(body);
+        const calls = trackedIds(body);
         if (calls.length) {
           // The answer of a call leaves on this stream only. When the client closes it, the call ends and claims nothing.
           const stream = new AbortController();
@@ -202,6 +211,7 @@ export async function startHttp(
       const lifetime = new AbortController();
       const getStreams = new Set<ServerResponse>();
       const calls = new Map<string | number, AbortSignal>();
+      let streamOpened = (): void => undefined;
       const requestedVersion = /^\d{4}-\d{2}-\d{2}$/.test(body.params.protocolVersion) ? body.params.protocolVersion : "other";
       const negotiatedVersion = SUPPORTED_PROTOCOL_VERSIONS.includes(body.params.protocolVersion) ? body.params.protocolVersion : LATEST_PROTOCOL_VERSION;
       const standaloneStream = () => [...getStreams].some(stream => stream.statusCode === 200 && stream.headersSent &&
@@ -209,6 +219,7 @@ export async function startHttp(
       const server = buildMcpServer(app, config, agent, {
         signal: lifetime.signal,
         standaloneStream,
+        onStandaloneStream: (opened) => { streamOpened = opened; },
         callSignal: (id) => calls.get(id),
         probeTransportInfo: () => ({
           requested_protocol: requestedVersion,
@@ -223,7 +234,7 @@ export async function startHttp(
         sessionIdGenerator: randomUUID,
         onsessioninitialized: (id): void => {
           if (closed) return;
-          sessions.add(id, { transport, server, principal, agentId: agent.id, lifetime, getStreams, calls, lastSeen: 0 });
+          sessions.add(id, { transport, server, principal, agentId: agent.id, lifetime, getStreams, streamOpened, calls, lastSeen: 0 });
           sessions.touch(sessions.get(id)!);
         },
         onsessionclosed: (id) => { sessions.delete(id); lifetime.abort(); },

@@ -38,6 +38,7 @@ export class NotionPolicy {
     return {
       read: (...args) => by(() => this.read(...args)), people: (...args) => by(() => this.people(...args)),
       denies: (...args) => by(() => this.denies(...args)), needsChain: (...args) => by(() => this.needsChain(...args)),
+      write: (...args) => by(() => this.write(...args)), placeDecides: (...args) => by(() => this.placeDecides(...args)),
     };
   }
 
@@ -149,6 +150,12 @@ export class NotionPolicy {
     return chains.some((chain) => this.denyIn(agent, op, chain, write) !== null);
   }
 
+  /** True when a page or database rule can allow or deny this write. The place of the object must then be read now, because it can move. */
+  placeDecides(agent: string, op: NotionOp): boolean {
+    return this.rules.list().some((r) => (r.agent === agent || r.agent === "*") && /^notion:(?:page|database):/.test(r.resource) &&
+      (r.operation === op ? r.decision !== "ask" : r.operation === "*" && r.decision === "deny"));
+  }
+
   /** True when a page or database rule exists for this agent. Only then do search results need their parent chain. */
   needsChain(agent: string): boolean {
     return this.rules.list().some((r) => (r.agent === agent || r.agent === "*") && /^notion:(?:page|database):/.test(r.resource));
@@ -156,4 +163,4 @@ export class NotionPolicy {
 }
 
 /** The decisions of the policy by the rules of one moment. */
-export type NotionRules = Pick<NotionPolicy, "read" | "people" | "denies" | "needsChain">;
+export type NotionRules = Pick<NotionPolicy, "read" | "people" | "denies" | "needsChain" | "write" | "placeDecides">;

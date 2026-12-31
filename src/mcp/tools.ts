@@ -86,7 +86,7 @@ function listed(name: string, tool: RegisteredTool): Tool {
  * The returned function replaces the tools/list handler of the SDK with one that reads the kept JSON Schemas.
  * A disabled tool is not in the list, as before.
  */
-export function trackTools(server: McpServer): { install(): void; list(): Tool[]; warm(): Tool[] } {
+export function trackTools(server: McpServer): { install(onList?: () => void): void; list(): Tool[]; warm(): Tool[] } {
   const tools: Array<[string, RegisteredTool]> = [];
   const register = server.registerTool.bind(server) as (...args: unknown[]) => RegisteredTool;
   (server as { registerTool: unknown }).registerTool = (name: string, ...rest: unknown[]) => {
@@ -97,7 +97,8 @@ export function trackTools(server: McpServer): { install(): void; list(): Tool[]
   const list = () => tools.filter(([, tool]) => tool.enabled).map(([name, tool]) => listed(name, tool));
   // warm: also the tools that are disabled now, so no later session converts a schema.
   const warm = () => tools.map(([name, tool]) => listed(name, tool));
-  return { list, warm, install: () => server.server.setRequestHandler(ListToolsRequestSchema, () => ({ tools: list() })) };
+  // onList: the client gets the current list now.
+  return { list, warm, install: (onList) => server.server.setRequestHandler(ListToolsRequestSchema, () => { onList?.(); return { tools: list() }; }) };
 }
 
 /** Counts for tests and the benchmark: schema objects built, and schema objects converted to JSON Schema. */

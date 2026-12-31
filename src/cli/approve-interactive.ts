@@ -1,5 +1,6 @@
 import { EDIT_CARD, type OwnerSummary } from "../application/connector.js";
 import { OwnerDecisionError } from "../application/lifecycle.js";
+import { approvalList } from "../superlist/summary.js";
 import type { OwnerQueue } from "../owner-queue.js";
 import { renderApprovalDecision, approvalDetailParts } from "./detail-views.js";
 import { terminal, type Terminal } from "./interactive.js";
@@ -10,7 +11,7 @@ import { cells, clean, pad, wrap, type Ui } from "./ui.js";
 
 type Queue = Pick<OwnerQueue, "list" | "show" | "decide">;
 
-function row(ui: Ui, request: OwnerSummary, selected: boolean): string {
+function row(ui: Ui, request: OwnerSummary, selected: boolean): string[] {
   const { glyphs: g, width } = ui;
   const mark = selected ? ui.tone("gold", g.arrow) : pad("", cells(g.arrow));
   const card = request.unreadable ? undefined : request[EDIT_CARD];
@@ -26,14 +27,22 @@ function row(ui: Ui, request: OwnerSummary, selected: boolean): string {
   const date = new Date(request.expires_at);
   const expires = Number.isFinite(date.getTime()) ? date.toISOString().slice(5, 16).replace("T", " ") + " UTC" : "unknown";
   const source = request.operation?.op ?? request.items[0]?.resource.split(":")[0] ?? "";
-  const summary = request.unreadable ? "Deny only" : card ? clean(card.headline) : request.question || request.purpose;
+  const list = !request.unreadable && approvalList(request.items[0]?.resource, request.question);
+  const summary = request.unreadable ? "Deny only" : list ? list.name ?? "Superlist" : card ? clean(card.headline) : request.question || request.purpose;
   const fields = [short(request.id, 10), short(request.agent, 12), short(source, 9)].join(" ");
   const prefix = mark + " " + fields + " ";
   const suffix = "  " + count(request.items.length, "item") + "  " + expires;
   const room = width - agentCells(g.arrow + " " + fields + " " + suffix);
   const line = room >= 6 ? prefix + short(summary, room, card ? summary : undefined) + ui.tone("dim", suffix)
     : mark + " " + short([text(request.id).slice(0, 10), request.agent, source, summary, suffix].join(" "), width - agentCells(g.arrow) - 1);
-  return selected ? ui.bold(line) : line;
+  const lines = [selected ? ui.bold(line) : line];
+  if (list) {
+    // The title can be short. Reserve a separate line for the full ID, even on a narrow terminal.
+    const indent = " ".repeat(cells(g.arrow) + 1);
+    const label = width >= indent.length + "Superlist ".length + list.id.length ? `Superlist ${list.id}` : list.id;
+    for (const part of fitAgentText(label, Math.max(1, width - indent.length))) lines.push(indent + ui.tone("dim", part));
+  }
+  return lines;
 }
 
 interface View {
@@ -60,16 +69,23 @@ function layout(ui: Ui, requests: OwnerSummary[], at: number, detail: OwnerSumma
   const fixed = title.slice(0, Math.max(0, room - 2));
   const body = parts ? [...title.slice(fixed.length), ...parts.body] : undefined;
   const total = body?.length ?? requests.length;
-  const scroll = total > room - fixed.length;
-  const size = Math.max(1, room - fixed.length - Number(scroll));
+  const capacity = Math.max(1, room - fixed.length);
+  const size = Math.max(1, capacity - Number(total > capacity));
   const offset = detail ? view.offset : at - Math.floor(size / 2);
-  const first = Math.max(0, Math.min(offset, total - size));
-  const visible = body ? body.slice(first, first + size)
-    : requests.length ? requests.slice(first, first + size).map((request, i) => row(ui, request, first + i === at))
-    : wrap("No pending approval requests.", ui.width);
-  const indicator = scroll ? [ui.tone("dim", `${detail ? "Lines" : "Requests"} ${first + 1}-${first + visible.length} of ${total}`)]
+  let first = Math.max(0, Math.min(offset, total - size));
+  const rows = body ? body.slice(first, first + size).map(line => [line])
+    : requests.slice(first, first + size).map((request, i) => row(ui, request, first + i === at));
+  // Remove whole rows from the ends, keeping the selected request and its ID together.
+  let height = rows.reduce((sum, lines) => sum + lines.length, 0);
+  while (rows.length > 1 && height + Number(rows.length < total) > capacity) {
+    const trimStart = at - first >= rows.length / 2;
+    height -= (trimStart ? rows.shift()! : rows.pop()!).length;
+    if (trimStart) first++;
+  }
+  const visible = total ? rows.flat() : wrap("No pending approval requests.", ui.width);
+  const indicator = rows.length < total ? [ui.tone("dim", `${detail ? "Lines" : "Requests"} ${first + 1}-${first + rows.length} of ${total}`)]
     : fixed.length + visible.length < room ? [""] : [];
-  return { lines: [...notice, ...fixed, ...visible, ...indicator, ...footer], first, size };
+  return { lines: [...notice, ...fixed, ...visible, ...indicator, ...footer], first, size: rows.length || 1 };
 }
 
 export function approvalFrame(ui: Ui, requests: OwnerSummary[], at: number, detail?: OwnerSummary, confirming = false): string[] {

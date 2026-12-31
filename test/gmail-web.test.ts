@@ -34,11 +34,11 @@ function appWith(scope: string, path: "api" | "mcp" = "api") {
 }
 
 describe("Integrations", () => {
-  const show = (scope: string, path: "api" | "mcp" = "api") => {
+  const show = (scope: string, path: "api" | "mcp" = "api", hosted = false) => {
     const { app } = appWith(scope, path);
     const view: ConnectionsView = { whatsapp: { ok: false, cause: "not_configured", detail: "x" }, accounts: app.emailAccounts.list(), calendar: calendarAccess(app.emailAccounts, app.googleTokens),
       drive: driveAccess(app.emailAccounts, app.googleTokens), gmail: gmailAccess(app.emailAccounts, app.googleTokens), notion: NO_NOTION, agents: [] };
-    const page = connectionsPage(view, NOW).html;
+    const page = connectionsPage(view, NOW, undefined, undefined, hosted).html;
     const at = page.indexOf('<tr class="svc" id="gmail">');
     return { page, row: page.slice(at, page.indexOf("</tr>", at)), attention: needAttention(view, NOW) };
   };
@@ -52,6 +52,11 @@ describe("Integrations", () => {
     expect(page).toContain("warden google reconsent work");
   });
 
+  it("the account details say what can still ask before a new draft", () => {
+    expect(show(`${GMAIL_READONLY} ${GMAIL_MODIFY}`).page).toContain("Read email, save new drafts without approval (an Ask rule for drafts, or a purpose check that fails or is not available, can still ask you), and change drafts, labels and email (each send asks you)");
+    // Warden Cloud has no purpose check.
+    expect(show(`${GMAIL_READONLY} ${GMAIL_MODIFY}`, "api", true).page).toContain("Read email, save new drafts without approval (an Ask rule for drafts can still ask you), and change drafts, labels and email (each send asks you)");
+  });
   it("shows Read and write with gmail.modify", () => {
     for (const scope of [`${GMAIL_READONLY} ${GMAIL_MODIFY}`, GMAIL_MODIFY]) {
       const { row, attention } = show(scope);
@@ -126,7 +131,7 @@ it("the owner can save an Ask and a Deny for new drafts, and the pages name it",
   for (const [hosted, sources] of [[false, SELF_HOSTED_WRITES], [true, SOURCE_WRITES]] as const) {
     const { app } = appWith(GMAIL_MODIFY);
     const changes = new RuleChanges(app.db, app.rules, app.audit, undefined, undefined, sources);
-    for (const resource of ["email:*", "email:work:*", "email://addr/x@y.example", "email://domain/y.example"]) for (const decision of ["ask", "deny"]) {
+    for (const resource of ["email:*", "email:work:*", "email://addr/x@y.example", "email://domain/y.example", ...(hosted ? [] : ["beeper:*", "beeper:account:telegram"])]) for (const decision of ["ask", "deny"]) {
       const saved = changes.create(resource, { agent: "*", decision, operation: "create", note: "" });
       expect(saved, resource).toMatchObject({ resource, decision, operation: "create" });
       const edit = editRulePage(saved, [], "csrf", undefined, undefined, [saved], undefined, [], undefined, hosted).html;

@@ -1,11 +1,24 @@
-import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { AgentStore } from "../src/agents.js";
 import { openDb } from "../src/db.js";
 import { skipNumberNote } from "../src/setup/plan.js";
+
+// Build once into a temporary package. With dist/cli.js and no src/, setup skips the checkout build.
+// The stale dist/ tests below use their own checkout and package.
+let pkg: string;
+beforeAll(() => {
+  pkg = mkdtempSync(join(tmpdir(), "warden-setup-package-"));
+  mkdirSync(join(pkg, "scripts"));
+  copyFileSync("scripts/setup.mjs", join(pkg, "scripts/setup.mjs"));
+  copyFileSync("package.json", join(pkg, "package.json"));
+  symlinkSync(join(process.cwd(), "node_modules"), join(pkg, "node_modules"), "dir");
+  execFileSync("npm", ["run", "build", "--", "--outDir", join(pkg, "dist")], { stdio: "inherit" });
+}, 60_000);
+afterAll(() => rmSync(pkg, { recursive: true, force: true }));
 
 // The scripted setup (scripts/setup.mjs) in a temp data folder. --no-service keeps launchd and systemd untouched.
 const SHELL_KEY = "sk-or-v1-not-real-0000-wxyz";
@@ -16,8 +29,8 @@ afterEach(() => { rmSync(home, { recursive: true, force: true }); });
 function run(args: string[], env: Record<string, string> = {}) {
   const base: NodeJS.ProcessEnv = { ...process.env, WARDEN_HOME: home, WARDEN_SERVICE_PREFIX: "test.warden-scripted" };
   delete base.OPENROUTER_API_KEY;
-  const r = spawnSync(process.execPath, ["scripts/setup.mjs", "--no-interactive", "--no-service", "--no-install", "--name", "Ann Example", "--no-tailscale", ...args], {
-    cwd: process.cwd(), env: { ...base, ...env }, encoding: "utf8", input: "",
+  const r = spawnSync(process.execPath, ["scripts/setup.mjs", "--no-interactive", "--no-service", "--no-install", "--name", "Ann Example", "--no-tailscale", "--bin-dir", join(home, "bin"), ...args], {
+    cwd: pkg, env: { ...base, ...env }, encoding: "utf8", input: "",
   });
   return { status: r.status, out: r.stdout + r.stderr };
 }
@@ -52,7 +65,7 @@ describe("explicit flags in combination", () => {
     for (const name of ["launchctl", "systemctl", "loginctl"]) writeFileSync(join(bin, name), `#!/bin/sh\necho "${name} $*" >> "${calls}"\nexit 1\n`, { mode: 0o755 });
     const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, WARDEN_HOME: join(home, "data"), WARDEN_SERVICE_PREFIX: "test.warden-scripted", PATH: `${bin}:${process.env.PATH}` };
     delete env.OPENROUTER_API_KEY;
-    const r = spawnSync(process.execPath, ["scripts/setup.mjs", "--no-install", "--no-tailscale", "--bin-dir", join(home, "bin"), ...args], { cwd: process.cwd(), env, encoding: "utf8", input: "" });
+    const r = spawnSync(process.execPath, ["scripts/setup.mjs", "--no-install", "--no-tailscale", "--bin-dir", join(home, "bin"), ...args], { cwd: pkg, env, encoding: "utf8", input: "" });
     return { status: r.status, out: r.stdout + r.stderr, calls: existsSync(calls) ? readFileSync(calls, "utf8") : "" };
   }
   it("--no-service installs no service with --defaults and --no-dashboard", () => {
@@ -89,14 +102,14 @@ describe("--owner-approval", () => {
     const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, WARDEN_HOME: home, WARDEN_SERVICE_PREFIX: "test.warden-scripted" };
     delete env.OPENROUTER_API_KEY;
     const r = spawnSync(process.execPath, ["scripts/setup.mjs", "--defaults", "--no-service", "--no-install", "--no-tailscale", "--no-path-edit",
-      "--bin-dir", join(home, "bin"), "--agent", "example", "--owner-approval"], { cwd: process.cwd(), env, encoding: "utf8", input: "" });
+      "--bin-dir", join(home, "bin"), "--agent", "example", "--owner-approval"], { cwd: pkg, env, encoding: "utf8", input: "" });
     expect(r.status, r.stdout + r.stderr).toBe(0);
     expect(withStore((store) => store.get("example"))).toMatchObject({ approval_mode: "owner", chat_approval: false });
   });
   it("keeps the native flag of an existing agent, so the agent gets no form with chat approval off or on again", () => {
     const key = join(home, "key");
     writeFileSync(key, "sk-test-not-real\n");
-    const args = ["--agent", "bot", "--api-key-file", key, "--bin-dir", join(home, "bin")];
+    const args = ["--agent", "bot", "--api-key-file", key];
     const first = run(args);
     expect(first.status, first.out).toBe(0);
     withStore((_store, db) => db.prepare("UPDATE agents SET native_approval = 1, chat_approval = 1 WHERE id = 'bot'").run());
@@ -104,8 +117,7 @@ describe("--owner-approval", () => {
     expect(second.status, second.out).toBe(0);
     expect(withStore((store) => store.get("bot"))).toMatchObject({ approval_mode: "owner", chat_approval: false, skips_forms: true });
     expect(withStore((store) => store.setApprovalMode("bot", "client"))).toMatchObject({ chat_approval: true, skips_forms: true });
-  // Two setup runs, and each one builds dist/. One run takes up to 14 s on CI, so the default limit is too short.
-  }, 60_000);
+  });
 });
 
 describe("--skip numbers", () => {

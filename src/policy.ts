@@ -12,10 +12,10 @@ export function tightenOnly<D extends Pick<Decision, "kind">>(earlier: D, curren
 }
 
 /**
- * The start of the reason of a new draft that no rule covers. Its rule source stays "default", so the pages tell it from an
- * Allow rule of the owner.
+ * The reason of a new draft that no rule covers. It sends nothing and nobody else sees it, so it passes without a question.
+ * Its rule source stays "default", so the audit log tells it from an Allow rule of the owner.
  */
-export const NEW_DRAFT_REASON = "rule: allow (no rule asks, and a new draft sends nothing)";
+export const NEW_DRAFT_REASON = "rule: allow (default, a new draft needs no approval)";
 
 /** the purpose check can only make a decision stricter. Shared by the vault and message policies. */
 export function applyPurpose(base: ResourceDecision, purposeFit: number | null, purposeFitMin: number): ResourceDecision {

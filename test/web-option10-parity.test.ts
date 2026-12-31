@@ -258,7 +258,7 @@ describe("the Dashboard", () => {
     const broken = between(await t.text("/"), '<section class="panel needs-attention"', "</section>");
     expect(broken).toContain("sam@old.example");
     expect(broken).not.toContain("sam@home.example");
-    expect(broken).toContain('<a class="button small" href="/connections#google-problems">Reauthenticate</a>');
+    expect(broken).toContain('<a class="button small ghost" href="/connections#google-problems">Reauthenticate</a>');
     expect(broken).not.toContain("healthy");
     expect(broken).not.toContain("gold");
     ask(app, "May I read this?");
@@ -277,13 +277,13 @@ describe("the Dashboard", () => {
     expect((await t.text("/")).match(/class="button gold"/g)).toBeNull();
     const first = (await card())!;
     expect(first).toContain("0 of 3 steps done");
-    expect(first).toContain('class="button" href="/agents?add=1">Connect an agent</a>');
+    expect(first).toContain('class="button secondary" href="/agents?add=1">Connect an agent</a>');
     for (const id of ["gmail", "google-calendar", "google-drive", "notion", "granola", "whatsapp"]) expect(first).toContain(`href="/connections#${id}"`);
     expect(first).toContain("data-dismiss-onboarding");
     google(app, "home");
     const second = (await card())!;
     expect(second).toContain("1 of 3 steps done");
-    expect(second).toContain('class="button" href="/agents?add=1">Connect an agent</a>');
+    expect(second).toContain('class="button secondary" href="/agents?add=1">Connect an agent</a>');
     app.agents.add("codex");
     expect(await card()).toContain("2 of 3 steps done");
     // The owner's own changes are not a protected call.
@@ -565,7 +565,7 @@ describe("the Agents page", () => {
     const created = await (await t.post("/agents", { id: "work-laptop", harness: "cursor" })).text();
     expect(page).toContain('class="gold" type="button" data-open="add-agent"');
     expect(created).toContain('class="gold" type="button" data-open="add-agent"');
-    expect(created).toMatch(/<button type="button" data-copy>.*Copy token<\/button>/);
+    expect(created).toMatch(/<button type="button" class="ghost" data-copy>.*Copy token<\/button>/);
     expect(created).toContain("Token for Work Laptop</h2>");
     expect(created).toContain("Set up your client");
     expect([...created.matchAll(/data-tab="([\w-]+)"/g)].map((m) => m[1])).toEqual(["codex", "claude", "claude-desktop", "chatgpt", "cursor", "grok", "muse", "custom"]);
@@ -600,7 +600,7 @@ describe("the Agents page", () => {
     expect([r.status, r.headers.get("cache-control")]).toEqual([200, "no-store"]);
     expect(body.match(new RegExp(TOKEN, "g"))).toHaveLength(1);
     expect(body).toContain('class="gold" type="button" data-open="add-agent"');
-    expect(body).toMatch(/<button type="button" data-copy>.*Copy token<\/button>/);
+    expect(body).toMatch(/<button type="button" class="ghost" data-copy>.*Copy token<\/button>/);
     const next = TOKEN.exec(body)![0];
     expect(app.agents.verify(token)).toBeUndefined();
     expect(app.agents.verify(next)).toMatchObject({ id: "codex", approval_mode: "owner" });
@@ -1063,7 +1063,7 @@ describe("core web UI", () => {
     const table = between(page, '<table class="matrix">', "</table>");
     expect(table.indexOf("Notion")).toBeLessThan(table.indexOf("Gmail"));
     expect(table.match(/class="default-cell"/g)).toHaveLength(2);
-    expect(table.match(/<td colspan="2"><a [^>]+><svg [^>]+><path [^>]+><\/svg>Connect<\/a>/g)).toHaveLength(6);
+    expect(table.match(/<td colspan="2"><a [^>]+><svg [^>]+><path [^>]+><\/svg>Connect<\/a>/g)).toHaveLength(7);
     expect(table).not.toContain("Gmail for Codex");
     expect(page).toContain('<table class="matrix drive-table">');
     for (const id of ["defaults", "custom", "drive", "drive-full"]) {

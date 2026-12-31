@@ -151,6 +151,7 @@ export class GmailWritePolicy {
       return result(row.decision, source, words(row, source));
     }
     if (i.tool === "gmail_create_draft") {
+      // The checks above do not see each ask rule: one on all email, or on the account for all agents.
       const set = matches("ask", everyone, asks);
       if (set) return result("ask", set.source, words(set.row, set.source));
       return allowDraft("default", NEW_DRAFT_REASON);

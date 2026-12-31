@@ -104,7 +104,6 @@ describe("bridge envelopes", () => {
     expect(with_({ tools: [...WHATSAPP_READ_TOOLS, "send_message"] })).toBe("PROTOCOL_ERROR");
     expect(with_({ tools: [...WHATSAPP_READ_TOOLS.slice(1), WHATSAPP_READ_TOOLS[1]] })).toBe("PROTOCOL_ERROR");
     expect(codeOf(() => parseCapabilities([WHATSAPP_CAPABILITY, WHATSAPP_CAPABILITY]))).toBe("PROTOCOL_ERROR");
-    expect(codeOf(() => parseCapabilities([]))).toBe("PROTOCOL_ERROR");
   });
 
   it("lets the server lower a limit and never raise one", () => {

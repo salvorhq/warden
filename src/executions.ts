@@ -97,6 +97,17 @@ export class WriteExecutionStore {
     return statement(this.db, "SELECT * FROM write_executions WHERE request_id = ? ORDER BY created_at, command_id").all(requestId) as WriteExecution[];
   }
 
+  /** The commands of these tools on one resource that have no known result: in progress, cut off by a crash, or unknown. */
+  unsettledOn(source: string, resource: string, tools: readonly string[]): WriteExecution[] {
+    return this.on(source, resource, tools).filter(isUnsettled);
+  }
+
+  /** Every command of these tools on one resource. */
+  on(source: string, resource: string, tools: readonly string[]): WriteExecution[] {
+    return (statement(this.db, "SELECT * FROM write_executions WHERE source = ? AND resource = ? ORDER BY created_at, command_id").all(source, resource) as WriteExecution[])
+      .filter((execution) => tools.includes(execution.tool));
+  }
+
   /**
    * Record that the provider call starts now. Call it in the transaction that claims the approval and appends the intent entry.
    * A command starts one time. It starts again only after failed_before_send. Every other state throws, and the transaction rolls back.

@@ -64,9 +64,12 @@ function open(key: Buffer, id: string, sealed: string): Opened {
   return JSON.parse(Buffer.concat([decipher.update(data.subarray(28)), decipher.final()]).toString("utf8")) as Opened;
 }
 
-/** The state of the settings that a save or a removal belongs to. Each seal has its own random part, so each change gives another value, also when the clock stands still. */
-const revisionOf = (agent: AgentRow, row: WebhookRow | undefined): string =>
-  createHash("sha256").update(JSON.stringify([agent.created_at, row?.id ?? null, row?.sealed ?? null, row?.allow_private ?? null])).digest("base64url").slice(0, 22);
+/**
+ * The state of the settings that a save or a removal belongs to. No part of it is a time. The hash of the token is random for each agent, so a new
+ * agent with the same ID gives another value. A new token does too: the owner then loads the page again. Each seal also has its own random part.
+ */
+const revisionOf = (tokenHash: string, agent: AgentRow, row: WebhookRow | undefined): string =>
+  createHash("sha256").update(JSON.stringify([tokenHash, agent.approval_hold_s ?? null, row?.id ?? null, row?.sealed ?? null, row?.allow_private ?? null])).digest("base64url").slice(0, 22);
 
 interface WebhookRow { agent: string; id: string; sealed: string; allow_private: number }
 
@@ -86,6 +89,10 @@ export class WebhookStore {
 
   private row(agent: string): WebhookRow | undefined {
     return statement(this.deps.db, "SELECT agent, id, sealed, allow_private FROM agent_webhooks WHERE agent = ?").get(agent) as WebhookRow | undefined;
+  }
+  private revision(agent: AgentRow, row: WebhookRow | undefined): string {
+    const { token_hash } = statement(this.deps.db, "SELECT token_hash FROM agents WHERE id = ?").get(agent.id) as { token_hash: string };
+    return revisionOf(token_hash, agent, row);
   }
   /** null: the key or the row is missing or damaged. */
   private opened(row: WebhookRow): Opened | null {
@@ -113,7 +120,7 @@ export class WebhookStore {
     const row = this.row(agent);
     const value = row ? this.opened(row) : null;
     return { hold: found.approval_hold_s ?? null, holdInUse: approvalHoldSeconds(found), maxHold: maxApprovalHold(found),
-      webhook: row ? { url: value?.url ?? null, allowPrivate: row.allow_private === 1, readable: value !== null } : null, revision: revisionOf(found, row) };
+      webhook: row ? { url: value?.url ?? null, allowPrivate: row.allow_private === 1, readable: value !== null } : null, revision: this.revision(found, row) };
   }
 
   /**
@@ -182,7 +189,7 @@ export class WebhookStore {
   /** Call it in the transaction of the change. */
   private assertRevision(agent: string, revision: string): void {
     const found = this.deps.agents.get(agent);
-    if (!found || revisionOf(found, this.row(agent)) !== revision) throw new AgentSettingsChangedError();
+    if (!found || this.revision(found, this.row(agent)) !== revision) throw new AgentSettingsChangedError();
   }
 
   private drop(row: WebhookRow): void {

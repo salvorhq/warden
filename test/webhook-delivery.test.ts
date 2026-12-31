@@ -48,7 +48,7 @@ function setup(resolve: (host: string) => Promise<string[]> = async () => ["127.
   const entries = () => audit.tail(100).map((row) => row.entry).filter((entry) => entry.tool === "webhook_delivery");
   return { path, db, clock, agents, outcomes, webhooks, audit, told, dispatcher, record, rows, later, entries, lookup };
 }
-async function delivery(answer?: (n: number) => Answer, options: DispatcherOptions = {}) {
+async function delivery(answer?: (n: number) => Answer | Promise<Answer>, options: DispatcherOptions = {}) {
   const s = setup();
   const hook = await receiver(answer);
   cleanup.push(() => hook.close());
@@ -334,9 +334,71 @@ describe("the attempts", () => {
     expect(s.hook.got).toHaveLength(4);
     expect(s.rows()).toMatchObject([{ state: "failed", attempts: 5 }]);
     expect(s.entries()).toHaveLength(5);
-    expect(s.entries().at(-1)).toMatchObject({ status: "failed", webhook: { attempt: 5, outcome: "interrupted" } });
+    expect(s.entries().at(-1)).toMatchObject({ status: "failed", webhook: { attempt: 5, outcome: "abandoned" } });
     await s.round();
     expect(s.entries()).toHaveLength(5);
+  });
+
+  const attempts = (s: Awaited<ReturnType<typeof delivery>>) => s.entries().map((entry) => [entry.request_id, entry.webhook!.attempt, entry.webhook!.outcome]);
+  /** The owner takes the webhook away, in each way that is possible. */
+  const changes = {
+    removed: async (s: Awaited<ReturnType<typeof delivery>>) => { s.webhooks.remove("bot", s.webhooks.settings("bot")!.revision); },
+    replaced: async (s: Awaited<ReturnType<typeof delivery>>) => { await s.webhooks.save("bot", { webhookUrl: `${s.hook.url}/new` }); },
+    "removed with its agent": async (s: Awaited<ReturnType<typeof delivery>>) => { s.agents.remove("bot"); },
+  };
+
+  it("a replacement during an open POST: the next message to the agent waits for its end, also in another process", async () => {
+    const s = await delivery((n) => n === 0 ? "hang" : 200, { attemptMs: 400 });
+    const other = s.dispatcher({ ca: s.hook.ca });
+    s.record("req_old");
+    s.d.tick();
+    await vi.waitFor(() => expect(s.hook.got).toHaveLength(1));
+    await changes.replaced(s);
+    s.record("req_new");
+    other.tick(); await other.idle();
+    expect(s.hook.got).toHaveLength(1);
+    expect(s.rows()).toMatchObject([{ state: "waiting", attempts: 1 }, { state: "waiting", attempts: 0 }]);
+    await s.d.idle(); // The first POST ends with a timeout.
+    other.tick(); await other.idle();
+    expect(s.hook.got.map((sent) => sent.path)).toEqual(["/warden", "/warden/new"]);
+    // The old event never goes to the new webhook.
+    s.later(3_600_000);
+    s.d.tick(); await s.d.idle();
+    expect(s.hook.got).toHaveLength(2);
+    expect(s.rows()).toMatchObject([{ state: "cancelled", attempts: 1 }, { state: "delivered", attempts: 1 }]);
+    expect(attempts(s).sort()).toEqual([["req_new", 1, "delivered"], ["req_old", 1, "timeout"]]);
+  });
+
+  // The change comes at the start of the lease, or at its end.
+  it.each((Object.keys(changes) as Array<keyof typeof changes>).flatMap((change) => [[change, 0], [change, 30_000]] as const))("a crashed attempt has one entry, abandoned, when the webhook is %s before the recovery, after %i ms", async (change, wait) => {
+    const s = await delivery();
+    s.record();
+    expect(s.outcomes.claim(1)).toMatchObject({ attempts: 1 });
+    s.later(wait);
+    await changes[change](s);
+    s.later(30_000 - wait);
+    await s.round(); await s.round();
+    expect(s.hook.got).toEqual([]);
+    expect(attempts(s)).toEqual([["req_a", 1, "abandoned"]]);
+    expect(s.rows()).toMatchObject([{ state: "cancelled" }]);
+  });
+
+  it.each(["before", "after"] as const)("a result that comes after the end of the lease, %s the recovery, is no second outcome", async (when) => {
+    let answer!: () => void;
+    const held = new Promise<void>((resolve) => { answer = resolve; });
+    const s = await delivery((n) => n === 0 ? held.then(() => 200) : 200, { attemptMs: 60_000 });
+    const other = s.dispatcher({ ca: s.hook.ca });
+    s.record();
+    s.d.tick();
+    await vi.waitFor(() => expect(s.hook.got).toHaveLength(1));
+    s.later(30_000);
+    const recover = async () => { other.tick(); await other.idle(); };
+    if (when === "after") await recover();
+    answer();
+    await s.d.idle();
+    if (when === "before") { expect(s.entries()).toEqual([]); await recover(); }
+    expect(attempts(s).sort((a, b) => Number(a[1]) - Number(b[1]))).toEqual([["req_a", 1, "abandoned"], ["req_a", 2, "delivered"]]);
+    expect(s.rows()).toMatchObject([{ state: "delivered", attempts: 2 }]);
   });
 
   it("an event in the backlog survives a restart of the database, and goes out one time with its first bytes", async () => {
@@ -501,6 +563,17 @@ describe("the settings", () => {
     if (s.webhooks.settings("bot")!.webhook) expect(() => s.webhooks.remove("bot", revision)).toThrow(AgentSettingsChangedError);
     else expect(s.webhooks.remove("bot", revision)).toBe(false);
     expect(state()).toEqual(after);
+  });
+
+  it("without a webhook and with a clock that stands still, an old save never changes a new agent with the same ID", async () => {
+    const s = setup();
+    const { created_at } = s.agents.get("bot")!;
+    const { revision } = s.webhooks.settings("bot")!;
+    s.agents.remove("bot");
+    s.agents.add("bot");
+    expect(s.agents.get("bot")!.created_at).toBe(created_at);
+    await expect(s.webhooks.save("bot", { hold: 3, revision })).rejects.toThrow(AgentSettingsChangedError);
+    expect(s.webhooks.settings("bot")!.hold).toBeNull();
   });
 
   it.each(["short", "x".repeat(257), `${"x".repeat(32)} y`, `${"x".repeat(32)}\n`, `${"x".repeat(32)}é`])("refuses the secret %#", async (webhookSecret) => {

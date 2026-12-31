@@ -23,15 +23,15 @@ export interface Received { method: string; path: string; headers: IncomingHttpH
 export type Answer = number | "hang" | { status: number; location: string };
 
 /** An HTTPS receiver on 127.0.0.1. */
-export async function receiver(answer: (n: number) => Answer = () => 204) {
+export async function receiver(answer: (n: number) => Answer | Promise<Answer> = () => 204) {
   const { key, cert } = certificate();
   const got: Received[] = [];
   const server = createServer({ key, cert }, (req, res) => {
     const chunks: Buffer[] = [];
     req.on("data", (chunk: Buffer) => chunks.push(chunk));
-    req.on("end", () => {
+    req.on("end", async () => {
       const n = got.push({ method: req.method!, path: req.url!, headers: req.headers, body: Buffer.concat(chunks) }) - 1;
-      const reply = answer(n);
+      const reply = await answer(n);
       if (reply === "hang") return;
       const [status, headers] = typeof reply === "number" ? [reply, {}] : [reply.status, { Location: reply.location }];
       res.writeHead(status, headers).end("FICTIONAL-RECEIVER-TEXT");

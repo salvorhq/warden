@@ -209,11 +209,11 @@ export class AgentStore {
     return this.get(id)!;
   }
 
-  /** The webhook and its events go with the agent, so a later agent with this ID gets none of them. */
+  /** The webhook and its events go with the agent, so a later agent with this ID gets none of them. An event with an open attempt stays until the attempt has its outcome. */
   remove(id: string): boolean {
     return this.db.transaction(() => {
       statement(this.db, "DELETE FROM agent_webhooks WHERE agent = ?").run(id);
-      statement(this.db, "DELETE FROM request_outcomes WHERE agent = ?").run(id);
+      statement(this.db, "DELETE FROM request_outcomes WHERE agent = ? AND lease_until IS NULL").run(id);
       return statement(this.db, "DELETE FROM agents WHERE id = ?").run(id).changes > 0;
     }).immediate();
   }

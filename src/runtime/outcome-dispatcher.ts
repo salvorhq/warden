@@ -79,14 +79,14 @@ export class OutcomeDispatcher {
 
   private async attempt(seq: number): Promise<void> {
     // The entry of a lost attempt and the claim of the next one are one transaction.
-    const event = this.deps.transaction(() => this.deps.outcomes.claim(seq, (lost) => this.log(lost, { outcome: "interrupted", retry: true })));
+    const event = this.deps.transaction(() => this.deps.outcomes.claim(seq, (lost) => this.log(lost, { outcome: "abandoned", retry: true })));
     if (!event) return;
     const result = await this.deliver(event);
     // Nothing left: the owner changed or removed the webhook, or the server stops. There was no attempt.
     if (!result) return this.deps.outcomes.release(event);
     this.deps.transaction(() => {
-      this.deps.outcomes.finish(event, result.outcome === "delivered" ? "delivered" : result.retry ? "retry" : "failed", { soon: result.outcome === "interrupted" });
-      this.log(event, result);
+      // One outcome for each attempt: a result after the end of the lease has no entry, because the claim after it writes "abandoned".
+      if (this.deps.outcomes.finish(event, result.outcome === "delivered" ? "delivered" : result.retry ? "retry" : "failed", { soon: result.outcome === "interrupted" })) this.log(event, result);
     });
   }
 

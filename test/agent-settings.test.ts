@@ -160,6 +160,17 @@ describe("the web app", () => {
     expect(app.webhooks!.settings("bot")).toMatchObject({ hold: null, webhook: { url: URL_1 } });
   });
 
+  it("two pages that change only the wait: the second one gets 409, and the first value stays", async () => {
+    const old = revision();
+    expect((await settings({ revision: old, approval_hold: "5" })).status).toBe(303);
+    const reply = await settings({ revision: old, approval_hold: "7" });
+    expect(reply.status).toBe(409);
+    expect(reply.body).toContain("The settings changed at the same time.");
+    expect(app.webhooks!.settings("bot")!.hold).toBe(5);
+    expect((await settings({ approval_hold: "7" })).status).toBe(303);
+    expect(app.webhooks!.settings("bot")!.hold).toBe(7);
+  });
+
   it("the page with a made secret has its explanation behind the info button, and says in view that it shows only once", async () => {
     const made = await settings({ webhook_url: URL_1, webhook_allow_private: "1" });
     const card = /<section class="card" id="new-webhook-secret">[\s\S]*?<\/section>/.exec(made.body)![0];

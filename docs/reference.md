@@ -584,7 +584,8 @@ One request can have more than one signal, such as when you answer its items one
 
 **MCP notification**
 
-Warden sends it only to the sessions of the agent that made the request. It does not send old signals after a restart.
+Warden sends it only to the sessions of the agent that made the request. After a restart, it does not repeat the signals of earlier answers.
+If Warden could not store a signal at first, it sends the signal after the recovery, also after a restart. Such a signal can be about an earlier answer.
 The method is `notifications/warden/request_resolved`. It is not a log message, so the log level of the client does not stop it. A client that does not know the method ignores it.
 
 ```json
@@ -624,9 +625,10 @@ export function verify(secret, headers, rawBody) {
 - Answer with a 2xx status in 5 seconds. Warden does not read the body of the answer.
 - Warden tries again after a network error, a timeout, or the status 408, 425, 429 or 5xx. It makes at most 5 attempts, after 5 seconds, 30 seconds, 2 minutes and 10 minutes.
 - Each other status and each redirect ends the attempts.
+- A restart does not cancel a message. Warden still sends it if its retry window is open. The window closes after a 2xx status, after a status that ends the attempts, or after 5 attempts.
 - Each attempt has the same `event_id` and the same body. Ignore an `event_id` that you already processed.
 - If you rename the agent, a message that already waits keeps the old `agent_id`.
-- Each attempt has an entry in **Activity**, without the URL and the secret. An attempt that ended with Warden, such as in a crash, shows as failed.
+- Each attempt has one entry in **Activity**, without the URL and the secret. An attempt that ended with Warden, such as in a crash, shows as failed.
 - Warden sends at most one message to an agent at the same time, and at most four messages in total.
 
 The URL must use `https`, with a certificate that this computer trusts. It cannot have a user name, a password or a part after `#`.
@@ -635,7 +637,7 @@ Warden always refuses link-local, cloud metadata and reserved addresses. It chec
 
 The secret has 32 to 256 characters with no spaces. If you enter none for a new webhook, Warden makes one and shows it once.
 Warden stores the URL and the secret encrypted. The key is in `webhooks/key` in the data folder, so include that file in a backup.
-A new URL cancels the messages that wait for the old URL. Only the MCP server of Warden sends messages.
+A new URL cancels the messages that wait for the old URL. A message that already left can still arrive there. The next message to the agent then waits until that attempt ends, for at most 30 seconds. Only the MCP server of Warden sends messages.
 
 **Repair the webhook key**
 

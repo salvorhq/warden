@@ -149,6 +149,50 @@ describe("a problem of the outbox", () => {
     expect(log.mock.calls.join()).not.toMatch(/MARKER|vault:/);
   });
 
+  it.each([
+    ["the webhook lookup", "agent_webhooks", "allow_once", "delivered"], ["the webhook lookup", "agent_webhooks", "deny", "denied"],
+    ["the outbox", "request_outcomes", "allow_once", "delivered"], ["the outbox", "request_outcomes", "deny", "denied"],
+  ] as const)("a failure of %s (%s) stops no decision: %s", async (_name, table, answer, state) => {
+    const s = setup();
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    await s.app.webhooks!.save("bot", { webhookUrl: "https://127.0.0.1/first", allowPrivate: true });
+    const id = s.ask(A);
+    s.app.db.exec(`ALTER TABLE ${table} RENAME TO away`);
+    s.app.owner.decide(id, answer);
+    s.app.db.exec(`ALTER TABLE away RENAME TO ${table}`);
+    expect(s.app.pending.waitState(id)).toBe("settled");
+    if (answer === "allow_once") expect(s.app.pending.claimDelivery(id, [A])).toEqual([A]);
+    expect(s.app.pending.get(id)!.items[0]!.state).toBe(state);
+    // The event is kept. When its webhook is not known, it goes to no webhook, so a later one never gets it.
+    expect(s.app.outcomes!.recover()).toBe(1);
+    expect(s.bodies()).toMatchObject([{ request_id: id, status: answer === "deny" ? "denied" : "approved" }]);
+    expect(s.app.db.prepare("SELECT webhook_state AS state FROM request_outcomes").all()).toEqual([{ state: table === "agent_webhooks" ? "none" : "waiting" }]);
+  });
+
+  it.each(["allow_once", "deny"] as const)("%s commits also when the event cannot be kept at all", (answer) => {
+    const s = setup();
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    broken(s);
+    s.app.db.exec("CREATE TRIGGER broken_too BEFORE UPDATE OF outcome_backlog ON pending_requests BEGIN SELECT RAISE(ABORT, 'disk'); END");
+    const id = s.ask(A);
+    s.app.owner.decide(id, answer);
+    expect(s.app.pending.get(id)!.items[0]!.state).toBe(answer === "deny" ? "denied" : "approved_once");
+    expect(log.mock.calls.join()).toContain("the event is lost");
+    expect(log.mock.calls.join()).not.toMatch(/MARKER|vault:|disk/);
+  });
+
+  it("when the database takes back the whole decision, no event tells of it", () => {
+    const s = setup();
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    s.app.db.exec("CREATE TRIGGER broken BEFORE INSERT ON request_outcomes BEGIN SELECT RAISE(ROLLBACK, 'full'); END");
+    const id = s.ask(A);
+    expect(() => s.app.owner.decide(id, "allow_once")).toThrow();
+    s.app.db.exec("DROP TRIGGER broken");
+    expect(s.app.pending.get(id)!.items[0]!.state).toBe("pending");
+    expect(s.app.outcomes!.recover()).toBe(0);
+    expect(s.events()).toEqual([]);
+  });
+
   // The clock stands still, so a time cannot tell the webhooks apart.
   it.each([["added", "none"], ["replaced", "none"], ["removed", "none"], ["kept", "waiting"], ["renamed", "waiting"]] as const)("a recovered event goes only to the webhook of its time: %s", async (change, state) => {
     const s = setup();

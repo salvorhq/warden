@@ -48,7 +48,7 @@ export interface AgentsAdmin {
 }
 
 /** `hold`: null is the default. `holdInUse`: with the limit of the client. `webhook.url`: null when Warden cannot read the stored webhook. The secret is never here.
- * `revision`: names this agent and this state of its webhook. A new agent with the same ID, and each change of the webhook, gives another one. */
+ * `revision`: names this agent and this state of its settings. A new agent with the same ID, a new token, and each change of the wait or the webhook gives another one. */
 export interface AgentSettings {
   hold: number | null; holdInUse: number; maxHold: number;
   webhook: { url: string | null; allowPrivate: boolean; readable: boolean } | null;
@@ -58,7 +58,7 @@ export interface AgentSettings {
 export interface AgentSettingsInput { revision?: string; hold?: number | null; webhookUrl?: string; webhookSecret?: string; newSecret?: boolean; allowPrivate?: boolean }
 /** `generatedSecret`: Warden made the secret. Show it one time. `warning`: the settings are stored, but the host has no address now. */
 export interface AgentSettingsSaved { generatedSecret?: string; warning?: "host_not_found" }
-/** The agent or its webhook changed after the owner saw the settings. Nothing is stored. The message is for the owner. */
+/** The agent or its settings changed after the owner saw the settings. Nothing is stored. The message is for the owner. */
 export class AgentSettingsChangedError extends Error {
   constructor() { super("The settings changed at the same time. Nothing is saved. Check the settings and try again."); }
 }

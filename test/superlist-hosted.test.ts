@@ -562,6 +562,66 @@ describe("Superlist list names and the stored JSON of the host", () => {
     expectGone(h, id, end);
   });
 
+  describe("a request that lost the mark of its temporary content", () => {
+    const TASK = "ticket merger-7";
+    const unmarked = async (h: Setup, end: End) => {
+      const id = (await h.app.hostedSuperlist!.run(h.ctx(), { purpose: PURPOSE, task_id: TASK }, read)).pending!.request_id;
+      if (end === "delivery" || end === "withdraw") h.app.owner.decide(id, "allow_once");
+      h.db.prepare("UPDATE pending_requests SET operation = json_remove(operation, '$.done') WHERE id = ?").run(id);
+      expect(operation(h, id)).toContain("Acme launch");
+      expect(JSON.parse(operation(h, id))).not.toHaveProperty("done");
+      return id;
+    };
+    const expectNothing = (h: Setup, id: string, end: End) => {
+      expectGone(h, id, end);
+      expect(JSON.stringify(dumpAll(h.db))).not.toContain(TASK);
+      expect(JSON.parse(operation(h, id))).toMatchObject({ connector: "superlist", payload: { item: list(ACME), connection: "g1", places: [], call: null } });
+      // A finished request does not change again.
+      const before = dumpAll(h.db);
+      h.app.pending.sweep();
+      h.app.pending.closeAll("superlist:", "superlist");
+      expect(dumpAll(h.db)).toEqual(before);
+    };
+
+    it.each(ENDS)("%s removes the name, the purpose and the task ID", async (end) => {
+      const h = make();
+      const id = await unmarked(h, end);
+      const result = await finish(h, id, end);
+      if (end === "delivery") expect(result!.superlist?.list?.title).toBe("Acme launch");
+      expectNothing(h, id, end);
+    });
+
+    it.each(["sweep", "disconnect"])("the %s clears one that is closed already", async (how) => {
+      const h = make();
+      const id = await unmarked(h, "deny");
+      h.db.prepare("UPDATE pending_items SET state = 'denied' WHERE request_id = ?").run(id);
+      if (how === "sweep") h.app.pending.sweep(); else expect(h.app.pending.closeAll("superlist:", "superlist")).toBe(0);
+      expectNothing(h, id, "deny");
+    });
+
+    it("a sweep keeps an open one, and a failed cleanup takes the delivery back", async () => {
+      const h = make();
+      const id = await unmarked(h, "delivery");
+      const stored = operation(h, id);
+      h.app.pending.sweep();
+      expect(operation(h, id)).toBe(stored);
+      h.db.exec("CREATE TRIGGER cleanup_ignored BEFORE UPDATE OF operation ON pending_requests BEGIN SELECT RAISE(IGNORE); END");
+      expect(await h.resume(id)).toMatchObject({ status: "upstream_error", superlist: null });
+      expect(h.state(id)).toBe("approved_once");
+    });
+  });
+
+  it.each([["purpose", "purpose = OLD.purpose"], ["task ID", "task_id = 'ticket merger-7'"]])("a delivery rolls back when only the %s comes back", async (_label, change) => {
+    const h = make();
+    const id = await open(h, "delivery");
+    h.db.exec(`CREATE TRIGGER text_restored AFTER UPDATE OF operation ON pending_requests BEGIN UPDATE pending_requests SET ${change} WHERE id = NEW.id; END`);
+    expect(await h.resume(id)).toMatchObject({ status: "upstream_error", superlist: null });
+    expect(h.state(id)).toBe("approved_once");
+    h.db.exec("DROP TRIGGER text_restored");
+    await h.resume(id);
+    expectGone(h, id, "delivery");
+  });
+
   describe("stored JSON that is not valid", () => {
     const broken = async () => {
       const h = make();

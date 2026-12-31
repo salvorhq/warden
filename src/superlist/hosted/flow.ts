@@ -78,6 +78,14 @@ function readPayload(version: number, payload: unknown): SuperlistOperation | nu
   return typeof op.connection === "string" && Array.isArray(op.places) && op.places.every(isPlace) ? op : null;
 }
 
+/** What stays of a finished request (PayloadCodec.finished). The same for a finished one. */
+const finishedOperation = ({ listName: _listName, ...op }: SuperlistOperation): SuperlistOperation => ({ ...op, places: [], call: null });
+/** The same for a stored row that lost its mark (PendingStore.finishWith). Nothing stays of a payload that Warden cannot read. */
+export function finishedPayload(version: number | null, payload: unknown): SuperlistOperation | null {
+  const op = version === null ? null : readPayload(version, payload);
+  return op && finishedOperation(op);
+}
+
 /** The Superlist tools of hosted Warden. All of them are reads. Rules, approvals and the audit log are those of every other source. */
 export class SuperlistFlow {
   private readonly limiter: RateLimit;
@@ -93,7 +101,7 @@ export class SuperlistFlow {
         name, handler: (ctx: CallContext, input: { input: SuperlistInput; request: SuperlistRequest }) => this.run(ctx, input.input, input.request) })),
       available: d.available,
       payload: { version: PAYLOAD_VERSION, adopt: () => null, read: readPayload, check: (op, items) => assertWholeRequestItem(items, op.item),
-        clearsWithDelivery: true, finished: ({ listName: _listName, ...op }): SuperlistOperation => ({ ...op, places: [], call: null }) },
+        clearsWithDelivery: true, finished: finishedOperation },
       resume: async (ctx, requestId, answer) => checkShape(await this.resume(ctx, requestId, answer)),
       owner: {
         summary: (request, op) => {

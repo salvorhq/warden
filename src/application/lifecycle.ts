@@ -5,7 +5,7 @@ import type { AgentStore } from "../agents.js";
 import { canonicalJson, type AuditArgs, type AuditEntry, type AuditItem, type AuditLog } from "../audit.js";
 import { commandIdFor, isUnsettled, newCommandId, type WriteExecution, type WriteExecutionStore, type WriteOutcome, type WriteResolution } from "../executions.js";
 import { FinalizationQueues } from "../finalization.js";
-import type { PendingPayload, PendingRequest, PendingStore } from "../pending.js";
+import { UNREADABLE, type PendingPayload, type PendingRequest, type PendingStore } from "../pending.js";
 import { changes, ResolverUnavailableError, type ApprovalItem, type ApprovalPrompt, type ApprovalResult, type Approver, type ItemAnswer,
   type Resolver, type ResourceMeta, type ResourceScore, type ToolName, type WardenResponse } from "../types.js";
 import type { AnyConnector, Connector, OwnerReview, OwnerSummary } from "./connector.js";
@@ -896,8 +896,12 @@ export class Lifecycle {
 
   /* ---------- The owner ---------- */
 
-  /** The question of a request for the audit log, after the change. A finished Calendar write has a general one, with no event details. */
+  /**
+   * The question of a request for the audit log, after the change. A finished Calendar write has a general one, with no event details.
+   * null for stored text that is not valid JSON: no connector can say if its question holds content, also while another item is open.
+   */
   private questionNow(request: PendingRequest): string | null {
+    if (request.payload?.connector === UNREADABLE) return null;
     return (this.deps.pending.peek(request.id) ?? request).question;
   }
 

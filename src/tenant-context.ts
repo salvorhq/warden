@@ -49,7 +49,7 @@ import { NotionPolicy } from "./notion/policy.js";
 import { NotionMcpSource, type NotionSource } from "./notion/source.js";
 import { notionIdOf, type NotionTool } from "./notion/types.js";
 import { SuperlistFlow } from "./superlist/flow.js";
-import { SuperlistFlow as HostedSuperlistFlow } from "./superlist/hosted/flow.js";
+import { finishedPayload as finishedSuperlist, SuperlistFlow as HostedSuperlistFlow } from "./superlist/hosted/flow.js";
 import { SUPERLIST_ALLOWLIST as HOSTED_SUPERLIST_ALLOWLIST } from "./superlist/hosted/mapping.js";
 import { SuperlistSource as HostedSuperlistSource } from "./superlist/hosted/source.js";
 import { SUPERLIST_ALLOWLIST } from "./superlist/mapping.js";
@@ -387,6 +387,8 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   const audit = new SqliteAuditLog(db);
   const trust = new TrustGate({ read: options.readTrust ?? (() => trustOf(config)), ceiling: trustOf(config), audit, now, publishers: options.trustPublishers });
   const pending = new PendingStore(db, now, audit);
+  // Also without options.superlistFetch: the sweep and the disconnect must clear the rows of an earlier connection.
+  if (profile.hosted) pending.finishWith("superlist", finishedSuperlist);
   const executions = new WriteExecutionStore(db, now, audit, (requestId) => { pending.clearFinished(requestId); });
   const transaction = <T>(run: () => T): T => db.transaction(run).immediate();
   const origin = approvalOrigin(config.web);

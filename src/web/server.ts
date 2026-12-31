@@ -91,7 +91,7 @@ export interface WebOptions {
   socketHosts?: string[];
   /** The address of the MCP server, for the Agents page. Absent: the page shows a placeholder. */
   mcpUrl?: string;
-  /** The address of the web app for a paired iPhone (web.approval_origin). The iPhone needs HTTPS, so for an HTTP address the first of publicOrigins is used, else the address of the request. */
+  /** The address of the web app for a paired iPhone (web.approval_origin). It is used only when it is also one of publicOrigins, because the server refuses every other HTTPS host. Else the first of publicOrigins is used. With no publicOrigins there is no pairing. */
   deviceOrigin?: string;
   /** The name of this Warden on a paired iPhone. Default: the host name of this computer. */
   instanceName?: string;
@@ -224,9 +224,12 @@ export async function startWeb(app: App, opts: WebOptions): Promise<WebServer> {
 
   // The paired iPhones belong to the local owner token: a new token ends them.
   const deviceStore = local ? new DeviceStore(app.db, () => readWebToken(tokenPath), now) : null;
-  const deviceOrigin = [opts.deviceOrigin, ...(opts.publicOrigins ?? [])].find((origin) => origin !== undefined && new URL(origin).protocol === "https:");
+  // Only an address of httpsHosts: every other HTTPS host gets 421, so a QR code with it is of no use.
+  const acceptedOrigins = [...httpsHosts].map((host) => `https://${host}`);
+  const approvalOrigin = opts.deviceOrigin === undefined ? undefined : new URL(opts.deviceOrigin).origin;
+  const deviceOrigin = acceptedOrigins.find((origin) => origin === approvalOrigin) ?? acceptedOrigins[0];
   const devices = deviceStore && { store: deviceStore, api: deviceApi(app, deviceStore, opts.instanceName ?? hostname().replace(/\.local$/i, ""), now),
-    ...(deviceOrigin ? { origin: new URL(deviceOrigin).origin } : {}) };
+    ...(deviceOrigin ? { origin: deviceOrigin } : {}) };
 
   // One process serves one customer: the local tenant. Every owner session of the local sign-in has it.
   const core = createWebFetchHandler(app, {

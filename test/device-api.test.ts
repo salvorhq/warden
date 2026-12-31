@@ -268,9 +268,35 @@ describe("the address in the QR code", () => {
   it("takes the first HTTPS address: the approval address, then the public addresses", async () => {
     const second = "https://second.example.ts.net";
     for (const [options, expected] of [
-      [{ deviceOrigin: `${second}/`, publicOrigins: [ORIGIN] }, second],
+      [{ deviceOrigin: `${second}/`, publicOrigins: [ORIGIN, second] }, second],
       [{ deviceOrigin: "http://100.64.0.1:7420", publicOrigins: [ORIGIN, second] }, ORIGIN],
+      // The server accepts the name without the last dot.
+      [{ publicOrigins: ["https://second.example.ts.net./"] }, second],
     ] as const) await other({ ...options, publicOrigins: [...options.publicOrigins] }, async () => { expect((await start()).uri.searchParams.get("url")).toBe(expected); });
+  });
+
+  it("skips an HTTPS approval address that the server does not accept, and the phone can register at the address in the code", async () => {
+    // The same name on another port is another host.
+    for (const deviceOrigin of ["https://elsewhere.example.ts.net", "https://box.example.ts.net"]) {
+      await other({ deviceOrigin, publicOrigins: [ORIGIN] }, async () => {
+        const { uri, code } = await start();
+        const origin = uri.searchParams.get("url")!;
+        expect(origin).toBe(ORIGIN);
+        const json = { code, device_name: "Fictional iPhone", public_key_x963_b64: phoneKey().x963 };
+        expect((await send("POST", "/api/device/pair/register", { json }, { Host: new URL(deviceOrigin).host })).status).toBe(421);
+        expect((await send("POST", "/api/device/pair/register", { json }, { Host: new URL(origin).host })).status).toBe(200);
+      });
+    }
+  });
+
+  it("refuses an HTTPS approval address that the server does not accept when there is no public address", async () => {
+    await other({ deviceOrigin: "https://elsewhere.example.ts.net" }, async () => {
+      const page = await post("/devices/pair/start");
+      expect(page.status).toBe(409);
+      expect(page.text).toContain("An iPhone needs an HTTPS address. Set web.public_origins in config.yaml");
+      expect(page.text).not.toMatch(/warden:\/\/pair|class="qr"/);
+    });
+    expect(sessions()).toBe(0);
   });
 });
 

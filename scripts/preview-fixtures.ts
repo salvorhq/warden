@@ -67,6 +67,9 @@ app.vault.set("person_dob", "1980-02-29");
 // Agents with made-up names. The tokens are not saved: the preview needs no agent.
 app.agents.add("demo-agent", { approvalMode: "owner" });
 app.agents.add("research-bot", { approvalMode: "client", chatApproval: true });
+// An agent with a webhook to a reserved example name. The preview runs no MCP server, so Warden sends nothing.
+app.agents.add("grok-bot", { approvalMode: "client", chatApproval: true, client: "grok" });
+await app.webhooks!.save("grok-bot", { hold: 12, webhookUrl: "https://hooks.example.com/warden", webhookSecret: "fictional-preview-secret-0123456789" });
 
 // One fictional Google account (no sign-in token, so the page shows it as needing attention) and a fictional Granola sign-in.
 app.emailAccounts.add("demo", "demo@example.com", "api");

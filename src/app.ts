@@ -27,6 +27,8 @@ import { localCalendarEdit } from "./runtime/calendar-edit.js";
 import { localDriveEdit } from "./runtime/drive-edit.js";
 import { localConnectorFiles } from "./runtime/connector-files.js";
 import { connectionMark, disconnectIntegration, replaceCredentials } from "./runtime/disconnect.js";
+import { RequestOutcomes } from "./request-outcomes.js";
+import { WebhookStore } from "./runtime/webhooks.js";
 import { createTenantContext, type AppOptions, type TenantContext } from "./tenant-context.js";
 import type { Resolver } from "./types.js";
 
@@ -44,6 +46,9 @@ export type App = Omit<TenantContext<Database.Database, TokenStore, LocalTextSlo
   superlistVault: SuperlistVault;
   /** The self-hosted profile always has it (createTenantContext). */
   superlist: SuperlistFlow;
+  /** The outbox of the request outcomes, and the approval settings of the agents (HAR-144). null: the hosted profile. */
+  outcomes: RequestOutcomes | null;
+  webhooks: WebhookStore | null;
 };
 
 /**
@@ -80,6 +85,8 @@ export function buildApp(config: Config, db: Database.Database, resolver: Resolv
     granolaFetch: options.granolaFetch, notionFetch: options.notionFetch, superlistFetch: options.superlistFetch });
   // A token refresh or a tool pin of Superlist cannot undo a disconnect that another process runs.
   connectors.vaults.superlist.useLock(underWriteLock(db));
+  // Each self-hosted process writes its outcomes: the MCP server, the web app and the local command. Only the MCP server sends them.
+  const outcomes = profile.hosted ? null : new RequestOutcomes(db, clock.now);
   const context: TenantContext<Database.Database, TokenStore, LocalTextSlots> = createTenantContext({ config, db, resolver, paths: local.paths, secrets, clock, logger: local.logger,
     profile,
     googleTokens,
@@ -90,11 +97,13 @@ export function buildApp(config: Config, db: Database.Database, resolver: Resolv
     ...(profile.hosted ? {} : { calendarEdit: localCalendarEdit(googleFetch ?? ((input, init) => fetch(input, init))), driveEdit: localDriveEdit(googleFetch ?? ((input, init) => fetch(input, init))) }),
     ...(profile.hosted ? {} : { gmailWriteFetch: googleFetch ?? ((input, init) => fetch(input, init)) }),
     connectors: connectors.credentials,
+    ...(outcomes ? { outcomes } : {}),
     ...(profile.hosted ? {} : { beeper: localBeeper({ dir: options.beeperHome ?? local.paths.upstreamDir("beeper"), db, now: clock.now, logger: local.logger, fetchImpl: options.beeperFetch }) }),
     ...(profile.hosted ? {} : { connectionMark: () => connectionMark(db) }),
     credentialStore: (parts) => new LocalCredentialStore({ google: googleTokens, ...connectors.vaults, ...parts,
       ...(profile.hosted ? {} : { change: (ref, value, write) => { if (value === null) disconnectIntegration(app, ref); else replaceCredentials(app, ref, value, write); } }) }) }, { ...options, whatsappEnabled, whatsappSetUp });
   // The same vaults that back the ports of the context, so a write through either one is seen by both.
-  const app: App = { ...context, superlist: context.superlist!, granolaVault: connectors.vaults.granola, notionVault: connectors.vaults.notion, superlistVault: connectors.vaults.superlist };
+  const app: App = { ...context, superlist: context.superlist!, granolaVault: connectors.vaults.granola, notionVault: connectors.vaults.notion, superlistVault: connectors.vaults.superlist,
+    outcomes, webhooks: outcomes && new WebhookStore({ db, dir: local.paths.webhooksDir, agents: context.agents, outcomes, now: clock.now }) };
   return app;
 }

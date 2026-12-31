@@ -4,7 +4,7 @@ import { ElicitRequestSchema, type ElicitResult } from "@modelcontextprotocol/sd
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { CALENDAR_EVENTS, CALENDAR_READONLY, DRIVE, DRIVE_READONLY, GMAIL_MODIFY, GMAIL_READONLY } from "../../src/google/oauth.js";
 import { startHttp } from "../../src/http.js";
-import { makeApp, testConfig } from "../helpers.js";
+import { makeApp, testConfig, withoutHold } from "../helpers.js";
 import { FakeCalendarApi } from "../helpers/fake-calendar.js";
 import { FakeGoogle, uri } from "../helpers/fake-calendar-edit.js";
 import { FakeDriveApi } from "../helpers/fake-drive.js";
@@ -55,7 +55,7 @@ beforeEach(async () => {
   };
   written = () => newEvents.inserted.length + events.writes.length + files.created.length + files.updated.length + driveEdits.writes.length +
     mail.calls.filter((c) => c.method !== "GET").length + notion.writes.length;
-  app = makeApp({}, undefined, { calendarApiFor: () => newEvents, driveApiFor: () => files, notionSource: notion, googleFetch }, CONFIG);
+  app = withoutHold(makeApp({}, undefined, { calendarApiFor: () => newEvents, driveApiFor: () => files, notionSource: notion, googleFetch }, CONFIG));
   app.emailAccounts.add("work", "alex@salvor.example", "api");
   app.emailAccounts.setStatus("work", "ok");
   app.googleTokens.save("work", { access_token: "at-x", refresh_token: "rt-x", expires_at: Date.now() + 86_400_000,

@@ -580,7 +580,9 @@ export class NotionFlow {
 
     if (!request && askItems.size) {
       if (op.call.tool === "notion_search") op.shown = rows.filter((r) => r.decision.kind === "ask").map((r) => r.key);
-      request = handle.ask({ question: null, items: [...askItems.values()], payload: op, reuse: op.write });
+      request = handle.ask({ question: null, items: [...askItems.values()], payload: op, reuse: op.write, sameRead: op.write ? undefined : true });
+      // An identical read that still waits: its approval covers only the hits that the owner sees, so this call goes on as check_request does.
+      if (handle.reused) return this.settle(handle, handle.payloadOf<NotionOperation>(request)!, request, answers, request.purpose, prompt);
     }
     if (request) {
       if (prompt) {

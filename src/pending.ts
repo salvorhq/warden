@@ -4,6 +4,7 @@ import { randomBytes } from "node:crypto";
 import type { ApprovalMode } from "./agents.js";
 import type { AuditLog } from "./audit.js";
 import { INTENT_RECONCILE_AGE_MS } from "./executions.js";
+import type { OutcomeSink, OutcomeStatus } from "./request-outcomes.js";
 import type { ApprovalItem, ItemAnswer } from "./types.js";
 
 /** "approved_always" stays valid for old rows. No code writes it. */
@@ -103,7 +104,7 @@ function readConnections(json: string | null): string | undefined {
 }
 
 /** `native_approval` is a column of an old release. It has no effect. */
-type StoredRequest = Omit<PendingRequest, "items" | "payload" | "connections"> & { native_approval: number; operation: string | null };
+type StoredRequest = Omit<PendingRequest, "items" | "payload" | "connections"> & { native_approval: number; operation: string | null; read_key: string | null; outcome_backlog: string | null };
 
 /** what a request is now, for the web pages. Read only: it never applies expiry. */
 export type RequestWaitState = "waiting" | "expired" | "settled";
@@ -134,7 +135,18 @@ export class PendingStore {
     private readonly now: () => Date = () => new Date(),
     /** when set, each expiry that this store applies writes one audit entry in the same transaction. */
     private readonly audit: Pick<AuditLog, "append"> | null = null,
+    /** Self-hosted: it gets each outcome that the agent of the request must learn, in the transaction of the change. */
+    private readonly outcomes: OutcomeSink | null = null,
   ) {}
+
+  /**
+   * Call it in the transaction that changed an item. A later read never takes this request again. `status`: what this change means for the
+   * agent, or null when it has nothing to collect and an item still waits.
+   */
+  private changed(request: Pick<PendingRequest, "id" | "agent" | "created_at">, status: OutcomeStatus | null, at = this.now().toISOString()): void {
+    statement(this.db, "UPDATE pending_requests SET read_key = NULL WHERE id = ? AND read_key IS NOT NULL").run(request.id);
+    if (status) this.outcomes?.record(request, status, at);
+  }
 
   /** The lifecycle calls it for each connector that has PayloadCodec.clear. The store itself knows no connector. */
   clearWith(connector: string, version: number, rule: ClearRule): void { this.clears.set(connector, { connector, version, rule }); }
@@ -219,6 +231,8 @@ export class PendingStore {
       /** The connector's payload. The store keeps it as JSON and never reads it. A vault request has none. */
       payload?: { connector: string; version: number; payload: unknown; finished?: unknown; approvedMinutes?: number | undefined } | null;
       connections?: string;
+      /** The key of an identical read (Call.ask). A later equal read finds the request with it, while each item waits. */
+      readKey?: string;
       /** The request is not older than this time, also when the clock is behind it. The expiry still counts from the clock. */
       notBefore?: string;
     },
@@ -228,13 +242,15 @@ export class PendingStore {
     if (input.approvalMode && !["client", "owner"].includes(input.approvalMode)) throw new Error("Invalid approval mode");
     const id = `req_${randomBytes(9).toString("base64url")}`;
     const now = this.now();
-    const created = new Date(Math.max(now.getTime(), input.notBefore === undefined ? 0 : Date.parse(input.notBefore) || 0));
     const expires = new Date(now.getTime() + ttlHours * 3_600_000);
+    const notBefore = input.notBefore === undefined ? 0 : Date.parse(input.notBefore) || 0;
+    // A clock that went back by more than the whole TTL: a request that starts after its end would never work.
+    const created = new Date(notBefore < expires.getTime() ? Math.max(now.getTime(), notBefore) : now.getTime());
     this.db.transaction(() => {
-      statement(this.db, "INSERT INTO pending_requests (id, agent, approval_mode, question, purpose, task_id, created_at, expires_at, operation) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+      statement(this.db, "INSERT INTO pending_requests (id, agent, approval_mode, question, purpose, task_id, created_at, expires_at, operation, read_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
         .run(id, input.agent, input.approvalMode ?? "client",
           input.question, input.purpose, input.taskId, created.toISOString(), expires.toISOString(),
-          input.payload ? envelopeOf(input.payload, input.connections) : null);
+          input.payload ? envelopeOf(input.payload, input.connections) : null, input.readKey ?? null);
       const stmt = statement(this.db,
         "INSERT INTO pending_items (request_id, resource, description, reason, state, count) VALUES (?, ?, ?, ?, 'pending', ?)",
       );
@@ -300,6 +316,22 @@ export class PendingStore {
       .filter((request) => request.payload?.connector === connector && request.items.every((item) => item.state === "pending"));
   }
 
+  /** The oldest request with this read key that nobody answered yet, not older than `since`. Read only: it leaves out a due request. */
+  waitingRead(agent: string, readKey: string, since: string): PendingRequest | undefined {
+    const rows = statement(this.db, "SELECT * FROM pending_requests WHERE agent = ? AND read_key = ? AND expires_at > ? AND created_at >= ? ORDER BY created_at, rowid")
+      .all(agent, readKey, this.now().toISOString(), since) as StoredRequest[];
+    return rows.map((row) => this.readRequest(row, false)).find((request) => request.items.length > 0 && request.items.every((item) => item.state === "pending"));
+  }
+
+  /** Applies each due expiry now. Expiry is lazy, so without this call the agent of a forgotten request never hears that it is over. */
+  expireAllDue(): number {
+    const rows = statement(this.db, `SELECT id FROM pending_requests WHERE expires_at <= ?
+      AND id IN (SELECT request_id FROM pending_items WHERE state IN ('pending','approved_once','approved_always'))`).all(this.now().toISOString()) as Array<{ id: string }>;
+    let expired = 0;
+    this.each(rows, (id) => { if (this.expire(id)) expired++; });
+    return expired;
+  }
+
   /**
    * The requests with an approved item that was not delivered yet, and no item that still waits.
    * The owner can withdraw such an approval. It applies a due expiry, as listOwner does.
@@ -335,7 +367,7 @@ export class PendingStore {
     }
     const items = statement(this.db, "SELECT resource, description, reason, state, count FROM pending_items WHERE request_id = ? ORDER BY rowid")
       .all(req.id) as PendingItemRow[];
-    const { native_approval: _native, operation, ...stored } = req;
+    const { native_approval: _native, operation, read_key: _key, outcome_backlog: _backlog, ...stored } = req;
     const connections = readConnections(operation);
     return { ...stored, payload: readPayload(operation), ...(connections !== undefined ? { connections } : {}), items };
   }
@@ -366,6 +398,7 @@ export class PendingStore {
         items: open.map(({ resource }) => ({ resource, rule: "approval expiry", decision: "ask" as const, outcome: "expired" })),
       });
       this.clearFinished(req.id);
+      this.changed(req, "expired", req.expires_at);
       return true;
     }).immediate();
   }
@@ -425,6 +458,8 @@ export class PendingStore {
       }
       if (changed.length) this.clean(id);
       if (changed.length) this.clearFinished(id);
+      // An answer that approves something is news, also when other items still wait. A denial is news when it ends the request.
+      if (changed.length) this.changed(request, changed.some((uri) => answers[uri] === "allow_once") ? "approved" : this.waitingItems(id).length ? null : "denied");
       return changed;
     }).immediate();
   }
@@ -467,9 +502,10 @@ export class PendingStore {
       "UPDATE pending_items SET state = 'denied' WHERE request_id = ? AND resource = ? AND state IN ('approved_once','approved_always')",
     );
     return this.db.transaction(() => {
-      if (!this.get(id)) return [];
+      const request = this.get(id);
+      if (!request) return [];
       const changed = uris.filter((uri) => stmt.run(id, uri).changes === 1);
-      if (changed.length) { this.clean(id); this.clearFinished(id); }
+      if (changed.length) { this.clean(id); this.clearFinished(id); this.changed(request, "denied"); }
       return changed;
     }).immediate();
   }
@@ -512,10 +548,16 @@ export class PendingStore {
       "UPDATE pending_items SET state = 'denied' WHERE request_id = ? AND resource = ? AND state IN ('pending','approved_once','approved_always')",
     );
     return this.db.transaction(() => {
-      if (!this.get(id)) return [];
+      const request = this.get(id);
+      if (!request) return [];
       const denied: string[] = [];
       for (const uri of uris) if (stmt.run(id, uri).changes === 1) denied.push(uri);
-      if (denied.length) { this.clean(id); this.clearFinished(id); }
+      if (denied.length) {
+        this.clean(id); this.clearFinished(id);
+        // The agent can have heard of an approval that is gone now.
+        const lost = request.items.some((item) => denied.includes(item.resource) && (item.state === "approved_once" || item.state === "approved_always"));
+        this.changed(request, lost || !this.waitingItems(id).length ? "denied" : null);
+      }
       return denied;
     }).immediate();
   }

@@ -9,7 +9,7 @@ import { calendarAccess } from "../calendar/accounts.js";
 import { driveAccess } from "../drive/accounts.js";
 import type { CheckResult } from "../messages/types.js";
 import { WhatsAppSource } from "../messages/whatsapp.js";
-import { SettingRefusedError, type AdminApi, type ConnectionsStatus } from "../ports/admin.js";
+import { SettingRefusedError, type AdminApi, type AgentsAdmin, type ConnectionsStatus } from "../ports/admin.js";
 import type { ConfigProvider } from "../ports/config.js";
 import { recentAutoAccepts, toolChangePatch } from "../upstream/trust.js";
 import { ensureWebToken, rotateWebToken } from "../web/auth.js";
@@ -17,6 +17,7 @@ import { gmailAccess } from "../gmail/accounts.js";
 import { vaultDefaultOf } from "../web/pages/rules.js";
 import { RuleChanges, SELF_HOSTED_WRITES, SOURCE_WRITES } from "../web/rule-changes.js";
 import { allowRefusal, connectionMark } from "./disconnect.js";
+import type { WebhookStore } from "./webhooks.js";
 
 const WHATSAPP_PAGE_WAIT_MS = 750;
 
@@ -38,6 +39,12 @@ export interface LocalAdmin {
   /** Stops the admin timers. It does not close the context. */
   close(): void;
 }
+
+const localAgentSettings = (webhooks: WebhookStore): Required<Pick<AgentsAdmin, "settings" | "saveSettings" | "removeWebhook">> => ({
+  settings: async (id) => webhooks.settings(id),
+  saveSettings: (id, input, authorized) => webhooks.save(id, input, authorized),
+  removeWebhook: async (id) => webhooks.remove(id),
+});
 
 export function localAdmin(app: App, options: LocalAdminOptions): LocalAdmin {
   const now = options.now ?? Date.now;
@@ -104,6 +111,7 @@ export function localAdmin(app: App, options: LocalAdminOptions): LocalAdmin {
       rename: async (id, nextId) => app.agents.rename(id, nextId),
       rotate: async (id) => app.agents.rotate(id),
       remove: async (id) => app.agents.remove(id),
+      ...(app.webhooks ? localAgentSettings(app.webhooks) : {}),
     },
     rules: {
       list: async () => app.rules.list(),

@@ -364,7 +364,10 @@ export class MessageFlow {
       // The owner gets no request whose ID cannot reach the agent, also when the call fails after the request exists.
       const waiting = this.waiting(frame);
       if (!this.fits(frame, waiting) || !this.fits(frame, { ...longestRefusal("whatsapp"), pending: compactPending(waiting.pending!) })) return this.refuse(frame);
-      frame.call.ask({ question: describeOperation(op), items: [genericItem()], payload: op });
+      const request = frame.call.ask({ question: describeOperation(op), items: [genericItem()], payload: op,
+        sameRead: (stored: QueryOperation) => [[...stored.scope ?? []].sort(), stored.output ?? null] });
+      // An identical read that still waits. Its approval is for the stored query, with the times of that call.
+      if (frame.call.reused) { frame.op = frame.call.payloadOf<QueryOperation>(request)!; frame.entry.args = auditArgsOf(frame.op); }
       await this.prompt(frame);
     }
     return this.complete(frame);

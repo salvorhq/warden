@@ -723,7 +723,8 @@ export class DriveFlow {
     // The lifecycle runs the purpose check. The fit goes to the policy, which can only keep a rule result or make it stricter.
     op.purposeFit = await frame.call.purpose(op.need);
     if (!this.deps.policy.requiresApproval({ agent, operation: op.op, target, purposeFit: op.purposeFit })) return this.execute(frame, false);
-    const request = frame.call.ask({ question: op.summary, items: [this.itemOf(op)], payload: op, reuse: isWrite(op.op) && changeOf });
+    const request = frame.call.ask({ question: op.summary, items: [this.itemOf(op)], payload: op, reuse: isWrite(op.op) && changeOf,
+      sameRead: isWrite(op.op) ? undefined : (stored: DriveOperation) => [stored.account, stored.call] });
     // A waiting request of the same new file has the file ID of its own call.
     frame.op = frame.call.payloadOf<DriveOperation>(request) ?? op;
     frame.entry.args = frame.op.publicArgs;

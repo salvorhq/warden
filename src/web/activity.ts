@@ -543,6 +543,7 @@ export function headline(entry: AuditEntry, names?: ChatNames, nameOf: AgentName
       return `${who} asked Granola about your meetings`;
     case "check_request": return `${who} checked on an earlier request`;
     case "beeper_draft_ended": return entry.note === "draft_removed" ? `A Beeper draft from ${who} is gone from its chat` : `A Beeper draft from ${who} changed in Beeper`;
+    case "webhook_delivery": return entry.status === "ok" ? `Warden told ${who} that a request has an answer` : `Warden could not tell ${who} that a request has an answer`;
     case "request_expired": return `A request from ${who} expired with no answer`;
     case "approve_request": {
       // The recorded decision, not the call: the answer from the chat can be a denial, and a rule can override it.
@@ -596,6 +597,7 @@ const STATUS: Record<string, string> = {
   rejected: "Rejected",
   operation_failed: "It did not work",
   too_large: "Too large to send",
+  failed: "Failed",
   rule_created: "The rule is saved",
   rule_updated: "The rule is changed",
   rule_deleted: "The rule is removed",

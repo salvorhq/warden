@@ -9,7 +9,9 @@ import { renderAgentCreated, renderAgentUpdated } from "./detail-views.js";
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { privateWrite } from "../token-files.js";
-import { UNKNOWN, type Command } from "./shared.js";
+import { UNKNOWN, type Command, type IO } from "./shared.js";
+import type { AgentSettings, AgentSettingsInput } from "../ports/admin.js";
+import type { WebhookStore } from "../runtime/webhooks.js";
 import { paths } from "../setup/paths.js";
 
 export async function agentQuestions(prompt: Prompter, taken: Set<string>, hasToken: (id: string) => boolean) {
@@ -42,8 +44,67 @@ export async function agentQuestions(prompt: Prompter, taken: Set<string>, hasTo
   return { pick, args: [id, ...(mode === "owner" ? ["--owner-approval"] : []), ...(save ? ["--save-token"] : [])], save };
 }
 
+/** The secret comes from a pipe only. An argument would show it to other processes and keep it in the shell history. */
+async function pipedSecret(io: IO): Promise<string> {
+  const input = io.in ?? process.stdin;
+  if (io.noInput || (input as { isTTY?: boolean }).isTTY) throw new Error("Send the webhook secret through a pipe with --webhook-secret-stdin.");
+  let text = "";
+  for await (const chunk of input) {
+    text += String(chunk);
+    if (text.length > 1_024) break;
+  }
+  const secret = text.replace(/\r?\n$/, "");
+  if (!secret) throw new Error("The webhook secret is empty.");
+  return secret;
+}
+
+const settingsLines = (settings: AgentSettings): string[] => [
+  `Wait for approval: ${settings.holdInUse} seconds${settings.hold === null ? " (default)" : ""}`,
+  ...settings.webhook ? [
+    `Webhook URL: ${settings.webhook.url ?? "Warden cannot read it. Set the URL again."}`,
+    `Webhook secret: ${settings.webhook.readable ? "Set" : "Warden cannot read it. Set the URL again."}`,
+    `Private network addresses: ${settings.webhook.allowPrivate ? "Allowed" : "Not allowed"}`,
+  ] : ["Webhook URL: Not set"],
+];
+
+async function agentSettings(io: IO, webhooks: WebhookStore, rest: string[]): Promise<number> {
+  const { values, positionals } = parseArgs({ args: rest, allowPositionals: true, options: {
+    "approval-hold": { type: "string" }, "webhook-url": { type: "string" }, "webhook-secret-stdin": { type: "boolean" }, "new-webhook-secret": { type: "boolean" },
+    "webhook-allow-private": { type: "string" }, "remove-webhook": { type: "boolean" },
+  } });
+  const id = positionals[0];
+  if (!id || positionals.length !== 1) throw new Error("agent settings needs one <id>");
+  if (!webhooks.settings(id)) throw new Error(`No agent "${id}"`);
+  const { "approval-hold": hold, "webhook-url": url, "webhook-allow-private": allowPrivate } = values;
+  if (hold !== undefined && hold !== "default" && !/^\d{1,4}$/.test(hold)) throw new Error("Use a whole number of seconds or default for --approval-hold.");
+  if (allowPrivate !== undefined && allowPrivate !== "yes" && allowPrivate !== "no") throw new Error("Use yes or no for --webhook-allow-private.");
+  if (url !== undefined && !url.trim()) throw new Error("Use --remove-webhook to remove the webhook.");
+  if (values["webhook-secret-stdin"] && values["new-webhook-secret"]) throw new Error("Use --webhook-secret-stdin or --new-webhook-secret, not both.");
+  if (values["remove-webhook"]) {
+    if (Object.keys(values).length > 1) throw new Error("Use --remove-webhook without other options.");
+    if (!webhooks.remove(id)) throw new Error(`Agent "${id}" has no webhook.`);
+    io.out(`The webhook of "${id}" is removed.`);
+    return 0;
+  }
+  if (Object.keys(values).length) {
+    const input: AgentSettingsInput = {
+      ...(hold !== undefined ? { hold: hold === "default" ? null : Number(hold) } : {}),
+      ...(url !== undefined ? { webhookUrl: url } : {}),
+      ...(values["webhook-secret-stdin"] ? { webhookSecret: await pipedSecret(io) } : {}),
+      ...(values["new-webhook-secret"] ? { newSecret: true } : {}),
+      ...(allowPrivate !== undefined ? { allowPrivate: allowPrivate === "yes" } : {}),
+    };
+    const saved = await webhooks.save(id, input);
+    io.out(`The settings of "${id}" are saved.`);
+    if (saved.warning) io.err("Warden did not find the host of the webhook URL. Check the URL.");
+    if (saved.generatedSecret !== undefined) io.out(`Webhook secret (shown once, store it now):\n${saved.generatedSecret}`);
+  }
+  for (const line of settingsLines(webhooks.settings(id)!)) io.out(line);
+  return 0;
+}
+
 export const agent: Command = async (sub, rest, { io, openManaged }) => {
-  if (!["add", "approval", "list", "remove", "rename"].includes(sub ?? "")) return UNKNOWN;
+  if (!["add", "approval", "list", "remove", "rename", "settings"].includes(sub ?? "")) return UNKNOWN;
   const { app, config } = openManaged();
   function add(rest: string[]): number {
     const { values, positionals } = parseArgs({
@@ -142,6 +203,7 @@ export const agent: Command = async (sub, rest, { io, openManaged }) => {
     }
     return 0;
   }
+  if (sub === "settings" && app.webhooks) return agentSettings(io, app.webhooks, rest);
   if (sub === "remove" && rest[0]) return app.agents.remove(rest[0]) ? 0 : (io.err(`No agent "${rest[0]}"`), 1);
   return UNKNOWN;
 };

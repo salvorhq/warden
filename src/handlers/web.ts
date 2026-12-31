@@ -12,7 +12,7 @@ import type { AuditEntry } from "../audit.js";
 import type { DeviceStore } from "../device-pairing.js";
 import type { ChainStatus } from "../application/audit-chain.js";
 import { OwnerDecisionError, withdrawableItems, withdrawalVersion } from "../application/lifecycle.js";
-import { SettingRefusedError, type AdminApi } from "../ports/admin.js";
+import { AgentSettingsError, SettingRefusedError, type AdminApi, type AgentSettings, type AgentSettingsSaved } from "../ports/admin.js";
 import type { AssetManifest } from "../ports/assets.js";
 import type { OwnerAuth, OwnerRequest, OwnerSession } from "../ports/auth.js";
 import { isRuleOf, RuleChangedError, RuleConflictError, type RuleRow } from "../rules.js";
@@ -25,7 +25,7 @@ import { chatNameCache } from "../web/chat-names.js";
 import { html, layout, pendingBadge, type Page } from "../web/html-core.js";
 import { hostedAction, type HostedWebOptions } from "../web/hosted.js";
 import { dashboardPending, overviewPage } from "../web/overview-page.js";
-import { agentsPage, harnessOf, harnessOfAgent, revokeQuestion, rotateQuestion, type AgentForm, type CreatedAgent } from "../web/pages/agents.js";
+import { agentsPage, harnessOf, harnessOfAgent, removeWebhookQuestion, revokeQuestion, rotateQuestion, type AgentForm, type AgentSettingsForm, type AgentSettingsView, type CreatedAgent } from "../web/pages/agents.js";
 import { approvalPage, approvalsPage, queuePreview, withdrawQuestion, type ApprovalSort } from "../web/pages/approvals.js";
 import { AUDIT_KINDS, auditEntryPage, auditPage, auditUrl, matchesKind, type AuditFilter, type AuditKind, type AuditView } from "../web/pages/audit.js";
 import { BeeperSetupError } from "../beeper/errors.js";
@@ -109,6 +109,9 @@ const DEVICE_FLASH: Readonly<Record<string, string>> = Object.freeze({
 });
 const AGENT_FLASH: Readonly<Record<string, string>> = Object.freeze({
   "agent-removed": "The agent is removed. Its token does not work now.",
+  "settings-saved": "The settings are saved.",
+  "settings-saved-no-host": "The settings are saved. Warden did not find the host of the webhook URL. Check the URL.",
+  "webhook-removed": "The webhook is removed.",
 });
 
 class HttpError extends Error {
@@ -711,8 +714,16 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
   /** Only the exact value "/" goes back to the Dashboard. Every other value goes to Approvals, so the form cannot name an address. */
   const answeredUrl = (ok: string, form: URLSearchParams | null) => form?.get("return_to") === "/" ? `/?ok=${ok}` : approvalsUrl(ok, sortOf(form));
 
-  const agentsList = async (c: OwnerContext, status: number, flash: Page["flash"], extra: { created?: CreatedAgent; form?: AgentForm } = {}) =>
-    c.show(status, "Agents", "agents", agentsPage(await admin.agents.list(), await admin.rules.list(), c.csrf, now(), extra.created, extra.form, opts.mcpUrl, await knownAgents(), hosted, await recentAudit(AUDIT_SCAN)), flash);
+  const agentsList = async (c: OwnerContext, status: number, flash: Page["flash"], extra: { created?: CreatedAgent; form?: AgentForm; settingsForm?: AgentSettingsForm; secret?: AgentSettingsView["secret"] } = {}) => {
+    const agents = await admin.agents.list();
+    const settings = new Map<string, AgentSettings>();
+    if (admin.agents.settings) for (const { id } of agents) {
+      const own = await admin.agents.settings(id);
+      if (own) settings.set(id, own);
+    }
+    return c.show(status, "Agents", "agents", agentsPage(agents, await admin.rules.list(), c.csrf, now(), extra.created, extra.form, opts.mcpUrl, await knownAgents(), hosted, await recentAudit(AUDIT_SCAN),
+      { settings, ...(extra.settingsForm ? { form: extra.settingsForm } : {}), ...(extra.secret ? { secret: extra.secret } : {}) }), flash);
+  };
   /** A refusal of an agent command. The owner is checked again before the page reads its data. */
   const agentRefusal = async (c: OwnerContext, status: number, message: string, form?: AgentForm) => {
     await c.current();
@@ -1090,7 +1101,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
   });
   add("agents", "GET", "/agents", "owner", (c) => {
     const ok = c.url.searchParams.get("ok") ?? "";
-    return agentsList(c, 200, Object.hasOwn(AGENT_FLASH, ok) ? { kind: "ok", text: AGENT_FLASH[ok]!, brief: ok === "agent-removed" } : null);
+    return agentsList(c, 200, Object.hasOwn(AGENT_FLASH, ok) ? ok === "settings-saved-no-host" ? { kind: "warn", text: AGENT_FLASH[ok]! } : { kind: "ok", text: AGENT_FLASH[ok]!, brief: true } : null);
   });
   add("agents.create", "POST", "/agents", "owner", async (c) => {
     const id = c.form!.get("id") ?? "";
@@ -1155,6 +1166,61 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     }
     return removed ? redirect(c.res, "/agents?ok=agent-removed") : agentRefusal(c, 404, "This agent does not exist.");
   });
+  // Only self-hosted Warden has these settings. A hosted root has no such route, and another host can leave the commands out.
+  if (!hosted) {
+    add("agents.settings", "POST", "/agents/settings", "owner", async (c) => {
+      if (!admin.agents.saveSettings) return agentRefusal(c, 404, "This Warden does not have these settings.");
+      const id = c.form!.get("agent") ?? "";
+      if (!isAgentId(id)) return agentRefusal(c, 400, "Choose an agent.");
+      if (!(await agentIds()).includes(id)) return agentRefusal(c, 404, "This agent does not exist.");
+      const hold = (c.form!.get("approval_hold") ?? "").trim();
+      const url = c.form!.get("webhook_url") ?? "";
+      const allowPrivate = c.form!.get("webhook_allow_private") === "1";
+      const wrong = async (field: AgentSettingsError["field"], message: string) => {
+        await c.current();
+        return agentsList(c, 400, null, { settingsForm: { agent: id, hold, url, allowPrivate, error: { field, message } } });
+      };
+      if (hold && !/^\d{1,4}$/.test(hold)) return wrong("approval_hold", "Use a whole number for the wait.");
+      let lost: { error: unknown } | undefined;
+      let saved: AgentSettingsSaved;
+      try {
+        saved = await admin.agents.saveSettings(id, { hold: hold ? Number(hold) : null, webhookUrl: url, webhookSecret: c.form!.get("webhook_secret") ?? "", allowPrivate },
+          // The lookup of the webhook host takes time. A session that ended during it changes nothing.
+          async () => { try { await c.current(); } catch (error) { lost = { error }; throw error; } });
+      } catch (error) {
+        if (lost) throw lost.error;
+        if (error instanceof AgentSettingsError) return wrong(error.field, error.message);
+        return agentFailure(c, error);
+      }
+      if (saved.generatedSecret === undefined) return redirect(c.res, `/agents?ok=${saved.warning ? "settings-saved-no-host" : "settings-saved"}`);
+      // The secret goes only into this no-store page, as a new token does.
+      const secret = { agent: id, value: saved.generatedSecret };
+      const flash = { kind: saved.warning ? "warn" as const : "ok" as const, text: AGENT_FLASH[saved.warning ? "settings-saved-no-host" : "settings-saved"]! };
+      try {
+        return await agentsList(c, 200, flash, { secret });
+      } catch (error) {
+        console.error(`[warden-web] error: ${errorClass(error)}`);
+        return c.show(200, "Agents", "agents", agentsPage(null, [], c.csrf, now(), undefined, undefined, opts.mcpUrl, [], hosted, [], { secret }), flash);
+      }
+    });
+    add("agents.webhook.remove", "POST", "/agents/webhook/remove", "owner", async (c) => {
+      if (!admin.agents.removeWebhook) return agentRefusal(c, 404, "This Warden does not have these settings.");
+      const id = c.form!.get("agent") ?? "";
+      if (!isAgentId(id)) return agentRefusal(c, 400, "Choose an agent.");
+      const agent = await admin.agents.get(id);
+      if (!agent) return agentRefusal(c, 404, "This agent does not exist.");
+      const name = isConfirmed(c) ? "" : await nameInQuestion(agent);
+      await c.current();
+      if (!isConfirmed(c)) return askFirst(c, "agents", { question: removeWebhookQuestion(name), label: "Remove webhook", fields: keep(c, "agent") });
+      let removed: boolean;
+      try {
+        removed = await admin.agents.removeWebhook(id);
+      } catch (error) {
+        return agentFailure(c, error);
+      }
+      return removed ? redirect(c.res, "/agents?ok=webhook-removed") : agentRefusal(c, 404, "This agent has no webhook.");
+    });
+  }
   const devices = opts.devices;
   if (devices) {
     const devicesView = (c: OwnerContext, status = 200, flash: Page["flash"] = null) =>

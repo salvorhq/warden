@@ -45,6 +45,9 @@ export class SessionRegistry<S extends TrackedSession> {
     return count;
   }
 
+  /** The sessions of one agent. It does not count as use of them. */
+  forAgent(agentId: string): S[] { return [...this.sessions.values()].filter((session) => session.agentId === agentId); }
+
   touch(session: S): void { session.lastSeen = this.now(); }
 
   /** Add a session. It first makes room, so the limits hold after the call. */

@@ -21,9 +21,22 @@ function snapshot(db: Database.Database) {
   return Object.fromEntries(tables.map(({ name }) => [name, db.prepare(`SELECT * FROM "${name}" ${order(name)}`).all()]));
 }
 
-/** Version 7 adds four new, empty tables for the paired iPhones. The other tables stay as they were. */
-function withoutDevices({ device_instance_meta: meta, device_pairing_sessions: sessions, paired_devices: devices, device_nonces: nonces, ...kept }: ReturnType<typeof snapshot>) {
-  expect([meta, sessions, devices, nonces]).toEqual([[], [], [], []]);
+/**
+ * Version 7 adds four new, empty tables for the paired iPhones. Version 8 adds two empty tables for the request outcomes, and three empty
+ * columns. The other tables stay as they were.
+ */
+function withoutDevices({ device_instance_meta: meta, device_pairing_sessions: sessions, paired_devices: devices, device_nonces: nonces,
+  agent_webhooks: webhooks, request_outcomes: outcomes, ...kept }: ReturnType<typeof snapshot>) {
+  expect([meta, sessions, devices, nonces, webhooks, outcomes]).toEqual([[], [], [], [], [], []]);
+  const drop = (table: string, columns: string[]) => {
+    kept[table] = kept[table]!.map((row) => {
+      const rest = { ...row as Record<string, unknown> };
+      for (const column of columns) { expect(rest[column]).toBeNull(); delete rest[column]; }
+      return rest;
+    });
+  };
+  drop("agents", ["approval_hold_s"]);
+  drop("pending_requests", ["read_key", "outcome_backlog"]);
   return kept;
 }
 
@@ -170,6 +183,31 @@ describe("numbered SQLite migrations", () => {
         for (const op of ["copy", "restore"]) expect(insert.run(op).changes).toBe(1);
         expect(() => insert.run("erase")).toThrow(/CHECK/);
         db.exec("ROLLBACK TO try; RELEASE try");
+      } finally { db.close(); }
+    }
+  });
+
+  it("upgrades version seven, and a second run changes nothing", () => {
+    const { path } = fixture();
+    const old = openDb(path);
+    old.exec(`DROP TABLE agent_webhooks; DROP TABLE request_outcomes; DROP INDEX pending_read_key; DROP INDEX pending_outcome_backlog;
+      ALTER TABLE agents DROP COLUMN approval_hold_s; ALTER TABLE pending_requests DROP COLUMN read_key; ALTER TABLE pending_requests DROP COLUMN outcome_backlog;
+      INSERT INTO agents (id, token_hash, approval_mode, native_approval, chat_approval, created_at) VALUES ('fixture', 'synthetic-hash', 'owner', 0, 0, '2026-01-01');
+      INSERT INTO pending_requests (id, agent, approval_mode, native_approval, purpose, created_at, expires_at) VALUES ('req_fixture', 'fixture', 'owner', 0, 'Fixture', '2026-01-01', '2099-01-01');
+      UPDATE schema_version SET version = 7;`);
+    const before = snapshot(old); old.close();
+    let first: unknown;
+    for (let pass = 0; pass < 3; pass++) {
+      // The last pass repeats the step on a file that already has it, as after a stop between two versions.
+      if (pass === 2) { const again = new Database(path); again.exec("UPDATE schema_version SET version = 7"); again.close(); }
+      const db = openDb(path);
+      try {
+        expect(withoutDevices(snapshot(db))).toEqual(withoutDevices({ ...before, agent_webhooks: [], request_outcomes: [],
+          agents: before.agents!.map((row) => ({ ...row as object, approval_hold_s: null })),
+          pending_requests: before.pending_requests!.map((row) => ({ ...row as object, read_key: null, outcome_backlog: null })) }));
+        const schema = db.prepare("SELECT name, sql FROM sqlite_master ORDER BY name").all();
+        expect(schema).toEqual(first ??= schema);
+        expect(db.prepare("SELECT version FROM schema_version").get()).toEqual({ version: 8 });
       } finally { db.close(); }
     }
   });

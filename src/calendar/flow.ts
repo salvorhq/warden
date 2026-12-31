@@ -541,8 +541,10 @@ export class CalendarFlow {
     // The lifecycle runs the purpose check. The fit goes to the policy, which can only keep a rule result or make it stricter.
     op.purposeFit = await frame.call.purpose(op.need);
     if (!this.needsApproval(agent, op)) return this.execute(frame, false);
-    const request = frame.call.ask({ question: op.summary, items: [requestItem()], payload: op, reuse: op.op === "create" });
+    const request = frame.call.ask({ question: op.summary, items: [requestItem()], payload: op, reuse: op.op === "create",
+      sameRead: op.op === "create" ? undefined : (stored: CalendarOperation) => [stored.account, stored.calendar, stored.call.kind] });
     frame.op = frame.call.payloadOf<CalendarOperation>(request) ?? op;
+    if (frame.call.reused) frame.entry.args = this.auditArgs(frame.op);
     await this.prompt(frame, request);
     return this.complete(frame);
   }

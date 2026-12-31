@@ -1,6 +1,7 @@
 import { eventTime } from "../activity.js";
 import { requestKey, type AuditRow } from "./audit.js";
 import type { AgentRow } from "../../agents.js";
+import type { AgentSettings, AgentSettingsError } from "../../ports/admin.js";
 import type { RuleRow } from "../../rules.js";
 import { html, raw, glyph, type Raw } from "../html-core.js";
 import { agentNames, clockTime, todayAt, when, type AgentNamer } from "../words.js";
@@ -25,6 +26,10 @@ export interface CreatedAgent { id: string; label?: string; token: string; harne
 /** The client of an agent chooses the setup text after a rotation. An agent of no known client: the rotate form asks for it. */
 export const harnessOfAgent = (agent: AgentIdentity): Harness => clientOf(agent) ?? "custom";
 export interface AgentForm { id: string; name: string; harness: Harness }
+/** A settings form that failed. It keeps the typed values, but never the secret. */
+export interface AgentSettingsForm { agent: string; hold: string; url: string; allowPrivate: boolean; error: { field: AgentSettingsError["field"]; message: string } }
+/** Only self-hosted Warden gives this. `secret`: Warden made it now, and only this answer has it. */
+export interface AgentSettingsView { settings?: ReadonlyMap<string, AgentSettings>; form?: AgentSettingsForm; secret?: { agent: string; value: string } }
 
 /** The MCP address is another listener, and a hosted root has its own. This stands for it when nobody gave the address. */
 const MCP_URL = "<warden-mcp-url>";
@@ -116,11 +121,19 @@ ${copyBox("MCP URL", url, "Copy MCP URL")}
 ${addressHint(url)}
 </section>`;
 
+const secretCard = (secret: { agent: string; value: string }, nameOf: AgentNamer) => html`<section class="card" id="new-webhook-secret">
+<h2>${glyph("key")}Webhook secret for ${nameOf(secret.agent)}</h2>
+<p>Copy the secret now. Warden shows it only once.</p>
+${copyBox("Webhook secret", secret.value, "Copy secret")}
+</section>`;
+
 const suggestions: Readonly<Record<Harness, string>> = Object.freeze({ claude: "claude-code", "claude-desktop": "claude-desktop", codex: "codex", chatgpt: "chatgpt", cursor: "cursor", grok: "grok-bot", muse: "muse-code", vscode: "vscode", custom: "custom-mcp" });
 
 /** The questions before a token stops. The confirmation page asks the same ones. */
 export const rotateQuestion = (name: string) => `Make a new token for ${name}? The old token stops at once.`;
 export const revokeQuestion = (name: string) => `Revoke ${name}? Its token stops at once.`;
+
+export const removeWebhookQuestion = (name: string) => `Remove the webhook of ${name}? Warden stops its messages at once.`;
 
 type Usage = { last: string; requests: number };
 
@@ -131,7 +144,7 @@ export function agentUsage(rows: AuditRow[], now: number) {
   const usage = new Map<string, Usage>();
   for (const { entry } of rows) {
     if (entry.agent === "owner" || entry.rule || entry.tool_change || entry.trust || entry.withdrawal ||
-      ["owner_decision", "request_expired", "check_request", "approve_request", "write_reconcile", "beeper_draft_ended"].includes(entry.tool) ||
+      ["owner_decision", "request_expired", "check_request", "approve_request", "write_reconcile", "beeper_draft_ended", "webhook_delivery"].includes(entry.tool) ||
       entry.write?.phase === "intent" || entry.write?.phase === "receipt") continue;
     const time = eventTime(entry);
     const item = usage.get(entry.agent) ?? { last: time, requests: 0 };
@@ -144,9 +157,36 @@ export function agentUsage(rows: AuditRow[], now: number) {
   return usage;
 }
 
-function agentRow(a: AgentRow, rules: number, csrf: string, now: number, url: string, nameOf: AgentNamer, usage?: Usage | null): Raw {
+/** One dialog for each agent, after the table. The row menu opens it. */
+function settingsDialog(a: AgentRow, settings: AgentSettings, csrf: string, nameOf: AgentNamer, failed?: AgentSettingsForm): Raw {
+  const id = `settings-${a.id}`;
   const name = nameOf(a.id);
-  const action = (path: string, body: Raw, confirm: string) => html`<form method="post" action="/agents/${path}" class="inline"${path === "remove" ? html` data-confirm-style="danger"` : ""} data-confirm="${confirm}">${csrfField(csrf)}<input type="hidden" name="agent" value="${a.id}">${body}</form>`;
+  const hook = settings.webhook;
+  const wrong = failed?.error.field;
+  const hold = failed ? failed.hold : String(settings.holdInUse);
+  const url = failed ? failed.url : hook?.url ?? "";
+  const field = (key: AgentSettingsError["field"]) => html`id="${id}-${key}" name="${key}"${key === wrong ? html` aria-invalid="true" aria-describedby="${id}-error" autofocus` : ""}`;
+  const title = (key: string, label: string, help: Raw) => html`<div class="info-title"><label for="${id}-${key}">${label}</label>${info(`${id}-${key}-info`, label, help)}</div>`;
+  return html`<dialog id="${id}" class="agent-settings" aria-labelledby="${id}-title"${failed ? raw(" data-retry") : ""}>
+<div class="between"><h2 id="${id}-title">${agentIcon(a.id, nameOf.client?.(a.id))}Settings for ${name}</h2>
+<button class="plain" type="button" data-dismiss aria-label="Close">${glyph("close")}</button></div>
+${failed ? html`<p class="flash error" id="${id}-error" role="alert">${failed.error.message}</p>` : ""}
+<form method="post" action="/agents/settings">${csrfField(csrf)}<input type="hidden" name="agent" value="${a.id}">
+<div class="setting">${title("approval_hold", "Wait for approval (seconds)", html`<p>Warden keeps the call open for this time, so your answer can go back in the same call. Use 0 to ${settings.maxHold}. With 0, the call returns at once. Keep this below the tool timeout of the client.</p>`)}
+<input type="number" ${field("approval_hold")} value="${hold}" min="0" max="${settings.maxHold}" step="1" inputmode="numeric"></div>
+<div class="setting">${title("webhook_url", "Webhook URL", html`<p>Warden sends a signed message to this address when a request has an answer. The message has no private data. Use an https address.</p>`)}
+<input type="url" ${field("webhook_url")} value="${url}" placeholder="${hook && !hook.readable ? "Enter the URL again" : "https://"}" maxlength="2048" autocomplete="off" spellcheck="false"></div>
+<div class="setting">${title("webhook_secret", "Webhook secret", html`<p>The receiver uses the secret to check that a message is from Warden. Leave this empty to keep the secret. For a new webhook, Warden makes a secret and shows it once.</p>`)}
+<input type="password" ${field("webhook_secret")} placeholder="${hook?.readable ? "Set" : "Not set"}" maxlength="256" autocomplete="new-password" spellcheck="false"></div>
+<div class="setting check"><input type="checkbox" id="${id}-webhook_allow_private" name="webhook_allow_private" value="1"${(failed ? failed.allowPrivate : hook?.allowPrivate) ? raw(" checked") : ""}>
+${title("webhook_allow_private", "Allow private network addresses", html`<p>Turn this on only when the receiver is on this computer or in your own network.</p>`)}</div>
+<div class="actions"><button type="button" class="ghost" data-dismiss>Cancel</button><button class="gold">Save</button></div>
+</form></dialog>`;
+}
+
+function agentRow(a: AgentRow, rules: number, csrf: string, now: number, url: string, nameOf: AgentNamer, usage?: Usage | null, settings?: AgentSettings): Raw {
+  const name = nameOf(a.id);
+  const action = (path: string, body: Raw, confirm: string) => html`<form method="post" action="/agents/${path}" class="inline"${path !== "rotate" ? html` data-confirm-style="danger"` : ""} data-confirm="${confirm}">${csrfField(csrf)}<input type="hidden" name="agent" value="${a.id}">${body}</form>`;
   return html`<tr>
 <td><div class="agent-id"><span class="who">${agentIcon(a.id, nameOf.client?.(a.id))}${name}</span><small>Created ${when(a.created_at, now)}</small></div></td>
 <td>${pill("allow", "Active")}</td><td>${usage ? clockTime(usage.last, now) : usage === null ? "Unavailable" : "No recent activity"}</td>
@@ -156,12 +196,14 @@ function agentRow(a: AgentRow, rules: number, csrf: string, now: number, url: st
 <td>${overflow(name, html`<button type="button" data-copy="${url}" aria-label="Copy the MCP URL for ${name}">${glyph("copy")}Copy MCP URL</button>
 <details><summary class="button" aria-label="Manage ${name}">Details</summary>
 <div class="agent-manage"><span class="mono">${a.id}</span><div class="copy-box"><code>${url}</code></div>${addressHint(url)}</div></details>
+${settings ? html`<button type="button" data-open="settings-${a.id}" aria-label="Settings for ${name}">Settings</button>` : ""}
 ${action("rotate", html`${!clientOf(a) ? html`<select name="harness" aria-label="Client of ${name}">${HARNESSES.map((key) => html`<option value="${key}"${selected(key === "custom")}>${HARNESS_LABEL[key]}</option>`)}</select>` : ""}<button>Rotate token</button>`, rotateQuestion(name))}
+${settings?.webhook ? action("webhook/remove", html`<button class="danger" aria-label="Remove the webhook of ${name}">Remove webhook</button>`, removeWebhookQuestion(name)) : ""}
 ${action("remove", html`<button class="danger" aria-label="Revoke ${name}">Remove agent</button>`, revokeQuestion(name))}`)}</td></tr>`;
 }
 
-/** `agents` is null when the list cannot be read after an agent was added. The page must still show the token. */
-export function agentsPage(agents: AgentRow[] | null, rules: RuleRow[], csrf: string, now: number, created?: CreatedAgent, input?: AgentForm, mcpUrl?: string, known: readonly AgentIdentity[] = [], hosted = false, history: AuditRow[] | null = []): Raw {
+/** `agents` is null when the list cannot be read after an agent was added or a secret was made. The page must still show the token or the secret. */
+export function agentsPage(agents: AgentRow[] | null, rules: RuleRow[], csrf: string, now: number, created?: CreatedAgent, input?: AgentForm, mcpUrl?: string, known: readonly AgentIdentity[] = [], hosted = false, history: AuditRow[] | null = [], approval: AgentSettingsView = {}): Raw {
   const usage = history && agentUsage(history, now);
   const url = mcpUrl ?? MCP_URL;
   // The rules of a removed agent stay, so its name counts here too, as on the Rules page.
@@ -175,18 +217,18 @@ export function agentsPage(agents: AgentRow[] | null, rules: RuleRow[], csrf: st
   const inactive = !hosted && agents ? known.filter((a) => !active.has(a.id)) : [];
   const own = (id: string) => rules.filter((rule) => rule.agent === id).length;
   return html`<div class="heading between"><h1>Agents</h1>${addButton("agent")}</div>
-${created ? createdCard(created, url, nameOf) : ""}
+${created ? createdCard(created, url, nameOf) : ""}${approval.secret ? secretCard(approval.secret, nameOf) : ""}
 <section class="panel" aria-labelledby="agents-title"><h2 class="sr" id="agents-title">Connected agents</h2>
 ${agents === null || !agents.length ? "" : table("Agents", "people", ["Agent", "Status", "Last active", history?.length && history[0]!.seq > 1
     ? html`<div class="info-title">Today${info("usage-info", "Agent activity", html`Last active and Today use the latest ${history.length} audit entries.`)}</div>`
     : "Today", "Approvals", html`<div class="info-title">Rules
-${info("agent-rules-info", "agent rules", html`<p>When you revoke an agent, its rules stay on the <a href="/rules">Rules</a> page. A new agent with the same ID gets them.</p>`)}</div>`, html`<span class="sr">Actions</span>`], agents.map(a => agentRow(a, own(a.id), csrf, now, url, nameOf, usage && usage.get(a.id))))}
-${agents === null ? html`<p class="muted empty">The list cannot be read now. Copy the token first. Then open the <a href="/agents">Agents</a> page again.</p>`
+${info("agent-rules-info", "agent rules", html`<p>When you revoke an agent, its rules stay on the <a href="/rules">Rules</a> page. A new agent with the same ID gets them.</p>`)}</div>`, html`<span class="sr">Actions</span>`], agents.map(a => agentRow(a, own(a.id), csrf, now, url, nameOf, usage && usage.get(a.id), approval.settings?.get(a.id))))}
+${agents === null ? html`<p class="muted empty">The list cannot be read now. Copy the ${approval.secret ? "secret" : "token"} first. Then open the <a href="/agents">Agents</a> page again.</p>`
     : agents.length ? ""
     : html`<p class="muted empty">No agents yet. Add your first one.</p>`}</section>
 ${inactive.length ? html`<details class="panel inactive"><summary>Expired and revoked <span class="count">${inactive.length}</span></summary>
 <ul>${inactive.map((a) => html`<li class="agent-row"><span class="who">${agentIcon(a.id, nameOf.client?.(a.id))}${nameOf(a.id)}</span>${pill("", "Inactive")}</li>`)}</ul></details>` : ""}
-
+${(agents ?? []).map((a) => { const own = approval.settings?.get(a.id); return own ? settingsDialog(a, own, csrf, nameOf, approval.form?.agent === a.id ? approval.form : undefined) : ""; })}
 <dialog id="add-agent" aria-labelledby="modal-title"${input ? raw(" data-retry") : ""}>
 ${dialogHeading("agent")}
 <form method="post" action="/agents">${csrfField(csrf)}

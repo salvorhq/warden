@@ -66,6 +66,8 @@ export interface Paths {
   readonly googleDir: string;
   /** <home>/notion, <home>/granola or <home>/superlist. Holds credentials.enc and key. */
   upstreamDir(connector: UpstreamConnector): string;
+  /** <home>/webhooks. Holds the key of the stored agent webhooks. */
+  readonly webhooksDir: string;
   /** <home>/web-token, <home>/web-session-key, <home>/web-sessions.json */
   readonly web: { readonly token: string; readonly sessionKey: string; readonly sessions: string };
   /** <home>/funnel.json, <home>/funnel-token, <home>/funnel-upstream-token */
@@ -159,6 +161,7 @@ export function localPaths(options: LocalPathsOptions = {}): Paths {
     legacyTokenFile: (agent) => join(home, `${agentFile(agent)}-token`),
     googleDir: join(home, "google"),
     upstreamDir: (connector) => join(home, connector),
+    webhooksDir: join(home, "webhooks"),
     web: { token: join(home, "web-token"), sessionKey: join(home, "web-session-key"), sessions: join(home, "web-sessions.json") },
     funnel: { config: join(home, "funnel.json"), token: join(home, "funnel-token"), upstreamToken: join(home, "funnel-upstream-token") },
     memory: { hmacKey: join(home, "memory-hmac.key"), machineId: join(home, "memory-machine-id") },

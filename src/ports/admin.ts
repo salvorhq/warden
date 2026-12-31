@@ -39,6 +39,26 @@ export interface AgentsAdmin {
   /** A new token. The old token stops at once. */
   rotate(id: string): Promise<string>;
   remove(id: string): Promise<boolean>;
+  /** The approval settings of one agent (HAR-144). Only self-hosted Warden has these three. undefined: no such agent. */
+  settings?(id: string): Promise<AgentSettings | undefined>;
+  /** Stores all fields or none. A wrong value throws an AgentSettingsError. `authorized` runs after the last wait and right before the change. It can throw. */
+  saveSettings?(id: string, input: AgentSettingsInput, authorized?: () => void | Promise<void>): Promise<AgentSettingsSaved>;
+  /** false: the agent has no webhook. */
+  removeWebhook?(id: string): Promise<boolean>;
+}
+
+/** `hold`: null is the default. `holdInUse`: with the limit of the client. `webhook.url`: null when Warden cannot read the stored webhook. The secret is never here. */
+export interface AgentSettings {
+  hold: number | null; holdInUse: number; maxHold: number;
+  webhook: { url: string | null; allowPrivate: boolean; readable: boolean } | null;
+}
+/** An absent field keeps its value. An empty URL or an empty secret counts as absent. */
+export interface AgentSettingsInput { hold?: number | null; webhookUrl?: string; webhookSecret?: string; newSecret?: boolean; allowPrivate?: boolean }
+/** `generatedSecret`: Warden made the secret. Show it one time. `warning`: the settings are stored, but the host has no address now. */
+export interface AgentSettingsSaved { generatedSecret?: string; warning?: "host_not_found" }
+/** The message is for the owner. `field`: the name of the form field. */
+export class AgentSettingsError extends Error {
+  constructor(readonly field: "approval_hold" | "webhook_url" | "webhook_secret", message: string) { super(message); }
 }
 
 /** The fields of a rule form, as text. The command validates them. `confirmedDrive`: the owner answered the question about full Drive access. `opened`: the connection counter of the page or the approval request of the form (self-hosted only). */

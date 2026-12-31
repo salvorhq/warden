@@ -1,0 +1,401 @@
+import { spawn } from "node:child_process";
+import { createHmac } from "node:crypto";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { AgentStore } from "../src/agents.js";
+import { SqliteAuditLog } from "../src/audit.js";
+import { openDb } from "../src/db.js";
+import { AgentSettingsError } from "../src/ports/admin.js";
+import { RequestOutcomes, RETRY_AFTER_MS } from "../src/request-outcomes.js";
+import { OutcomeDispatcher, type DispatcherOptions } from "../src/runtime/outcome-dispatcher.js";
+import { classifyAddress, parseWebhookUrl, permitted, resultOf, WebhookUrlError } from "../src/runtime/webhook-target.js";
+import { signatureOf, WebhookStore } from "../src/runtime/webhooks.js";
+import { receiver, type Answer } from "./helpers/webhook-receiver.js";
+
+/** HAR-144: the webhook settings, the address rules and the delivery. Each receiver is on 127.0.0.1, and each name is fictional. */
+const SECRET = "fictional-secret-0123456789-abcdefgh";
+const PUBLIC = "93.184.215.14";
+const cleanup: Array<() => unknown> = [];
+let dir: string;
+beforeEach(() => { dir = mkdtempSync(join(tmpdir(), "warden-hooks-")); });
+afterEach(async () => { for (const end of cleanup.splice(0).reverse()) await end(); rmSync(dir, { recursive: true, force: true }); vi.restoreAllMocks(); });
+
+function setup(resolve: (host: string) => Promise<string[]> = async () => ["127.0.0.1"]) {
+  const path = join(dir, "warden.db");
+  const db = openDb(path);
+  cleanup.push(() => db.close());
+  const clock = { now: new Date("2026-12-31T21:00:00.000Z") };
+  const now = () => clock.now;
+  const agents = new AgentStore(db, { now });
+  agents.add("bot");
+  const outcomes = new RequestOutcomes(db, now, () => undefined);
+  const lookup = { resolve };
+  const webhooks = new WebhookStore({ db, dir: join(dir, "webhooks"), agents, outcomes, now, resolve: (host) => lookup.resolve(host) });
+  const audit = new SqliteAuditLog(db);
+  const told: unknown[] = [];
+  const dispatcher = (options: DispatcherOptions = {}) => {
+    const made = new OutcomeDispatcher({ outcomes, webhooks, audit, transaction: (work) => db.transaction(work).immediate(), notify: (event) => { told.push([event.agent, event.request_id, event.status]); }, expire: () => undefined },
+      { resolve: (host) => lookup.resolve(host), now, ...options });
+    cleanup.push(() => made.close());
+    return made;
+  };
+  const record = (id = "req_a", status: "approved" | "denied" | "expired" = "approved", agent = "bot") => outcomes.record({ id, agent, created_at: now().toISOString() }, status, now().toISOString());
+  const rows = () => db.prepare("SELECT webhook_state AS state, attempts, event_id, body, agent FROM request_outcomes ORDER BY seq").all() as Array<{ state: string; attempts: number; event_id: string; body: string; agent: string }>;
+  const later = (ms: number) => { clock.now = new Date(clock.now.getTime() + ms); };
+  const entries = () => audit.tail(100).map((row) => row.entry).filter((entry) => entry.tool === "webhook_delivery");
+  return { path, db, clock, agents, outcomes, webhooks, audit, told, dispatcher, record, rows, later, entries, lookup };
+}
+async function delivery(answer?: (n: number) => Answer, options: DispatcherOptions = {}) {
+  const s = setup();
+  const hook = await receiver(answer);
+  cleanup.push(() => hook.close());
+  await s.webhooks.save("bot", { webhookUrl: hook.url, webhookSecret: SECRET, allowPrivate: true });
+  const d = s.dispatcher({ ca: hook.ca, ...options });
+  const round = async () => { d.tick(); await d.idle(); };
+  return { ...s, hook, d, round };
+}
+
+describe("the address rules", () => {
+  it.each([
+    ["127.0.0.1", "private"], ["::1", "private"], ["10.1.2.3", "private"], ["172.31.0.1", "private"], ["192.168.1.1", "private"], ["100.64.0.1", "private"], ["fd00::1", "private"],
+    ["::ffff:127.0.0.1", "private"], ["64:ff9b::7f00:1", "private"], ["2002:7f00:1::", "private"],
+    ["169.254.169.254", "never"], ["fe80::1", "never"], ["0.0.0.0", "never"], ["::", "never"], ["224.0.0.1", "never"], ["ff02::1", "never"], ["255.255.255.255", "never"], ["203.0.113.7", "never"],
+    ["100.100.100.200", "never"], ["fd00:ec2::254", "never"], ["::ffff:169.254.169.254", "never"], ["64:ff9b::a9fe:a9fe", "never"], ["2001:db8::1", "never"], ["no address", "never"],
+    [PUBLIC, "public"], ["172.32.0.1", "public"], ["2606:2800:21f:cb07::1", "public"],
+  ])("%s is %s", (address, kind) => { expect(classifyAddress(address)).toBe(kind); });
+
+  it("needs every address to be permitted", () => {
+    expect(permitted([PUBLIC, "10.0.0.1"], false)).toBe(false);
+    expect(permitted([PUBLIC, "10.0.0.1"], true)).toBe(true);
+    expect(permitted([PUBLIC, "169.254.169.254"], true)).toBe(false);
+    expect(permitted([], true)).toBe(false);
+  });
+
+  it.each(["http://hooks.example.test/", "ftp://hooks.example.test/", "https://user:pw@hooks.example.test/", "https://@hooks.example.test/", "https://hooks.example.test/#part", "https://hooks.example.test/\n", "hooks.example.test",
+    `https://hooks.example.test/${"a".repeat(2048)}`])("refuses the URL %#", (url) => {
+    // A trailing line break is only trimmed.
+    if (url.endsWith("\n")) expect(parseWebhookUrl(url).href).toBe("https://hooks.example.test/");
+    else expect(() => parseWebhookUrl(url)).toThrow(WebhookUrlError);
+  });
+
+  it.each(["127.0.0.1", "[::1]", "2130706433", "0x7f.1", "10.0.0.1", "100.64.0.1", "[fd00::1]", "[::ffff:127.0.0.1]", "[64:ff9b::7f00:1]"])("https://%s needs the permission of the owner", async (host) => {
+    const s = setup();
+    const error = await s.webhooks.save("bot", { webhookUrl: `https://${host}/x`, webhookSecret: SECRET }).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(AgentSettingsError);
+    expect(error).toMatchObject({ field: "webhook_url" });
+    expect(s.webhooks.settings("bot")!.webhook).toBeNull();
+    await s.webhooks.save("bot", { webhookUrl: `https://${host}/x`, webhookSecret: SECRET, allowPrivate: true });
+    expect(s.webhooks.settings("bot")!.webhook).toMatchObject({ allowPrivate: true });
+  });
+
+  it.each(["169.254.169.254", "[fe80::1]", "0.0.0.0", "224.0.0.1", "100.100.100.200", "[fd00:ec2::254]"])("https://%s stays refused with the permission", async (host) => {
+    const s = setup();
+    await expect(s.webhooks.save("bot", { webhookUrl: `https://${host}/x`, webhookSecret: SECRET, allowPrivate: true })).rejects.toThrow(AgentSettingsError);
+  });
+
+  it("checks the name again at each attempt, and blocks one that changed", async () => {
+    const s = await delivery();
+    s.lookup.resolve = async () => [PUBLIC];
+    await s.webhooks.save("bot", { webhookUrl: s.hook.url, allowPrivate: false });
+    s.record();
+    s.lookup.resolve = async () => [PUBLIC, "127.0.0.1"];
+    await s.round();
+    expect(s.hook.got).toEqual([]);
+    expect(s.rows()).toMatchObject([{ state: "failed", attempts: 1 }]);
+    expect(s.entries()).toMatchObject([{ status: "failed", webhook: { outcome: "blocked_address", attempt: 1 } }]);
+  });
+
+  it("a mixed answer of the name server is refused when the owner saves, and an unknown name is only a warning", async () => {
+    const mixed = setup(async () => [PUBLIC, "10.0.0.1"]);
+    await expect(mixed.webhooks.save("bot", { webhookUrl: "https://hooks.example.test/", webhookSecret: SECRET })).rejects.toThrow(AgentSettingsError);
+    mixed.lookup.resolve = async () => { throw new Error("ENOTFOUND"); };
+    expect(await mixed.webhooks.save("bot", { webhookUrl: "https://hooks.example.test/", webhookSecret: SECRET })).toEqual({ warning: "host_not_found" });
+  });
+
+  it("follows no redirect", async () => {
+    const other = await receiver();
+    cleanup.push(() => other.close());
+    const s = await delivery(() => ({ status: 302, location: `https://127.0.0.1:${other.port}/` }));
+    s.record();
+    await s.round();
+    expect([s.hook.got.length, other.got.length]).toEqual([1, 0]);
+    expect(s.entries()).toMatchObject([{ webhook: { outcome: "redirect_refused", http_status: 302 } }]);
+    expect(s.rows()).toMatchObject([{ state: "failed" }]);
+  });
+
+  it("refuses a certificate that it cannot check, and sends nothing", async () => {
+    const s = await delivery(undefined, { ca: undefined as never });
+    s.record();
+    await s.round();
+    expect(s.hook.got).toEqual([]);
+    expect(s.entries()).toMatchObject([{ webhook: { outcome: "tls_error" } }]);
+    expect(s.rows()).toMatchObject([{ state: "waiting" }]);
+  });
+});
+
+describe("one message", () => {
+  it("has exactly the five keys, the headers and a valid signature", async () => {
+    const s = await delivery();
+    s.record("req_a", "denied");
+    await s.round();
+    const [sent] = s.hook.got;
+    const [row] = s.rows();
+    expect(sent!.method).toBe("POST");
+    expect(sent!.path).toBe("/warden");
+    expect(sent!.body.toString()).toBe(row!.body);
+    const body = JSON.parse(sent!.body.toString()) as Record<string, string>;
+    expect(Object.keys(body)).toEqual(["event_id", "request_id", "agent_id", "status", "resolved_at"]);
+    expect(body).toMatchObject({ event_id: row!.event_id, request_id: "req_a", agent_id: "bot", status: "denied", resolved_at: "2026-12-31T21:00:00.000Z" });
+    expect(body.event_id).toMatch(/^evt_[A-Za-z0-9_-]{24}$/);
+    const timestamp = String(Date.parse("2026-12-31T21:00:00Z") / 1000);
+    expect(sent!.headers).toMatchObject({ "content-type": "application/json", "user-agent": "Warden-Webhook/1", "x-warden-event-id": body.event_id, "x-warden-timestamp": timestamp,
+      "x-warden-signature": signatureOf(SECRET, timestamp, sent!.body), host: `hooks.example.test:${s.hook.port}` });
+    expect(Object.keys(sent!.headers).sort()).toEqual(["connection", "content-length", "content-type", "host", "user-agent", "x-warden-event-id", "x-warden-signature", "x-warden-timestamp"]);
+    expect(row).toMatchObject({ state: "delivered", attempts: 1 });
+    expect(s.entries()).toMatchObject([{ agent: "bot", status: "ok", request_id: "req_a", items: [], question: null, purpose: null, webhook: { event_id: body.event_id, attempt: 1, outcome: "delivered", http_status: 204 } }]);
+    expect(JSON.stringify(s.entries())).not.toMatch(/hooks\.example|fictional-secret|FICTIONAL-RECEIVER/);
+  });
+
+  it("the signature has a fixed form, and the example in the documentation checks it", async () => {
+    const body = Buffer.from('{"event_id":"evt_x"}');
+    const want = createHmac("sha256", "whsec_fictional").update('1700000000.{"event_id":"evt_x"}').digest("hex");
+    expect(signatureOf("whsec_fictional", "1700000000", body)).toBe(`v1=${want}`);
+    expect(want).toMatch(/^[0-9a-f]{64}$/);
+    const doc = readFileSync(new URL("../docs/reference.md", import.meta.url), "utf8");
+    const code = /```js\n(import \{ createHmac[\s\S]*?)```/.exec(doc)![1]!;
+    const { verify } = await import(`data:text/javascript,${encodeURIComponent(code)}`) as { verify: (secret: string, headers: Record<string, string>, body: Buffer) => boolean };
+    const at = String(Math.floor(Date.now() / 1000));
+    const headers = { "x-warden-timestamp": at, "x-warden-signature": signatureOf(SECRET, at, body) };
+    expect(verify(SECRET, headers, body)).toBe(true);
+    expect(verify(SECRET, headers, Buffer.from("{}"))).toBe(false);
+    expect(verify("another", headers, body)).toBe(false);
+    const old = String(Number(at) - 301);
+    expect(verify(SECRET, { "x-warden-timestamp": old, "x-warden-signature": signatureOf(SECRET, old, body) }, body)).toBe(false);
+    expect(verify(SECRET, {}, body)).toBe(false);
+  });
+});
+
+describe("the attempts", () => {
+  it("500 and then 200: the same event and the same bytes", async () => {
+    const s = await delivery((n) => n === 0 ? 500 : 200);
+    s.record();
+    await s.round();
+    expect(s.rows()).toMatchObject([{ state: "waiting", attempts: 1 }]);
+    await s.round();
+    expect(s.hook.got).toHaveLength(1);
+    s.later(RETRY_AFTER_MS[0]!);
+    await s.round();
+    const [a, b] = s.hook.got;
+    expect(b!.body.equals(a!.body)).toBe(true);
+    expect(b!.headers["x-warden-event-id"]).toBe(a!.headers["x-warden-event-id"]);
+    expect(b!.headers["x-warden-timestamp"]).not.toBe(a!.headers["x-warden-timestamp"]);
+    expect(s.rows()).toMatchObject([{ state: "delivered", attempts: 2 }]);
+  });
+
+  it("stops after five attempts", async () => {
+    const s = await delivery(() => 503);
+    s.record();
+    for (const wait of [0, ...RETRY_AFTER_MS, 3_600_000]) { s.later(wait); await s.round(); }
+    expect(s.hook.got).toHaveLength(5);
+    expect(s.rows()).toMatchObject([{ state: "failed", attempts: 5 }]);
+    expect(s.entries().map((entry) => entry.webhook!.attempt)).toEqual(expect.arrayContaining([1, 2, 3, 4, 5]));
+  });
+
+  it("the status decides about another attempt", () => {
+    expect([408, 425, 429, 500, 503].map((status) => resultOf(status).retry)).toEqual([true, true, true, true, true]);
+    expect([301, 400, 401, 404, 410].map((status) => resultOf(status).retry)).toEqual([false, false, false, false, false]);
+    expect([200, 204].map((status) => resultOf(status).outcome)).toEqual(["delivered", "delivered"]);
+  });
+
+  it("a receiver that hangs gives a timeout, and does not stop another agent", async () => {
+    const s = await delivery((n) => n === 0 ? "hang" : 200, { attemptMs: 400 });
+    s.agents.add("second");
+    await s.webhooks.save("second", { webhookUrl: s.hook.url, webhookSecret: SECRET, allowPrivate: true });
+    s.record();
+    s.d.tick();
+    await vi.waitFor(() => expect(s.hook.got).toHaveLength(1));
+    s.later(10); // Each agent has its own time of creation.
+    s.record("req_b", "approved", "second");
+    s.d.tick();
+    await vi.waitFor(() => expect(s.rows()[1]!.state).toBe("delivered"));
+    await s.d.idle();
+    expect(s.entries().map((entry) => entry.webhook!.outcome).sort()).toEqual(["delivered", "timeout"]);
+    expect(s.rows()[0]).toMatchObject({ state: "waiting", attempts: 1 });
+  });
+
+  it("a stop during an attempt stores it as interrupted, and the next server sends the same event", async () => {
+    const s = await delivery((n) => n === 0 ? "hang" : 200);
+    s.record();
+    s.d.tick();
+    await vi.waitFor(() => expect(s.hook.got).toHaveLength(1));
+    await s.d.close();
+    expect(s.entries()).toMatchObject([{ webhook: { outcome: "interrupted" } }]);
+    const next = s.dispatcher({ ca: s.hook.ca });
+    next.tick();
+    await next.idle();
+    expect(s.hook.got[1]!.body.equals(s.hook.got[0]!.body)).toBe(true);
+    // The new server sends no old MCP notification.
+    expect(s.told).toEqual([["bot", "req_a", "approved"]]);
+  });
+
+  it("after a crash, the lease ends and the event goes out again", async () => {
+    const s = await delivery();
+    s.record();
+    expect(s.outcomes.claim(1)).toMatchObject({ attempts: 1 });
+    await s.round();
+    expect(s.hook.got).toEqual([]);
+    s.later(30_000);
+    await s.round();
+    expect(s.rows()).toMatchObject([{ state: "delivered", attempts: 2 }]);
+  });
+
+  it("two dispatchers send one event one time", async () => {
+    const s = await delivery();
+    const other = s.dispatcher({ ca: s.hook.ca });
+    s.record();
+    s.d.tick(); other.tick();
+    await Promise.all([s.d.idle(), other.idle()]);
+    expect(s.hook.got).toHaveLength(1);
+  });
+
+  it("an error of the notifications does not stop the webhook", async () => {
+    const s = await delivery();
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    vi.spyOn(s.told, "push").mockImplementation(() => { throw new Error("broken"); });
+    s.record();
+    await s.round();
+    expect(s.rows()).toMatchObject([{ state: "delivered" }]);
+  });
+});
+
+describe("the settings", () => {
+  it("a new URL is a new webhook: the events that wait never go to it", async () => {
+    const s = await delivery(() => 500);
+    s.record();
+    await s.round();
+    const other = await receiver();
+    cleanup.push(() => other.close());
+    await s.webhooks.save("bot", { webhookUrl: other.url });
+    expect(s.rows()).toMatchObject([{ state: "cancelled" }]);
+    s.later(3_600_000);
+    await s.round();
+    expect([s.hook.got.length, other.got.length]).toEqual([1, 0]);
+    // The secret stays.
+    s.record("req_b");
+    await s.round();
+    const [sent] = other.got;
+    expect(sent!.headers["x-warden-signature"]).toBe(signatureOf(SECRET, String(sent!.headers["x-warden-timestamp"]), sent!.body));
+  });
+
+  it("a change during the lookup of an attempt sends nothing to the old URL", async () => {
+    const s = await delivery();
+    s.record();
+    let go!: () => void;
+    s.lookup.resolve = () => new Promise((resolve) => { go = () => resolve(["127.0.0.1"]); });
+    s.d.tick();
+    await vi.waitFor(() => expect(go).toBeDefined());
+    s.webhooks.remove("bot");
+    go();
+    await s.d.idle();
+    expect(s.hook.got).toEqual([]);
+    expect(s.entries()).toEqual([]);
+  });
+
+  it("a new secret with the same URL signs the next attempt", async () => {
+    const s = await delivery((n) => n === 0 ? 500 : 200);
+    s.record();
+    await s.round();
+    const { generatedSecret } = await s.webhooks.save("bot", { newSecret: true });
+    expect(generatedSecret).toMatch(/^whsec_[A-Za-z0-9_-]{43}$/);
+    s.later(5_000);
+    await s.round();
+    const sent = s.hook.got[1]!;
+    expect(sent.headers["x-warden-signature"]).toBe(signatureOf(generatedSecret!, String(sent.headers["x-warden-timestamp"]), sent.body));
+  });
+
+  it("a rename keeps the webhook and the bytes, and a removal deletes both", async () => {
+    const s = await delivery();
+    s.record();
+    s.agents.rename("bot", "renamed");
+    await s.round();
+    expect(JSON.parse(s.hook.got[0]!.body.toString())).toMatchObject({ agent_id: "bot" });
+    expect(s.rows()).toMatchObject([{ agent: "renamed", state: "delivered" }]);
+    s.record("req_b", "approved", "renamed");
+    s.agents.remove("renamed");
+    s.agents.add("renamed");
+    await s.round();
+    expect(s.hook.got).toHaveLength(1);
+    expect(s.rows()).toEqual([]);
+    expect(s.webhooks.settings("renamed")!.webhook).toBeNull();
+  });
+
+  it("keeps the URL and the secret out of the database file, and the key at mode 0600", async () => {
+    const s = await delivery();
+    s.db.pragma("wal_checkpoint(TRUNCATE)");
+    const raw = readFileSync(s.path).toString("latin1");
+    expect(raw).not.toContain(SECRET);
+    expect(raw).not.toContain("hooks.example.test");
+    expect(statSync(join(dir, "webhooks", "key")).mode & 0o777).toBe(0o600);
+    expect(statSync(join(dir, "webhooks")).mode & 0o777).toBe(0o700);
+    expect(JSON.stringify(s.webhooks.settings("bot"))).not.toContain(SECRET);
+    expect(JSON.stringify(s.agents.list())).not.toMatch(/hooks\.example|webhook/);
+  });
+
+  it("a missing key ends the event, and the owner can set the webhook again", async () => {
+    const s = await delivery();
+    s.record();
+    rmSync(join(dir, "webhooks", "key"));
+    await s.round();
+    expect(s.entries()).toMatchObject([{ webhook: { outcome: "config_unreadable" } }]);
+    expect(s.webhooks.settings("bot")!.webhook).toEqual({ url: null, allowPrivate: true, readable: false });
+    expect((await s.webhooks.save("bot", { webhookUrl: s.hook.url })).generatedSecret).toMatch(/^whsec_/);
+    expect(s.webhooks.settings("bot")!.webhook).toMatchObject({ url: s.hook.url, readable: true });
+  });
+
+  it("a damaged key is not replaced", async () => {
+    const s = await delivery();
+    writeFileSync(join(dir, "webhooks", "key"), "damaged\n", { mode: 0o600 });
+    await expect(s.webhooks.save("bot", { webhookUrl: s.hook.url })).rejects.toThrow(/webhooks\/key/);
+    expect(readFileSync(join(dir, "webhooks", "key"), "utf8")).toBe("damaged\n");
+  });
+
+  it.each(["short", "x".repeat(257), `${"x".repeat(32)} y`, `${"x".repeat(32)}\n`, `${"x".repeat(32)}é`])("refuses the secret %#", async (webhookSecret) => {
+    const s = setup();
+    await expect(s.webhooks.save("bot", { webhookUrl: "https://hooks.example.test/", webhookSecret, allowPrivate: true })).rejects.toMatchObject({ field: "webhook_secret" });
+  });
+
+  it("stores all or nothing, and an ended owner session changes nothing", async () => {
+    const s = setup();
+    await expect(s.webhooks.save("bot", { hold: 56, webhookUrl: "https://hooks.example.test/", allowPrivate: true })).rejects.toMatchObject({ field: "approval_hold" });
+    await expect(s.webhooks.save("bot", { hold: 5, webhookUrl: "https://hooks.example.test/", allowPrivate: true }, () => { throw new Error("ended"); })).rejects.toThrow("ended");
+    expect(s.webhooks.settings("bot")).toEqual({ hold: null, holdInUse: 10, maxHold: 55, webhook: null });
+    expect(existsSync(join(dir, "webhooks"))).toBe(false);
+  });
+
+  it("two processes that make the key together use the same one", async () => {
+    const s = setup();
+    s.agents.add("second");
+    const script = `
+      import { openDb } from ${JSON.stringify(new URL("../src/db.ts", import.meta.url).href)};
+      import { AgentStore } from ${JSON.stringify(new URL("../src/agents.ts", import.meta.url).href)};
+      import { RequestOutcomes } from ${JSON.stringify(new URL("../src/request-outcomes.ts", import.meta.url).href)};
+      import { WebhookStore } from ${JSON.stringify(new URL("../src/runtime/webhooks.ts", import.meta.url).href)};
+      const db = openDb(process.argv[2]);
+      const store = new WebhookStore({ db, dir: process.argv[3], agents: new AgentStore(db), outcomes: new RequestOutcomes(db), resolve: async () => ["127.0.0.1"] });
+      console.log("ready");
+      process.stdin.once("data", async () => {
+        await store.save(process.argv[4], { webhookUrl: "https://hooks.example.test/" + process.argv[4], webhookSecret: ${JSON.stringify(SECRET)}, allowPrivate: true });
+        process.exit(0);
+      });`;
+    const file = join(dir, "save.mts");
+    writeFileSync(file, script);
+    const children = ["bot", "second"].map((agent) => spawn(process.execPath, ["--import", import.meta.resolve("tsx"), file, s.path, join(dir, "webhooks"), agent], { stdio: ["pipe", "pipe", "inherit"] }));
+    await Promise.all(children.map((child) => new Promise((resolve) => child.stdout.once("data", resolve))));
+    const ended = children.map((child) => new Promise((resolve) => child.once("exit", resolve)));
+    for (const child of children) child.stdin.write("go\n");
+    expect(await Promise.all(ended)).toEqual([0, 0]);
+    expect(["bot", "second"].map((agent) => s.webhooks.settings(agent)!.webhook!.url)).toEqual(["https://hooks.example.test/bot", "https://hooks.example.test/second"]);
+  }, 30_000);
+});

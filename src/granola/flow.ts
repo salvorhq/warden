@@ -558,7 +558,9 @@ export class GranolaFlow {
       // `ids` keeps a meeting that a rule allows now, because a check can still give it by that rule. `folders` has the rows of the question only.
       const isList = op.tool === "granola_list_meetings" || op.tool === "granola_list_folders";
       scope = { ...op, ...storeSets(asks), ...(isList ? storeListed(rows) : {}) };
-      request = call.ask({ question: null, items: [...askItems.values()], payload: scope });
+      request = call.ask({ question: null, items: [...askItems.values()], payload: scope, sameRead: true });
+      // An identical read that still waits: its approval covers only the rows that the owner sees, so this call goes on as check_request does.
+      if (call.reused) return this.settle(call, call.payloadOf<GranolaOperation>(request)!, request, request.purpose, _taskId, prompt);
     }
     if (request) {
       const answers: Record<string, ItemAnswer> = {};

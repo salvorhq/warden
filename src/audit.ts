@@ -86,7 +86,12 @@ export interface AuditEntry {
    * "approval_withdrawn". `items`: how many approved items changed to denied. Absent on every other entry and on old rows.
    */
   withdrawal?: { items: number };
+  /** One attempt to send a request outcome. Only on a "webhook_delivery" entry. Never the URL, the host or the secret. */
+  webhook?: WebhookDelivery;
 }
+
+export type WebhookOutcome = "delivered" | "http_error" | "timeout" | "network_error" | "tls_error" | "blocked_address" | "redirect_refused" | "config_unreadable" | "interrupted";
+export interface WebhookDelivery { event_id: string; attempt: number; outcome: WebhookOutcome; http_status?: number }
 
 export interface TrustChange {
   upstream: ToolChange["upstream"];

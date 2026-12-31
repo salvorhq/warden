@@ -213,7 +213,7 @@ export class VaultFlow {
       }
       if (ask.length) {
         // A vault request stores no payload: its items name the resources.
-        frame.call.ask({ question, items: ask, payload: undefined });
+        frame.call.ask({ question, items: ask, payload: undefined, sameRead: true });
         await this.prompt(frame);
       }
       return this.complete(frame);

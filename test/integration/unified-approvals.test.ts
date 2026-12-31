@@ -10,7 +10,7 @@ import { buildApp, type App } from "../../src/app.js";
 import { OwnerDecisionError } from "../../src/application/lifecycle.js";
 import { openDb } from "../../src/db.js";
 import { startHttp } from "../../src/http.js";
-import { FakeApprover, FICTIONAL, StubResolver, tempDb, testConfig } from "../helpers.js";
+import { FakeApprover, FICTIONAL, StubResolver, tempDb, testConfig, withoutHold } from "../helpers.js";
 import { MemorySource } from "../helpers/fake-granola.js";
 import { hostedApp } from "../helpers/hosted-app.js";
 import { fakeGoogle, IDS } from "../helpers/fake-google-fetch.js";
@@ -39,8 +39,8 @@ afterEach(async () => {
 
 async function serve(configText: string, options: { db?: ReturnType<typeof tempDb>; granola?: boolean } = {}) {
   const config = testConfig(configText);
-  const app = buildApp(config, options.db ?? tempDb(), new StubResolver({ [DOB]: FITS, [ADDRESS]: FITS }), undefined,
-    { whatsappEnabled: () => false, ...(options.granola ? { granolaSource: new MemorySource() } : {}) });
+  const app = withoutHold(buildApp(config, options.db ?? tempDb(), new StubResolver({ [DOB]: FITS, [ADDRESS]: FITS }), undefined,
+    { whatsappEnabled: () => false, ...(options.granola ? { granolaSource: new MemorySource() } : {}) }));
   for (const [key, value] of Object.entries(FICTIONAL)) app.vault.set(key, value);
   const http = await startHttp(app, config, { port: 0 });
   closers.push(() => http.close());

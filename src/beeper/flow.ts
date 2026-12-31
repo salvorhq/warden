@@ -517,9 +517,11 @@ export class BeeperFlow {
     if (!this.bound(op)) return this.finish(frame, "stale_beeper_request", { message: CHANGED });
     const send = op.op === "send";
     const request = frame.call.ask({ question: genericWords(tool), items: [requestItem()], payload: op, reuse: isWrite(op) && changeOf,
+      sameRead: isWrite(op) ? undefined : (stored: BeeperOperation) => [stored.connection, stored.denied, this.scopeOf(stored.call)],
       ...(send ? { ttlHours: SEND_TTL_HOURS, approvedMinutes: SEND_APPROVED_MINUTES } : {}) });
-    // A waiting request of the same write keeps its own facts and purpose fit.
+    // A waiting request of the same call keeps its own facts, times and purpose fit.
     frame.op = frame.call.payloadOf<BeeperOperation>(request) ?? op;
+    if (frame.call.reused) frame.call.entry.args = argsOf(frame.op);
     this.deps.onAsk?.();
     await this.prompt(frame, request);
     return this.complete(frame);

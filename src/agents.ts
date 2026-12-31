@@ -3,6 +3,7 @@ import type { SqlDatabase } from "./ports/sql.js";
 import { createHash, randomBytes } from "node:crypto";
 import { eventIdOf } from "./event-id.js";
 import { isAgentClient, isAgentLabel } from "./agent-clients.js";
+import { checkApprovalHold } from "./approval-hold.js";
 
 /**
  * A stored setting of the agent. It does not select where the owner answers: every request is in the owner's queue, and a client
@@ -21,6 +22,8 @@ export interface AgentRow {
   /** Present only on an agent that had the old native mode: its client declines each form by itself, so Warden sends it no form. */
   skips_forms?: true;
   prompt_wait_s: number | null;
+  /** The short hold in seconds (src/approval-hold.ts). Absent: the default. */
+  approval_hold_s?: number;
   created_at: string;
 }
 
@@ -34,9 +37,10 @@ interface DbRow {
   created_at: string;
   label: string | null;
   client: string | null;
+  approval_hold_s: number | null;
 }
 
-const COLUMNS = "id, approval_mode, native_approval, chat_approval, prompt_wait_s, created_at, label, client";
+const COLUMNS = "id, approval_mode, native_approval, chat_approval, prompt_wait_s, created_at, label, client, approval_hold_s";
 const ID = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
 /** The one parser for the local token shape: "wdn_" and 43 base64url characters. */
@@ -76,12 +80,12 @@ export class AgentStore {
    */
   constructor(private readonly db: SqlDatabase, private readonly options: { chatByDefault?: boolean; now?: () => Date } = {}) {}
 
-  private row({ native_approval, label, client, ...r }: DbRow): AgentRow {
+  private row({ native_approval, label, client, approval_hold_s, ...r }: DbRow): AgentRow {
     const { chatByDefault } = this.options;
     return {
       ...r, chat_approval: chatByDefault ? r.approval_mode !== "owner" : r.chat_approval === 1 && native_approval !== 1,
       ...(chatByDefault && native_approval === 1 ? { skips_forms: true as const } : {}),
-      ...(label === null ? {} : { label }), ...(client === null ? {} : { client }),
+      ...(label === null ? {} : { label }), ...(client === null ? {} : { client }), ...(approval_hold_s === null ? {} : { approval_hold_s }),
     };
   }
 
@@ -167,6 +171,9 @@ export class AgentStore {
         }
       }
       statement(this.db, "UPDATE pending_requests SET agent = ? WHERE agent = ?").run(nextId, id);
+      // The body of a stored event keeps the old ID, because each retry must send the same bytes.
+      statement(this.db, "UPDATE agent_webhooks SET agent = ? WHERE agent = ?").run(nextId, id);
+      statement(this.db, "UPDATE request_outcomes SET agent = ? WHERE agent = ?").run(nextId, id);
       return this.get(nextId)!;
     }).immediate();
   }
@@ -193,7 +200,21 @@ export class AgentStore {
     return token;
   }
 
+  /** Seconds, or null for the default. A value that the client of the agent cannot use throws an ApprovalHoldError. */
+  setApprovalHold(id: string, seconds: number | null): AgentRow {
+    const agent = this.get(id);
+    if (!agent) throw new Error(`Agent "${id}" does not exist`);
+    if (seconds !== null) checkApprovalHold(agent, seconds);
+    statement(this.db, "UPDATE agents SET approval_hold_s = ? WHERE id = ?").run(seconds, id);
+    return this.get(id)!;
+  }
+
+  /** The webhook and its events go with the agent, so a later agent with this ID gets none of them. */
   remove(id: string): boolean {
-    return statement(this.db, "DELETE FROM agents WHERE id = ?").run(id).changes > 0;
+    return this.db.transaction(() => {
+      statement(this.db, "DELETE FROM agent_webhooks WHERE agent = ?").run(id);
+      statement(this.db, "DELETE FROM request_outcomes WHERE agent = ?").run(id);
+      return statement(this.db, "DELETE FROM agents WHERE id = ?").run(id).changes > 0;
+    }).immediate();
   }
 }

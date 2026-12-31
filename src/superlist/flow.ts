@@ -506,8 +506,10 @@ export class SuperlistFlow {
       // the requests in one transaction too, so no request with its text can appear after that cleanup.
       request = handle.intent(() => {
         if (!this.connected(op)) throw new SuperlistConnectionError();
-        return handle.ask({ question: null, items: [{ uri: item, description: generic[op.tool], reason }], payload: op, reuse: op.write && changeOf });
+        return handle.ask({ question: null, items: [{ uri: item, description: generic[op.tool], reason }], payload: op, reuse: op.write && changeOf, sameRead: op.write ? undefined : true });
       });
+      // An identical read that still waits: its approval is for the stored question, so this call goes on as check_request does.
+      if (handle.reused) return this.settle(handle, handle.payloadOf<SuperlistOperation>(request)!, request, answer, prompt);
     }
     // No form opens for a request that the shared check closes below.
     if (request && prompt && decision.kind === "ask" && !this.misfit(op, seen.list) && handle.request()?.items[0]?.state === "pending") {

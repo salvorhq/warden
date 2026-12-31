@@ -50,6 +50,16 @@ export function seededVault(db: Database.Database): VaultSource {
   return vault;
 }
 
+/** Each new agent of this app gets its pending answer at once, as the owner can choose in its settings. For a test of that answer, not of the short hold. */
+export function withoutHold<T extends Pick<App, "agents">>(app: T): T {
+  const add = app.agents.add.bind(app.agents);
+  app.agents.add = (id, options) => {
+    const added = add(id, options);
+    app.agents.setApprovalHold(id, 0);
+    return added;
+  };
+  return app;
+}
 /** A call does not wait for the owner after the form, unless the test gives its own sync_wait_seconds. */
 export function testConfig(extra = ""): Config {
   const wait = /^sync_wait_seconds:/m.test(extra) ? "" : "sync_wait_seconds: 0\n";

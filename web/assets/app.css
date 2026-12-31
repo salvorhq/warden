@@ -297,6 +297,11 @@ dialog:has(#setup) { width: min(590px,94vw) }
 dialog { width: min(560px,94vw); color: var(--text); padding: 24px; box-shadow: 0 20px 60px #0009 }
 dialog::backdrop,#shade { background: #06070ac9; backdrop-filter: blur(5px) }
 dialog > .between:first-child { margin-bottom: 15px }
+.agent-settings form { gap: 18px }
+.agent-settings h2 { min-width: 0; overflow-wrap: anywhere }
+.setting { display: grid; gap: 7px; min-width: 0 }
+.setting.check { display: flex; align-items: center; gap: 10px }
+.setting [aria-invalid] { border-color: var(--red) }
 form:not(.inline,.actions,.inline-form) { display: grid; gap: 16px }
 form .actions { margin-top: 10px }
 

@@ -13,6 +13,7 @@ import { MAX_FEEDBACK_BODY } from "./feedback.js";
 import { buildMcpServer, warmToolSchemas } from "./mcp/server.js";
 import { SessionRegistry, type CloseReason, type SessionLimits } from "./mcp/sessions.js";
 import type { Authenticator, Principal } from "./ports/auth.js";
+import { OutcomeDispatcher, type DispatcherOptions } from "./runtime/outcome-dispatcher.js";
 import { isTailnetIPv4, listenUnix, validateBind } from "./transports/listen.js";
 import { authInfoOf, stillAuthorized } from "./transports/principal.js";
 import { McpOriginPolicy, type OriginPolicy } from "./transports/origin.js";
@@ -33,6 +34,8 @@ interface Session {
   getStreams: Set<ServerResponse>;
   /** The standalone GET stream is open now. */
   streamOpened: () => void;
+  standaloneStream: () => boolean;
+  isAuthorized: () => boolean;
   /** The open tool calls and pings by their JSON-RPC ID. A signal aborts when the client closed the stream of the call. */
   calls: Map<string | number, AbortSignal>;
 }
@@ -47,6 +50,8 @@ export interface HttpOptions {
   sessions?: Partial<SessionLimits> & { sweepMs?: number; now?: () => number };
   /** Listen on this Unix socket and on no TCP address. Default: `mcp.socket_path` of the config, which is unset. */
   socketPath?: string;
+  /** The timing of the request outcomes, and the resolver and the CA of a test. */
+  outcomes?: DispatcherOptions;
 }
 
 function logCatalog(agent: string): void {
@@ -135,12 +140,15 @@ export async function startHttp(
   const ports: number[] = [];
   const cleanups: Array<() => void> = [];
   let sweep: NodeJS.Timeout | undefined;
+  let dispatcher: OutcomeDispatcher | undefined;
   let closed = false;
 
   async function close(): Promise<void> {
     if (closed) return;
     closed = true;
     if (sweep) clearInterval(sweep);
+    // Before the caller closes the database: each open attempt stores its result.
+    await dispatcher?.close();
     await Promise.allSettled(sessions.drain().map(async (session) => {
       session.lifetime.abort();
       await session.server.close();
@@ -216,6 +224,9 @@ export async function startHttp(
       const negotiatedVersion = SUPPORTED_PROTOCOL_VERSIONS.includes(body.params.protocolVersion) ? body.params.protocolVersion : LATEST_PROTOCOL_VERSION;
       const standaloneStream = () => [...getStreams].some(stream => stream.statusCode === 200 && stream.headersSent &&
         !stream.destroyed && !stream.writableEnded);
+      // "Is this principal still valid": the credential still belongs to the agent, and the agent kept the approval
+      // settings that this session's tools were built for.
+      const isAuthorized = stillAuthorized(authenticator, app.agents, principal, agent);
       const server = buildMcpServer(app, config, agent, {
         signal: lifetime.signal,
         standaloneStream,
@@ -226,15 +237,13 @@ export async function startHttp(
           negotiated_protocol: negotiatedVersion,
           standalone_sse: standaloneStream(),
         }),
-        // "Is this principal still valid": the credential still belongs to the agent, and the agent kept the approval
-        // settings that this session's tools were built for.
-        isAuthorized: stillAuthorized(authenticator, app.agents, principal, agent),
+        isAuthorized,
       });
       const transport: StreamableHTTPServerTransport = new StreamableHTTPServerTransport({
         sessionIdGenerator: randomUUID,
         onsessioninitialized: (id): void => {
           if (closed) return;
-          sessions.add(id, { transport, server, principal, agentId: agent.id, lifetime, getStreams, streamOpened, calls, lastSeen: 0 });
+          sessions.add(id, { transport, server, principal, agentId: agent.id, lifetime, getStreams, streamOpened, standaloneStream, isAuthorized, calls, lastSeen: 0 });
           sessions.touch(sessions.get(id)!);
         },
         onsessionclosed: (id) => { sessions.delete(id); lifetime.abort(); },
@@ -302,6 +311,17 @@ export async function startHttp(
   clearRequests();
   sweep = setInterval(() => { sessions.sweep(); clearRequests(); }, opts.sessions?.sweepMs ?? 5 * 60 * 1000);
   sweep.unref();
+  if (app.outcomes && app.webhooks) dispatcher = new OutcomeDispatcher({ outcomes: app.outcomes, webhooks: app.webhooks, audit: app.audit,
+    transaction: (work) => app.db.transaction(work).immediate(), expire: () => { app.pending.expireAllDue(); },
+    notify: ({ agent, request_id, status }) => {
+      for (const session of sessions.forAgent(agent)) {
+        try {
+          // Without the stream, the SDK drops the message. The client then asks with check_request, as before.
+          if (!session.standaloneStream() || !session.isAuthorized()) continue;
+          void session.server.sendLoggingMessage({ level: "info", logger: "warden.requests", data: { request_id, status } }, session.transport.sessionId).catch(() => undefined);
+        } catch { /* One broken session must not stop the others. */ }
+      }
+    } }, opts.outcomes).start();
   const urls = configuredSocket ? [`unix:${configuredSocket}`] : config.bind.map((address, i) => `http://${address}:${ports[i]}/mcp`);
   return { urls, ports, close };
 }

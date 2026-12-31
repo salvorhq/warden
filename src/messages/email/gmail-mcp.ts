@@ -195,7 +195,7 @@ export class GmailMcpAdapter implements GmailAdapter {
         // Another draft, no raw text, a file or a broken structure: nobody knows if the draft names an email outside its thread.
         const headers = same && found.data.raw && !draft.listsFiles ? rawReplyHeaders(found.data.raw) : "malformed";
         if (typeof headers === "string") throw new OriginUnresolvedError();
-        return headers;
+        return { headers, raw: found.data!.raw! };
       },
       message: async (id, spend) => {
         const response = await read("get_message", { messageId: id, messageFormat: "METADATA_ONLY" }, MCP_UNITS.message, spend);

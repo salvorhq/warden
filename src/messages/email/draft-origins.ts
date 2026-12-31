@@ -10,6 +10,9 @@ import type { ReplyHeaders } from "./raw-draft.js";
  */
 export type Spend = (units: number, checkOnly?: boolean) => void;
 
+/** The reply headers of a draft, and the raw text that has them. */
+export interface RawReply { headers: ReplyHeaders; raw: string }
+
 /**
  * The one interface behind the check of the original email of a draft. The Gmail API path has all of it (GmailApiAdapter.origins).
  * The Gmail MCP path uses it too (mcpOrigins), because no metadata view of Google's MCP tools has the reply headers.
@@ -28,9 +31,9 @@ export interface DraftOriginSource {
    * Only the source of Warden Cloud has it (GmailMcpAdapter.origins). Its headers() cannot give the reply headers, and its thread() leaves
    * drafts out, so no message of thread() is a draft. This reads the reply headers of a simple draft. A draft without them, such as one with
    * an attachment, throws OriginUnresolvedError. When Google gives no RAW at all, that error is a RawUnavailableError, and when the answer
-   * lists a file, it is a RawListsFilesError.
+   * lists a file, it is a RawListsFilesError. `raw`: the whole draft as Google gives it, to compare two reads.
    */
-  replyHeaders?(draft: MessageMeta, spend: Spend): Promise<ReplyHeaders>;
+  replyHeaders?(draft: MessageMeta, spend: Spend): Promise<RawReply>;
   /**
    * Only next to replyHeaders(). Each thread with an email that has this Message-ID. The answer does not say which email that is, and it can
    * have only some emails of the thread. []: the search found nothing. An answer that is not complete throws OriginUnresolvedError.
@@ -124,6 +127,8 @@ export interface DraftCheck {
    * this content is checked. null: this path has no such content, or the check stopped before it.
    */
   content: MessageBody | null;
+  /** Only next to `content`: the RAW that this check used. null: Google gave none, or the check stopped before it. */
+  raw: string | null;
   /** Each version (draftVersion) of the other drafts of its thread that the caller gave to this check. */
   siblings: ReadonlySet<string>;
   stop: CheckStop | null;
@@ -154,11 +159,11 @@ const addressesOf = (people: readonly Addr[]): string => JSON.stringify([...new 
  */
 export const draftVersion = (m: MessageMeta): string => JSON.stringify([m.id, m.draftMessageId ?? null, m.at, m.participantsValid, m.from?.address ?? null,
   addressesOf(m.to), addressesOf(m.cc), m.bcc ? addressesOf(m.bcc) : m.bcc === null ? "unreadable" : null]);
-/** The same people and date in two answers of get_draft. The message ID counts only when both answers have it. */
+/** The same people and date in two answers of get_draft. The message ID counts only when both answers have it, so this alone never releases a draft. */
 const sameVersion = (a: MessageMeta, b: MessageMeta): boolean =>
   draftVersion({ ...a, draftMessageId: a.draftMessageId ?? b.draftMessageId }) === draftVersion({ ...b, draftMessageId: b.draftMessageId ?? a.draftMessageId });
 /** The same people, date, text and attachments in two answers with the content of one draft. An answer without its metadata proves nothing. */
-export const sameContent = (a: MessageBody, b: MessageBody): boolean => {
+const sameContent = (a: MessageBody, b: MessageBody): boolean => {
   const words = (m: MessageBody) => JSON.stringify([m.subject, m.text, m.html, m.attachments.map((file) => [file.name, file.type, file.size])]);
   return !!a.draft && !!b.draft && sameVersion(a.draft, b.draft) && words(a) === words(b);
 };
@@ -236,11 +241,27 @@ export class DraftOrigins {
     return this.once(`draft ${account.id} ${draftVersion(draft)}`, () => source.headers(draft, this.spendOf(source)));
   }
 
-  /** The content of a draft now, for its delivery. As the read of each other email of the answer, it uses no units of the checks. */
-  async current(account: Owner, draft: MessageMeta): Promise<MessageBody | null> {
+  /**
+   * The content of a draft now, for its delivery, and if it is still the draft of its check. As the read of each other email of the answer, it uses
+   * no units of the checks. null: Google does not have the draft.
+   * Gmail gives a draft another message ID with each change, so the same ID in both reads is the proof. An ID in only one of them proves nothing.
+   * Google documents no message ID and no attachments for get_draft. When both reads have no ID, the RAW must be the same as the one of the check.
+   * This read of the RAW comes last, so the content between the two is of the same draft. Google refuses the RAW of a draft with an attachment,
+   * so a new attachment shows. A draft that had no RAW in its check passed only with the proof of the audit log (createdAlone), and it must still have none.
+   */
+  async current(account: Owner, draft: MessageMeta, check: DraftCheck): Promise<{ body: MessageBody; same: boolean } | null> {
     const source = this.sourceFor(account.id);
-    if (!source?.content) throw new OriginUnresolvedError();
-    return source.content(draft, () => {});
+    if (!source?.content || !source.replyHeaders || !check.content) throw new OriginUnresolvedError();
+    const body = await source.content(draft, () => {});
+    if (!body) return null;
+    const [before, now] = [check.content.draft?.draftMessageId, body.draft?.draftMessageId];
+    if (before !== now || !sameContent(check.content, body)) return { body, same: false };
+    if (now !== undefined) return { body, same: true };
+    try { return { body, same: (await source.replyHeaders(draft, () => {})).raw === check.raw }; }
+    catch (error) {
+      if (!(error instanceof OriginUnresolvedError)) throw error;
+      return { body, same: error instanceof RawUnavailableError && check.raw === null };
+    }
   }
 
   /**
@@ -271,7 +292,7 @@ export class DraftOrigins {
    * unverified draft uses them.
    */
   async check(account: Owner, meta: MessageMeta, thread: readonly MessageMeta[], siblings: readonly MessageMeta[] = []): Promise<DraftCheck> {
-    const result: DraftCheck = { draft: true, own: [], originals: [], unknown: false, nameless: false, unverified: null, content: null, siblings: new Set(siblings.map(draftVersion)), stop: null, error: undefined };
+    const result: DraftCheck = { draft: true, own: [], originals: [], unknown: false, nameless: false, unverified: null, content: null, raw: null, siblings: new Set(siblings.map(draftVersion)), stop: null, error: undefined };
     const source = this.sourceFor(account.id);
     if (await this.kindOf(account, source, meta, thread) === "normal") return { ...result, draft: false };
     try {
@@ -306,7 +327,10 @@ export class DraftOrigins {
         // The reply headers can name an email outside the thread. Without them, the thread alone never releases the draft.
         // Without a RAW, only the audit log can say that the draft has none. Each other email of the thread still counts.
         const named = draft;
-        const reply = unverified ? NO_LINKS : await this.once(`raw ${account.id} ${draftVersion(meta)}`, () => source.replyHeaders!(named, spend)).catch((error: unknown): ReplyHeaders => {
+        const reply = unverified ? NO_LINKS : await this.once(`raw ${account.id} ${draftVersion(meta)}`, () => source.replyHeaders!(named, spend)).then(({ headers, raw }) => {
+          result.raw = raw;
+          return headers;
+        }, (error: unknown): ReplyHeaders => {
           if (!(error instanceof RawUnavailableError || error instanceof RawListsFilesError)) throw error;
           const alone = source.createdAlone?.(draft) === true;
           if (alone && error instanceof RawListsFilesError) throw error;

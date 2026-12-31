@@ -26,10 +26,13 @@ const fresh = (over: Partial<FixtureMessage> = {}) => mail("m1", { draftId: "dr1
 const KINDS: Array<[string, FixtureMessage[]]> = [["a new draft", [fresh()]], ["a reply", [fresh({ threadId: "t-bank", headers: { "In-Reply-To": "<bank@bank.example>" } }), mail("bank")]]];
 type Step = "METADATA_ONLY" | "RAW" | "FULL_CONTENT";
 
-async function world(messages: FixtureMessage[]) {
+/** The answers of Google for a draft. The documented ones have no message ID and no list of attachments. */
+const LISTED = {}, DOCUMENTED = { documentedDrafts: true };
+type FakeOptions = Omit<NonNullable<Parameters<typeof startFakeGmail>[0]>, "mailbox">;
+
+async function world(messages: FixtureMessage[], opts: FakeOptions = LISTED) {
   const mailbox = messages.map((m) => ({ ...m }));
-  // These answers list the attachments of a draft.
-  const fake = await startFakeGmail({ mailbox });
+  const fake = await startFakeGmail({ mailbox, ...opts });
   closers.push(fake.close);
   const real = globalThis.fetch;
   class Tokens extends MemoryTokens { override async fresh() { return fake.tokenFor("salvor"); } }
@@ -62,17 +65,21 @@ async function world(messages: FixtureMessage[]) {
 const drafts = (r: MessageResponse) => r.chats.flatMap((c) => c.messages).filter((m) => !m.subject?.startsWith("Email "));
 const nothingOf = (r: MessageResponse) => { expect(drafts(r)).toEqual([]); for (const word of ["Changed", "secret-budget.pdf", LAWYER]) expect(JSON.stringify(r)).not.toContain(word); };
 
-describe.each(KINDS)("%s that passed its check", (_name, messages) => {
+const CASES = KINDS.flatMap(([name, messages]) => [
+  [`${name}, with its message ID and its attachments in the answers,`, messages, LISTED, ["FULL_CONTENT", "METADATA_ONLY", "RAW", "FULL_CONTENT"]],
+  [`${name}, without its message ID and its attachments in the answers,`, messages, DOCUMENTED, ["FULL_CONTENT", "METADATA_ONLY", "RAW", "FULL_CONTENT", "RAW"]],
+] as Array<[string, FixtureMessage[], FakeOptions, Step[]]>);
+describe.each(CASES)("%s that passed its check", (_name, messages, opts, formats) => {
   it("goes out when it did not change", async () => {
-    const w = await world(messages);
+    const w = await world(messages, opts);
     const r = await w.read();
     expect(drafts(r)).toMatchObject([{ subject: "Draft", text: "Words first" }]);
     expect(r).toMatchObject({ message: null, pending: null });
-    expect(w.formats).toEqual(["FULL_CONTENT", "METADATA_ONLY", "RAW", "FULL_CONTENT"]);
+    expect(w.formats).toEqual(formats);
   });
 
   it("stays back when it gets an attachment before the delivery, and the next read asks the owner", async () => {
-    const w = await world([...messages, mail("other")]);
+    const w = await world([...messages, mail("other")], opts);
     w.changeAt("FULL_CONTENT", 2, { attachments: FILE });
     const r = await w.read();
     expect(w.before.change).toBeNull();
@@ -87,7 +94,7 @@ describe.each(KINDS)("%s that passed its check", (_name, messages) => {
 
   it.each<[string, Partial<FixtureMessage>]>([["text", { text: "Words Changed" }], ["subject", { subject: "Changed" }], ["HTML", { html: "<p>Changed</p>" }], ["Cc", { cc: [LAWYER] }],
     ["Bcc", { headers: { ...messages[0]!.headers, Bcc: LAWYER } }], ["date", { date: "2026-12-14T09:30:00Z" }]])("stays back when its %s changes before the delivery", async (_part, over) => {
-    const w = await world(messages);
+    const w = await world(messages, opts);
     w.changeAt("FULL_CONTENT", 2, over);
     const r = await w.read();
     expect(w.before.change).toBeNull();
@@ -98,7 +105,7 @@ describe.each(KINDS)("%s that passed its check", (_name, messages) => {
   });
 
   it.each<Step>(["METADATA_ONLY", "RAW"])("stays back when its text changes during the check, before %s", async (step) => {
-    const w = await world(messages);
+    const w = await world(messages, opts);
     w.changeAt(step, 1, { text: "Words Changed" });
     const r = await w.read();
     expect(w.before.change).toBeNull();
@@ -107,7 +114,7 @@ describe.each(KINDS)("%s that passed its check", (_name, messages) => {
   });
 
   it("an approved read keeps its approval, and the retry delivers the new version", async () => {
-    const w = await world(messages);
+    const w = await world(messages, opts);
     w.rule("email:work:*", "ask");
     w.changeAt("FULL_CONTENT", 2, { text: "Words Changed" });
     const r = await w.read(true);
@@ -118,13 +125,56 @@ describe.each(KINDS)("%s that passed its check", (_name, messages) => {
   });
 
   it("a Deny rule blocks a person of the new version", async () => {
-    const w = await world(messages);
+    const w = await world(messages, opts);
     w.rule(`email://addr/${LAWYER}`, "deny");
     w.changeAt("FULL_CONTENT", 2, { cc: [LAWYER], text: "Words Changed" });
     nothingOf(await w.read());
     const next = await w.read();
     nothingOf(next);
     expect(next.pending).toBeNull();
+  });
+});
+
+describe("the message ID of a draft", () => {
+  it.each(KINDS)("%s stays back when only its message ID changes before the delivery", async (_name, messages) => {
+    const w = await world(messages);
+    w.changeAt("FULL_CONTENT", 2, { id: "m2" });
+    const r = await w.read();
+    expect(w.before.change).toBeNull();
+    nothingOf(r);
+    expect(r).toMatchObject({ message: NOTE, pending: null });
+    expect(drafts(await w.read())).toHaveLength(1);
+  });
+
+  it.each([["the check", undefined, "m1"], ["the delivery", "m1", undefined]])("a draft stays back when only the read of %s has no message ID", async (_name, first, second) => {
+    const mcpDraft: Record<string, unknown> = { messageId: first };
+    const w = await world([fresh()], { mcpDraft });
+    Object.assign(w.before, { step: "FULL_CONTENT", nth: 2, change: () => { mcpDraft.messageId = second; } });
+    const r = await w.read();
+    expect(w.before.change).toBeNull();
+    nothingOf(r);
+    expect(r).toMatchObject({ message: NOTE, pending: null });
+  });
+});
+
+describe.each(KINDS)("%s without its message ID in the answers", (_name, messages) => {
+  it.each<[string, Partial<FixtureMessage>]>([["an attachment", { attachments: FILE }], ["another reply header", { headers: { "In-Reply-To": "<other@bank.example>" } }]])(
+    "stays back when it gets %s right before the last read of its RAW", async (_part, over) => {
+      const w = await world(messages, DOCUMENTED);
+      w.changeAt("RAW", 2, over);
+      const r = await w.read();
+      expect(w.before.change).toBeNull();
+      nothingOf(r);
+      expect(r).toMatchObject({ message: NOTE, pending: null });
+    });
+
+  it("stays back when only a reply header changes before the delivery", async () => {
+    const w = await world(messages, DOCUMENTED);
+    w.changeAt("FULL_CONTENT", 2, { headers: { "In-Reply-To": "<other@bank.example>" } });
+    const r = await w.read();
+    expect(w.before.change).toBeNull();
+    nothingOf(r);
+    expect(r).toMatchObject({ message: NOTE, pending: null });
   });
 });
 

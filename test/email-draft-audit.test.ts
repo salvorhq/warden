@@ -145,6 +145,21 @@ describe("a draft with an attachment that Warden created as a new email", () => 
     await released(t);
   });
 
+  it.each([["gets a file", [], FILE], ["loses its file", FILE, []]])("stays back when it %s before its delivery, and the next read releases it", async (_name, before, after) => {
+    const { t, mailbox } = await world();
+    t.show(await t.create(), { attachments: before }); t.mcp();
+    let raws = 0;
+    t.network.fault = (tool, args) => {
+      if (tool === "get_draft" && args.messageFormat === "RAW" && ++raws === 2) mailbox[0]!.attachments = after;
+      return undefined;
+    };
+    const r = await t.read();
+    expect(raws).toBe(2);
+    expect(drafts(r)).toBe(0);
+    expect(r).toMatchObject({ message: NOTE, pending: null });
+    await released(t);
+  });
+
   it("gets no question of its own, but the owner still decides an Ask rule for its people", async () => {
     const { t } = await world();
     t.show(await t.create()); t.mcp();

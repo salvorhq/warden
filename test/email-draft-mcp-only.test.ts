@@ -40,15 +40,17 @@ const plain = message("plain", { from: NEW, subject: "Plain", threadId: "t-plain
 
 const rpc = (result: Record<string, unknown>) => (id: number) => new Response(JSON.stringify({ jsonrpc: "2.0", id, result }), { headers: { "content-type": "application/json" } });
 const toolError = (code: number, status: string) => rpc({ isError: true, content: [{ type: "text", text: "Failed." }], structuredContent: { error: { code, status } } });
-/** One tools/call request that reached the network. `format`: the messageFormat. `query`: of a search for a Message-ID only. `thread`: of get_thread. */
-interface Sent { tool: string; format?: string; query?: string; thread?: string }
+/** One tools/call request that reached the network. `format`: the messageFormat. `query`: of a search for a Message-ID only. `thread`: of get_thread. `draft`: of get_draft. */
+interface Sent { tool: string; format?: string; query?: string; thread?: string; draft?: string }
 type Answer = Response | Error | ((id: number) => Response);
 /** The answer of the network in place of the one of the fake. `nth` counts the requests with the same tool and format, from 1. */
 type Fault = (request: Sent, nth: number) => Answer | undefined;
 const COST: Record<string, number> = { get_draft: 45, get_thread: 110, search_threads: 700 };
 /** The query cost of each request of the check that reached the network, also of a retry. It leaves out each read of
- * the content: the first one costs 45 units of the check, and the one of the delivery is not a part of it. */
-const costOf = (sent: Sent[]) => sent.filter((r) => r.format === "METADATA_ONLY" || r.format === "RAW" || r.query).reduce((sum, r) => sum + (COST[r.tool] ?? 0), 0);
+ * the content: the first one costs 45 units of the check, and the one of the delivery is not a part of it. The RAW of the delivery is not a part of
+ * it either: it comes right after a read of the content of its draft. */
+const ofDelivery = (sent: Sent[], at: number) => sent[at]!.format === "RAW" && sent.slice(0, at).findLast((r) => r.draft === sent[at]!.draft)?.format === "FULL_CONTENT";
+const costOf = (sent: Sent[]) => sent.filter((r, at) => r.format === "METADATA_ONLY" || r.format === "RAW" && !ofDelivery(sent, at) || r.query).reduce((sum, r) => sum + (COST[r.tool] ?? 0), 0);
 
 async function setup(mailbox: FixtureMessage[], opts: Omit<NonNullable<Parameters<typeof startFakeGmail>[0]>, "mailbox"> = {}) {
   fake = await startFakeGmail({ documentedDrafts: true, mailbox: [plain, ...mailbox], ...opts });
@@ -60,8 +62,8 @@ async function setup(mailbox: FixtureMessage[], opts: Omit<NonNullable<Parameter
     const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
     if (body?.method === "initialize") { network.sessions++; if (network.open) throw network.open; }
     if (body?.method === "tools/call") {
-      const { messageFormat, query, threadId } = body.params.arguments;
-      const request: Sent = { tool: body.params.name, format: messageFormat, ...(query?.includes("rfc822msgid:") ? { query } : {}), ...(threadId ? { thread: threadId } : {}) };
+      const { messageFormat, query, threadId, draftId } = body.params.arguments;
+      const request: Sent = { tool: body.params.name, format: messageFormat, ...(query?.includes("rfc822msgid:") ? { query } : {}), ...(threadId ? { thread: threadId } : {}), ...(draftId ? { draft: draftId } : {}) };
       sent.push(request);
       const answer = network.fault?.(request, sent.filter((r) => r.tool === request.tool && r.format === request.format && !r.query === !request.query).length);
       if (answer instanceof Error) throw answer;

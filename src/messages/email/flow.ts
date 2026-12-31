@@ -20,7 +20,7 @@ import { CATEGORIES, HOSTED_OPERATION_FORMAT, IS_DRAFT, MAX_CANDIDATES, MESSAGE_
 import type { EmailAccountRow } from "./accounts.js";
 import { folderOf, mayBeDraft, withoutBcc, type Addr, type MessageBody, type MessageMeta, type ReadBudget, type SnapshotPart } from "./adapter.js";
 import { bodyText } from "./body.js";
-import { draftVersion, DraftOrigins, sameContent, type DraftCheck } from "./draft-origins.js";
+import { draftVersion, DraftOrigins, type DraftCheck } from "./draft-origins.js";
 import type { EmailPolicy } from "./policy.js";
 import { buildGmailQuery } from "./query.js";
 import { AccountFailure, type EmailSource } from "./source.js";
@@ -527,9 +527,9 @@ export class EmailFlow {
     if (bound) return bound.body;
     const check = this.checkOf(frame, account.id, meta);
     if (!check?.content) return this.deps.source.body(account, meta.id);
-    const now = await frame.origins.current(account, meta);
-    if (!now || sameContent(check.content, now)) return now;
-    const people = now.draft ? this.peopleIn(now.draft) : [];
+    const now = await frame.origins.current(account, meta, check);
+    if (!now || now.same) return now?.body ?? null;
+    const people = now.body.draft ? this.peopleIn(now.body.draft) : [];
     if (people.length) check.originals.push(people);
     check.stop = "failed";
     check.error = new AccountFailure(account.id, "transient", "The draft changed after its check.");

@@ -1,9 +1,11 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import { hostname } from "node:os";
 import { dirname, join } from "node:path";
 import type { TLSSocket } from "node:tls";
 import { LocalConfigProvider, type ConfigProvider } from "../ports/config.js";
 import type { App } from "../app.js";
+import { DeviceStore } from "../device-pairing.js";
 import { requireHostedAdapter } from "../adapters/auth/hosted.js";
 import { createWebFetchHandler, type WebInput } from "../handlers/web.js";
 import type { AdminApi } from "../ports/admin.js";
@@ -13,6 +15,8 @@ import { purposeCheckFile, readPurposeCheck } from "../runtime/purpose-check-fil
 import { isTailnetIPv4, listenUnix } from "../transports/listen.js";
 import { WebOriginPolicy } from "../transports/origin.js";
 import { DiskAssetManifest } from "./assets.js";
+import { readWebToken } from "./auth.js";
+import { deviceApi } from "./device-api.js";
 import { LocalOwnerAuth } from "./owner-auth.js";
 import type { RouteInfo } from "./routes.js";
 
@@ -87,7 +91,14 @@ export interface WebOptions {
   socketHosts?: string[];
   /** The address of the MCP server, for the Agents page. Absent: the page shows a placeholder. */
   mcpUrl?: string;
+  /** The address of the web app for a paired iPhone (web.approval_origin). It is used only when it is also one of publicOrigins, because the server refuses every other HTTPS host. Else the first of publicOrigins is used. With no publicOrigins there is no pairing. */
+  deviceOrigin?: string;
+  /** The name of this Warden on a paired iPhone. Default: the host name of this computer. */
+  instanceName?: string;
 }
+
+/** How often the web app looks for ended pairings. A device token that no iPhone collected stays at most this long after its end. */
+const PAIRING_SWEEP_MS = 5_000;
 
 /** The most bytes of a refused form that the bridge reads and drops, so that the 413 can reach the client. More closes the connection. */
 const DRAIN_LIMIT = 1024 * 1024;
@@ -211,9 +222,18 @@ export async function startWeb(app: App, opts: WebOptions): Promise<WebServer> {
     return typeof state === "string" ? null : state;
   };
 
+  // The paired iPhones belong to the local owner token: a new token ends them.
+  const deviceStore = local ? new DeviceStore(app.db, () => readWebToken(tokenPath), now) : null;
+  // Only an address of httpsHosts: every other HTTPS host gets 421, so a QR code with it is of no use.
+  const acceptedOrigins = [...httpsHosts].map((host) => `https://${host}`);
+  const approvalOrigin = opts.deviceOrigin === undefined ? undefined : new URL(opts.deviceOrigin).origin;
+  const deviceOrigin = acceptedOrigins.find((origin) => origin === approvalOrigin) ?? acceptedOrigins[0];
+  const devices = deviceStore && { store: deviceStore, api: deviceApi(app, deviceStore, opts.instanceName ?? hostname().replace(/\.local$/i, ""), now),
+    ...(deviceOrigin ? { origin: deviceOrigin } : {}) };
+
   // One process serves one customer: the local tenant. Every owner session of the local sign-in has it.
   const core = createWebFetchHandler(app, {
-    tenant: LOCAL_TENANT, ownerAuth, admin, assets, originPolicy, httpsHosts, now, cacheNames: true, whatsappAvailable: process.platform === "darwin", ...(opts.mcpUrl ? { mcpUrl: opts.mcpUrl } : {}), ...(app.profile.hosted ? {} : { purposeCheck }), ...(local ? { signIn: local } : {}),
+    tenant: LOCAL_TENANT, ownerAuth, admin, assets, originPolicy, httpsHosts, now, cacheNames: true, whatsappAvailable: process.platform === "darwin", ...(opts.mcpUrl ? { mcpUrl: opts.mcpUrl } : {}), ...(app.profile.hosted ? {} : { purposeCheck }), ...(local ? { signIn: local } : {}), ...(devices ? { devices } : {}),
   });
 
   /** The Node bridge: the same status, the same headers (also each Set-Cookie) and the same body as the core gives. */
@@ -292,6 +312,19 @@ export async function startWeb(app: App, opts: WebOptions): Promise<WebServer> {
     throw error;
   }
   for (const host of httpsHosts) allowedHosts.add(host);
+
+  // An iPhone that never collects its token asks for nothing more, so its token must go without a request.
+  if (deviceStore) {
+    // One log line for each series of failures.
+    let failed = false;
+    const sweep = () => {
+      try { deviceStore.sweep(); failed = false; } catch { if (!failed) console.error("[warden-web] warning: the ended pairings could not be removed. Warden tries again."); failed = true; }
+    };
+    sweep();
+    const timer = setInterval(sweep, PAIRING_SWEEP_MS);
+    timer.unref();
+    cleanups.push(() => clearInterval(timer));
+  }
 
   return { port, urls, routes: core.routes, close: closeAll };
 }

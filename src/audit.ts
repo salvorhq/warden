@@ -76,10 +76,11 @@ export interface AuditEntry {
    */
   write?: WriteAudit;
   /**
-   * Who gave an owner answer on the web approval page. Only on an "owner_decision" entry from the web app.
+   * Who gave an owner answer on the web approval page or on a paired iPhone ("device", with the device ID as the user).
+   * Only on an "owner_decision" entry from one of these two.
    * Absent on an answer of the local command and on every entry from before the web approval page.
    */
-  approved_by?: { surface: "web"; user: string };
+  approved_by?: { surface: "web" | "device"; user: string; device_name?: string };
   /**
    * The owner withdrew an approval before the delivery. Only on an "owner_decision" entry with the status
    * "approval_withdrawn". `items`: how many approved items changed to denied. Absent on every other entry and on old rows.

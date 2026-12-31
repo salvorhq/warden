@@ -37,7 +37,7 @@ export const web: Command = async (sub, rest, { io, openManaged }) => {
     ?? (hosts.some((h) => h !== "127.0.0.1") ? [tailscaleDnsName()].filter((n): n is string => Boolean(n)) : []);
   const origins = values["public-origin"] ?? webConfig.public_origins;
   const mcpUrl = localMcpUrl(config);
-  const web = await startWeb(app, { hosts, hostNames: names, publicOrigins: origins, port, ...(mcpUrl ? { mcpUrl } : {}) });
+  const web = await startWeb(app, { hosts, hostNames: names, publicOrigins: origins, port, ...(mcpUrl ? { mcpUrl } : {}), ...(webConfig.approval_origin ? { deviceOrigin: webConfig.approval_origin } : {}) });
   for (const o of origins) io.out(`The Warden web app is served at ${o}/ through the local HTTPS proxy`);
   for (const u of web.urls) io.out(`The Warden web app listens on ${u}`);
   io.out("Run warden token show web to show the access token.");

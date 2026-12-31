@@ -4,6 +4,7 @@
  */
 import type { App } from "../app.js";
 import { AuditChainMonitor, type ChainOptions, type ChainStatus } from "../application/audit-chain.js";
+import { revokeAllDevices } from "../device-pairing.js";
 import { calendarAccess } from "../calendar/accounts.js";
 import { driveAccess } from "../drive/accounts.js";
 import type { CheckResult } from "../messages/types.js";
@@ -165,7 +166,7 @@ export function localAdmin(app: App, options: LocalAdminOptions): LocalAdmin {
     webToken: {
       path: tokenPath,
       ensure: async () => ensureWebToken(tokenPath),
-      rotate: async () => rotateWebToken(tokenPath),
+      rotate: async () => { const token = rotateWebToken(tokenPath); revokeAllDevices(app.db, now); return token; },
     },
     ...(app.beeper ? { beeper: app.beeper.admin } : {}),
   };

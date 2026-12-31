@@ -67,10 +67,12 @@ export const HOSTED_WITHDRAWN_QUESTION = "The owner withdrew an approval.";
 
 /** Who gave an owner answer, when it did not come from the local command. Absent on every entry of the local command and on old rows. */
 export interface ApprovedBy {
-  /** The surface that took the answer. */
-  surface: "web";
-  /** The owner session's user. Local: "owner". */
+  /** The surface that took the answer. "device": a paired iPhone, with a signed decision. */
+  surface: "web" | "device";
+  /** The owner session's user. Local: "owner". For "device": the ID of the paired device. */
   user: string;
+  /** Only for "device": its name at the time of the answer. */
+  device_name?: string;
 }
 
 /** How one tool call starts: the fields of its audit entry that are known before any work. */
@@ -994,8 +996,8 @@ export class Lifecycle {
       this.deps.audit.append(auditEntry(this.storedBy(request), {
         ts: this.now().toISOString(), agent: request.agent, tool: "owner_decision", purpose: request.purpose, task_id: request.task_id, jev: null,
         approval_path: "owner", weak: false, status: "decision_recorded", request_id: id, ...entry,
-        // Only an answer from the web page names its surface. An answer of the local command has no such field, as before.
-        ...(by ? { approved_by: { surface: by.surface, user: by.user } } : {}),
+        // Only an answer from the web page or a paired iPhone names its surface. An answer of the local command has no such field, as before.
+        ...(by ? { approved_by: { surface: by.surface, user: by.user, ...(by.device_name === undefined ? {} : { device_name: by.device_name }) } } : {}),
       }, request.payload));
       return result;
     });
@@ -1031,7 +1033,7 @@ export class Lifecycle {
         items: changed.map((uri) => ({ resource: uri, rule: "approval withdrawn", decision: "deny" as const, approval: "deny" as const, outcome: "denied", delivered_count: 0 })),
         approval_path: "owner", weak: false, status: "approval_withdrawn", request_id: id,
         ...(source !== undefined ? { source } : {}),
-        ...(by ? { approved_by: { surface: by.surface, user: by.user } } : {}),
+        ...(by ? { approved_by: { surface: by.surface, user: by.user, ...(by.device_name === undefined ? {} : { device_name: by.device_name }) } } : {}),
         withdrawal: { items: changed.length },
       }, request.payload));
       return { changed: changed.length };

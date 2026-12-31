@@ -9,6 +9,7 @@
  */
 import { isAgentLabel, type AgentIdentity } from "../agent-clients.js";
 import type { AuditEntry } from "../audit.js";
+import type { DeviceStore } from "../device-pairing.js";
 import type { ChainStatus } from "../application/audit-chain.js";
 import { OwnerDecisionError, withdrawableItems, withdrawalVersion } from "../application/lifecycle.js";
 import { SettingRefusedError, type AdminApi } from "../ports/admin.js";
@@ -33,10 +34,12 @@ import { attentionItems, BEEPER_DISCONNECT_WARNING, cloudConnectors, connections
 import { loginPage } from "../web/pages/login.js";
 import { confirmPage, DASHBOARD, noticePage, type Confirmation, type NoticeLink } from "../web/pages/notice.js";
 import { connectorOf, driveAccess, editRulePage, fullDriveQuestion, ruleLabels, ruleRemoval, ruleReturn, rulesPage, vaultDefaultOf, type RuleSource } from "../web/pages/rules.js";
+import { devicesPage, pairingState, pairPage, revokeDeviceQuestion } from "../web/pages/devices.js";
 import { settingsPage } from "../web/pages/settings.js";
 import { listWithin, TARGET_WAIT_MS, targetCache, type TargetLister, type TargetOption } from "../web/pickers.js";
 import { AGENT_PATTERN, checkRuleInput, FullDriveUnconfirmedError, newFullDriveAgent, RuleInputError } from "../web/rule-changes.js";
 import { PASS, RouteTable, type RouteInfo, type RouteResult } from "../web/routes.js";
+import type { DeviceRoute } from "../web/device-api.js";
 import { isServiceId } from "../web/services.js";
 import { sameSecret } from "../web/same-secret.js";
 import { exactChat, isTargetKind, kindOf, resolveTarget, TargetError } from "../web/targets.js";
@@ -55,6 +58,9 @@ const csvField = (value: unknown): string => {
 };
 /** The most requests that one bulk answer takes. */
 const MAX_BULK = 100;
+const DEVICE_API = "/api/device/";
+/** The word of a body that the device API refuses before its route reads it. */
+const DEVICE_BODY_REFUSAL: Readonly<Record<number, string>> = Object.freeze({ 413: "payload_too_large", 415: "unsupported_media_type" });
 const REQUEST_ID = /^req_[A-Za-z0-9_-]{1,64}$/;
 
 // font-src 'self' lets the page load the self-hosted fonts. Nothing else changed.
@@ -98,6 +104,9 @@ const approvalFlash = (values: URLSearchParams): Page["flash"] => {
   if (Object.hasOwn(APPROVAL_TOAST, ok)) return { kind: "ok", text: APPROVAL_TOAST[ok]!, brief: true };
   return Object.hasOwn(APPROVAL_FLASH, ok) ? { kind: ok === "bulk-decided" ? "ok" : "warn", text: APPROVAL_FLASH[ok]! } : null;
 };
+const DEVICE_FLASH: Readonly<Record<string, string>> = Object.freeze({
+  paired: "The iPhone is confirmed.", "pairing-ended": "The pairing ended.", revoked: "The iPhone is revoked.",
+});
 const AGENT_FLASH: Readonly<Record<string, string>> = Object.freeze({
   "agent-removed": "The agent is removed. Its token does not work now.",
 });
@@ -175,6 +184,15 @@ export interface WebFetchOptions {
   mcpUrl?: string;
   /** The latest result of the purpose check, for Needs attention on the Dashboard. null: none. The hosted pages do not use it. */
   purposeCheck?: () => PurposeCheckState | null;
+  /** The paired iPhones. Only self-hosted Warden has them. Absent: no Devices page and no /api/device/ route. */
+  devices?: WebDevices;
+}
+
+export interface WebDevices {
+  store: Pick<DeviceStore, "start" | "session" | "waiting" | "devices" | "confirm" | "reject" | "revoke">;
+  api: readonly DeviceRoute[];
+  /** The HTTPS address that the phone uses. Absent: the address of the request, when that is HTTPS. */
+  origin?: string;
 }
 
 /** What a host knows of a request that the Request object does not say. */
@@ -288,14 +306,14 @@ const wantsHtml = (input: WebInput): boolean =>
   acceptsHtml(first(input.headers.accept) ?? "") && !/^\/(?:api|static)\//.test(rawPath(input));
 
 /** The pages of this app that a form can come from. Each one answers a GET. */
-const ORIGIN_PAGE = /^\/(?:|rules|rules\/[1-9][0-9]{0,15}\/edit|approvals|approvals\/req_[A-Za-z0-9_-]{1,64}|agents|connections|settings|audit|login)$/;
+const ORIGIN_PAGE = /^\/(?:|rules|rules\/[1-9][0-9]{0,15}\/edit|approvals|approvals\/req_[A-Za-z0-9_-]{1,64}|agents|connections|devices|settings|audit|login)$/;
 /** The page of a form address, when the browser does not say where the form was. */
 const parentPage = (path: string): string => {
   const area = path.split("/")[1] ?? "";
   if (area === "drive") return "/rules";
   if (area === "tool-changes") return "/settings";
   if (area === "beeper") return "/connections";
-  return ["rules", "approvals", "agents", "connections", "settings", "audit", "login"].includes(area) ? `/${area}` : "/";
+  return ["rules", "approvals", "agents", "connections", "devices", "settings", "audit", "login"].includes(area) ? `/${area}` : "/";
 };
 /**
  * The page that a form came from, for Cancel and for a new try. The Referer gives only a path of the list above, on
@@ -489,20 +507,26 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     text(res, 500, "Internal error.");
   }
 
-  async function readForm(input: WebInput): Promise<URLSearchParams> {
+  async function readBody(input: WebInput, contentType: string, name: "form" | "request"): Promise<string> {
     const type = (first(input.headers["content-type"]) ?? "").split(";")[0]!.trim().toLowerCase();
-    if (type !== "application/x-www-form-urlencoded") throw new HttpError(415, "Send a form.");
+    if (type !== contentType) throw new HttpError(415, name === "form" ? "Send a form." : "Send JSON.");
     try {
       const bytes = await readBodyLimited(input.body(), first(input.headers["content-length"]) ?? null, maxForm,
-        { tooLarge: "The form is too large.", failed: "Invalid request.", timedOut: "The form took too long." },
+        { tooLarge: `The ${name} is too large.`, failed: "Invalid request.", timedOut: `The ${name} took too long.` },
         { ...(input.signal ? { signal: input.signal } : {}), ...(formDeadline !== undefined ? { deadlineMs: formDeadline } : {}),
           used: input.used?.() === true });
-      return new URLSearchParams(utf8(bytes));
+      return utf8(bytes);
     } catch (error) {
       if (error instanceof BodyError) throw new HttpError(error.status, error.message);
       throw error;
     }
   }
+  const readForm = async (input: WebInput) => new URLSearchParams(await readBody(input, "application/x-www-form-urlencoded", "form"));
+  /** undefined: the text is no JSON. */
+  const readJson = async (input: WebInput): Promise<unknown> => {
+    const sent = await readBody(input, "application/json", "request");
+    try { return JSON.parse(sent) as unknown; } catch { return undefined; }
+  };
 
   function checkCsrf(form: URLSearchParams, expected: string): void {
     const given = form.get("csrf") ?? "";
@@ -714,7 +738,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
   /** `live` is the result of a full check in this request. It replaces the kept status, which can be older and say the opposite. */
   const settingsView = async (c: OwnerContext, flash: Page["flash"] = null, live?: Pick<ChainStatus, "ok" | "brokenAt" | "verifiedThrough" | "complete" | "lastCheck">, status = 200) =>
     c.show(status, "Settings", "settings", settingsPage({ chain: live ?? await admin.audit.chain(), head: await admin.audit.head(), modes: await admin.trust.modes(), trust: await admin.trust.state(),
-      user: hosted ? opts.hosted?.ownerEmail ?? c.session.user : c.session.user, signOut, hosted, now: now(),
+      user: hosted ? opts.hosted?.ownerEmail ?? c.session.user : c.session.user, signOut, hosted, devices: opts.devices !== undefined, now: now(),
       accepted: await admin.trust.recentAutoAccepts(20), auditExport,
       sessionTimeout: hosted ? opts.hosted?.sessionTimeout : local ? "30 days" : undefined,
       signedCheckpoint: hosted ? opts.hosted?.signedCheckpoint : undefined }, c.csrf), flash);
@@ -1131,6 +1155,61 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     }
     return removed ? redirect(c.res, "/agents?ok=agent-removed") : agentRefusal(c, 404, "This agent does not exist.");
   });
+  const devices = opts.devices;
+  if (devices) {
+    const devicesView = (c: OwnerContext, status = 200, flash: Page["flash"] = null) =>
+      c.show(status, "Devices", "settings", devicesPage(devices.store.devices(), devices.store.waiting(), c.csrf, now()), flash);
+    const tooLate = async (c: OwnerContext, message: string) => {
+      await c.current();
+      return devicesView(c, 409, { kind: "error", text: message });
+    };
+    add("devices", "GET", "/devices", "owner", (c) => {
+      const ok = c.url.searchParams.get("ok") ?? "";
+      return devicesView(c, 200, Object.hasOwn(DEVICE_FLASH, ok) ? { kind: "ok", text: DEVICE_FLASH[ok]!, brief: true } : null);
+    });
+    // The pairing code goes only into this no-store page. Never a redirect: a URL stays in the history and in logs.
+    add("devices.pair.start", "POST", "/devices/pair/start", "owner", async (c) => {
+      const origin = devices.origin ?? `${c.input.secure ? "https" : "http"}://${first(c.input.headers.host)}`;
+      await c.current();
+      // The iPhone app refuses HTTP, so a code with such an address is of no use. No session starts.
+      if (new URL(origin).protocol !== "https:") {
+        return devicesView(c, 409, { kind: "error", text: "An iPhone needs an HTTPS address. Set web.public_origins in config.yaml to the https:// Tailscale address of Warden. Restart Warden, then pair again." });
+      }
+      const started = devices.store.start();
+      const uri = `warden://pair?v=1&url=${encodeURIComponent(origin)}&code=${started.code}&fp=${started.instance_fingerprint}&id=${started.instance_id}`;
+      const loopback = ["127.0.0.1", "localhost"].includes(new URL(origin).hostname);
+      return c.show(200, "Pair iPhone", "settings", pairPage(started, uri, c.csrf, now(), loopback));
+    });
+    add("devices.pair.show", "GET", "/devices/pair/:session", "owner", (c, [id]) =>
+      send(c.res, 200, pairingState(devices.store.session(id!), c.csrf, now()).html, "text/html; charset=utf-8"));
+    add("devices.pair.confirm", "POST", "/devices/pair/:session/confirm", "owner", async (c, [id]) => {
+      await c.current();
+      return devices.store.confirm(id!) ? redirect(c.res, "/devices?ok=paired") : tooLate(c, "No iPhone waits for this confirmation. Pair it again.");
+    });
+    add("devices.pair.reject", "POST", "/devices/pair/:session/reject", "owner", async (c, [id]) => {
+      await c.current();
+      return devices.store.reject(id!) ? redirect(c.res, "/devices?ok=pairing-ended") : tooLate(c, "This pairing ended already.");
+    });
+    add("devices.revoke", "POST", "/devices/:device/revoke", "owner", async (c, [id]) => {
+      await c.current();
+      const device = devices.store.devices().find((d) => d.device_id === id);
+      if (!device) return tooLate(c, "This iPhone is not paired.");
+      if (!isConfirmed(c)) return askFirst(c, "settings", { question: revokeDeviceQuestion(device.device_name), label: "Revoke", fields: [], cancel: "/devices" });
+      return devices.store.revoke(id!) ? redirect(c.res, "/devices?ok=revoked") : tooLate(c, "This iPhone is not paired.");
+    });
+    for (const { name, method, path, handle } of devices.api) {
+      add(name, method, path, "device", async ({ input, res }, params) => {
+        try {
+          const { status, body } = await handle({ authorization: first(input.headers.authorization), params, body: () => readJson(input) });
+          return json(res, status, body);
+        } catch (error) {
+          const word = error instanceof HttpError ? DEVICE_BODY_REFUSAL[error.status] : undefined;
+          if (word === undefined) throw error;
+          return json(res, (error as HttpError).status, { error: word });
+        }
+      });
+    }
+  }
   add("settings", "GET", "/settings", "owner", (c) => settingsView(c, toolChangeFlash(c.url.searchParams)));
   // The full check changes nothing. It is a POST because it can take long on a long log.
   add("settings.verify-audit", "POST", "/settings/verify-audit", "owner", async (c) => {
@@ -1398,6 +1477,15 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     }
     const facts: OwnerRequest = { headers: input.headers, secure: input.secure };
     const open: PublicContext = { input, res, url, path, isPost, facts };
+
+    // A paired iPhone has its own token. The owner session is never read for this address, and an owner cookie gives nothing.
+    if (opts.devices && path.startsWith(DEVICE_API)) {
+      for (const { route: row, params } of table.matches("device", isPost, path)) {
+        await row.handle(open as Context, params);
+        return;
+      }
+      return json(res, 404, { error: "not_found" });
+    }
 
     // The public context has no session and no form. A public handler reads only the PublicContext part.
     for (const { route: row, params } of table.matches("public", isPost, path)) {

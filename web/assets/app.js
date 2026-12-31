@@ -1112,3 +1112,27 @@ function watchApprovals() {
   document.addEventListener("visibilitychange", visibility);
   schedule();
 }
+
+// The page with a pairing code asks for the state of its session. It shows the iPhone when it waits for the owner.
+const pairing = document.querySelector("[data-pairing]");
+if (pairing) {
+  let shown = "open";
+  const check = async () => {
+    try {
+      const response = await fetch(pairing.dataset.pairing, { cache: "no-store" });
+      // The owner signed out. The page then stops.
+      if (response.redirected) return;
+      if (!response.ok) throw new Error("no state");
+      const state = new DOMParser().parseFromString(await response.text(), "text/html").querySelector("main[data-pairing-state]");
+      const status = state.dataset.pairingState;
+      if (status !== "open" && status !== "awaiting_confirm") return void location.assign("/devices");
+      if (status !== shown) {
+        shown = status;
+        pairing.replaceChildren(...state.childNodes);
+        pairing.querySelector("h2")?.scrollIntoView({ block: "nearest" });
+      }
+    } catch { /* The next check, or the link on the page, gets the state. */ }
+    setTimeout(check, 2000);
+  };
+  setTimeout(check, 2000);
+}

@@ -6,10 +6,11 @@
  *  - "public": no owner session. Only the static files, the sign-in form and one old redirect.
  *  - "owner": the server finds the owner session first. For a POST it reads the form and checks the CSRF token of the
  *    session before it looks for the route. So no handler of an owner route runs without both checks.
+ *  - "device": a paired iPhone, with JSON in and out (src/web/device-api.ts). The owner session is never read there.
  * No route takes an agent token. An agent token is not a session cookie, so it gives no owner session.
  */
 export type RouteMethod = "GET" | "POST" | "ANY";
-export type RouteAccess = "public" | "owner";
+export type RouteAccess = "public" | "owner" | "device";
 
 /** A handler returns PASS when the route does not apply after all. The server then tries the next row. */
 export const PASS = Symbol("pass");
@@ -20,7 +21,7 @@ export interface RouteInfo {
   name: string;
   /** "GET" also serves HEAD. "ANY" serves GET, HEAD and POST. */
   method: RouteMethod;
-  /** The path, with ":id" (a number), ":request" (a request ID) or a final "*". */
+  /** The path, with ":id" (a number), ":request" (a request ID), ":session" (a pairing session), ":device" (a paired iPhone) or a final "*". */
   path: string;
   access: RouteAccess;
 }
@@ -33,11 +34,14 @@ export interface Route<Public, Owner> extends RouteInfo {
 const NUMBER = "([1-9][0-9]{0,15})";
 /** A request ID: "req_" and URL-safe base64 characters. */
 const REQUEST = "(req_[A-Za-z0-9_-]{1,64})";
+const SESSION = "(pair_[A-Za-z0-9_-]{1,64})";
+const DEVICE = "(dev_[A-Za-z0-9_-]{1,64})";
+const PARAMETERS: Readonly<Record<string, string>> = Object.freeze({ ":id": NUMBER, ":request": REQUEST, ":session": SESSION, ":device": DEVICE, "*": "(.*)" });
 
 /** The expression for a route path. Every other character must match exactly. */
 export function pathPattern(path: string): RegExp {
-  const source = path.split(/(:id|:request|\*$)/).map((part) =>
-    part === ":id" ? NUMBER : part === ":request" ? REQUEST : part === "*" ? "(.*)" : part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("");
+  const source = path.split(/(:id|:request|:session|:device|\*$)/).map((part) =>
+    Object.hasOwn(PARAMETERS, part) ? PARAMETERS[part]! : part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("");
   return new RegExp(`^${source}$`);
 }
 

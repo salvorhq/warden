@@ -4,6 +4,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { serviceLabel } from "../config.js";
+import { revokeAllDevices } from "../device-pairing.js";
 import { privateWrite, savedToken } from "../token-files.js";
 import { ensureWebToken, rotateWebToken } from "../web/auth.js";
 import { UNKNOWN, type Command, type Ctx } from "./shared.js";
@@ -57,10 +58,22 @@ async function showAgentToken(rest: string[], { io, openManaged }: Ctx): Promise
   return 0;
 }
 
-/** Print the web access token. With rotate, replace it first: every web session ends. */
-function showWebToken({ io }: Ctx, rotate: boolean): number {
+/**
+ * Print the web access token. With rotate, replace it first: every web session and every paired iPhone ends.
+ * The new file alone already stops each iPhone, so an unreadable config or database does not stop the rotation. The command
+ * then fails and does not print the token: the owner runs it again, and the next rotation revokes the same iPhones.
+ */
+function showWebToken({ io, openManaged }: Ctx, rotate: boolean): number {
   const token = rotate ? rotateWebToken() : ensureWebToken().token;
-  if (rotate) io.err("The old token and every web session no longer work.");
+  if (rotate) {
+    io.err("The old token and every web session no longer work.");
+    try { if (revokeAllDevices(openManaged().app.db)) io.err("The paired iPhones no longer work. Pair them again on the Devices page."); }
+    catch (error) {
+      io.err(`Error: Warden could not revoke the paired iPhones in its database: ${error instanceof Error ? error.message : "unknown error"}`);
+      io.err("The rotation is not complete. The new token already stops these iPhones. Correct the error, then run warden token rotate web again.");
+      return 1;
+    }
+  }
   io.out(token);
   return 0;
 }

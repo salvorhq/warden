@@ -366,12 +366,13 @@ function authorized(args: BeeperWriteOperation): boolean {
 /**
  * The authorization of a write, against the exact write and the clock of the caller. The Mac calls it before each write, whatever the
  * server checked. The end is strict: an approval has no clock tolerance. It does not know if an ID was used before.
+ * `now`: a function is read last, after the hash, so the time of the hash counts too.
  */
-export function checkBeeperAuthorization(args: BeeperWriteOperation, now: number): void {
+export function checkBeeperAuthorization(args: BeeperWriteOperation, now: number | (() => number)): void {
   if (!authorized(args)) throw new BridgeError("APPROVAL_REQUIRED");
   if (args.authorization.contentHash !== beeperWriteContentHash(args)) throw new BridgeError("CONTENT_HASH_MISMATCH");
   // A time that nobody can read is not in the future.
-  if (!(Date.parse(args.authorization.expiresAt) > now)) throw new BridgeError("APPROVAL_EXPIRED");
+  if (!(Date.parse(args.authorization.expiresAt) > (typeof now === "function" ? now() : now))) throw new BridgeError("APPROVAL_EXPIRED");
 }
 
 /** A Beeper tool with one of its own operations and valid arguments. The static lists decide first, then the authorization, then the arguments. */

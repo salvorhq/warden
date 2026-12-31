@@ -700,6 +700,25 @@ describe("the Beeper writes", () => {
         await expect(mac(() => end - 1).ask(write)).rejects.toThrow("REPLAY_DETECTED");
         expect(beeper.writes()).toEqual([]);
       });
+
+      it("closes the used approval without a call to Beeper when it ends during the last hash of the content", async () => {
+        let now = end - 1;
+        let hashed = false;
+        class SlowHash extends BeeperWrites {
+          override claim(...given: Parameters<BeeperWrites["claim"]>): void {
+            super.claim(...given);
+            // After the claim, the content hash is the first to read the text. The clock gets to the end at that moment.
+            const [write] = given;
+            const { text } = write;
+            Object.defineProperty(write, "text", { get: () => { hashed = true; now = end; return text; } });
+          }
+        }
+        const write = args();
+        await expect(mac(() => now, never, undefined, { ...localBeeper(files), writes: new SlowHash(files) }).ask(write)).rejects.toThrow("APPROVAL_EXPIRED");
+        expect(hashed).toBe(true);
+        expect(beeper.writes()).toEqual([]);
+        expect(ledger().entries).toMatchObject([{ at: end - 1, until: end, open: false }]);
+      });
     });
   });
 

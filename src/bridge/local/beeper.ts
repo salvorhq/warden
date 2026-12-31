@@ -218,7 +218,7 @@ export async function writeBeeper(local: BeeperLocal, args: BeeperWriteOperation
     unchanged();
     checkBeeperAuthorization(args, run.now());
     local.writes.claim(args, run.now);
-    try { checkBeeperAuthorization(args, run.now()); } catch (error) {
+    try { checkBeeperAuthorization(args, run.now); } catch (error) {
       // Beeper got no call, so the result is known. The approval stays used.
       local.writes.close(args);
       throw error;

@@ -3,7 +3,7 @@
 Hosted Warden cannot read WhatsApp or Beeper by itself. The bridge is a small program on your Mac. It reads these sources on your Mac and sends one answer for each approved request.
 
 - Your Mac opens the connection. You open no port on your network.
-- The bridge can only read. It cannot send, change or delete a message.
+- For WhatsApp, the bridge can only read. For Beeper, it can also write a draft and send a message that you approved. See [Beeper drafts and sends](#beeper-drafts-and-sends). It cannot change or delete a message.
 - Your rules and approvals in Hosted Warden apply to each request.
 - You can pause the bridge or revoke this Mac at any time.
 
@@ -143,14 +143,15 @@ Beeper joins networks such as Telegram, Signal and Slack in one app. The bridge 
 
 - The bridge calls the local API of Beeper on this Mac. It does not use the MCP server of Beeper.
 - It works with Beeper Desktop and with Beeper Server (the version without a window).
-- It can only read text in existing chats. It cannot send, write a draft, open an attachment or start a chat.
+- It works only with text in existing chats. It cannot open an attachment or start a chat.
+- It can write a draft and send a message only if Hosted Warden supports this. See [Beeper drafts and sends](#beeper-drafts-and-sends).
 - The Beeper token stays on this Mac. Hosted Warden never gets it.
 
 ### Set up Beeper
 
 1. Install Beeper on this Mac, and sign in.
 2. Turn on the API. In Beeper Desktop, open **Settings**, then **Integrations**.
-3. In Beeper Desktop, make a token there. Read access is sufficient. Beeper Server has no page for this: use the session token that `beeper setup --server` gives.
+3. In Beeper Desktop, make a token there. Read access is sufficient for reads. Drafts and sends need a token that can read and write. Beeper Server has no page for this: use the session token that `beeper setup --server` gives.
 4. Install Warden and run `warden setup`, if you did not do this before. WhatsApp is not necessary.
 5. Connect Beeper. Paste the token when the command asks for it.
 
@@ -214,13 +215,39 @@ An earlier version of Warden does not know the `beeper` part and then blocks all
 | `beeper_search_messages` | The messages with the given words |
 | `beeper_read_messages` | The messages of one chat, the newest page first |
 
-- An answer shows only the number of attachments. It never has a draft, a preview or a file.
+- An answer shows only the number of attachments. It never has the text of a draft, a preview or a file.
 - Beeper can merge chats of one person from more than one network. The bridge does not show a merged chat.
 - A chat that is off, blocked, merged or unknown gives the same error, so an agent does not learn which one it is.
 - The text of one message is cut after 4000 characters. The answer says so.
 - Beeper searches for whole words.
 - One answer comes from at most 1000 found messages or 2500 chats, with the hidden ones. Results after that do not show, and the answer does not say so. Then use more exact words or a time range. An answer must be complete in 15 seconds.
 - A cursor for the next page is encrypted. It works only for the same request, with the same accounts and limits. It names the next result, so new messages in a hidden chat do not move it. If that result is gone, the cursor gives an error. Then start again without a cursor.
+
+### Beeper drafts and sends
+
+| Tool | What it does | Approval |
+|---|---|---|
+| `beeper_create_draft` | Writes a new text draft in one chat | Your rules in Hosted Warden |
+| `beeper_send_draft` | Sends the text of a draft that Warden wrote | Always yours |
+| `beeper_send_message` | Sends a text message in one chat | Always yours |
+
+Your Mac does not rely on the checks of Hosted Warden. Before each write, it checks these things itself:
+
+1. The request has an approval that is not expired. A send needs your own approval. A new draft can have a grant of your draft rules instead.
+2. The approval has a SHA-256 hash of the exact write: the operation, the chat, the text, the participants and the draft. The Mac computes the hash again.
+3. Nobody used the approval or the request ID before.
+4. The local limits permit the chat, and the account still has the person that you chose.
+5. The chat is not merged and not a part of a merged chat, and you can write in it.
+6. For a draft: the chat has no draft. The bridge never overwrites one.
+7. For a send: Beeper gives the full list of participants, and they are the ones that you approved.
+8. For the send of a draft: the draft is still there and did not change.
+
+- The bridge sends the text that you approved. It never sends the text that is in Beeper at that moment.
+- The draft stays in Beeper after a send. Clear it there, or you can send the text two times.
+- One approval is one attempt. The bridge saves its use on the disk before it calls Beeper, so the approval does not work again after a restart.
+- The bridge never tries a send again. If the connection to Beeper stops during a send, the result is `SEND_OUTCOME_UNKNOWN`. Look at the chat in Beeper before you ask for a new send.
+- Hosted Warden gets the participants of a chat for your approval, and a fingerprint (SHA-256) of a draft. It does not get the text of a draft from Beeper.
+- Beeper has no call that checks a chat and sends in one step. The bridge cannot see a change in the last moment before the send.
 
 ### Remove Beeper
 
@@ -236,8 +263,8 @@ This removes the token from this Mac and turns all accounts off. Your chat limit
 
 Hosted Warden and the bridge can have different versions. The bridge learns what the server supports before it says what it can serve.
 
-1. The server names its providers in the header `warden-bridge-providers` of the WebSocket upgrade, for example `whatsapp/1,beeper/2`.
-2. The bridge announces Beeper in `hello` only if the header names it, Beeper is connected and an account is on.
+1. The server names its providers in the header `warden-bridge-providers` of the WebSocket upgrade, for example `whatsapp/1,beeper/2,beeper/3`. `beeper/2` can only read. `beeper/3` also has the drafts and the sends.
+2. The bridge announces Beeper in `hello` only if the header names it, Beeper is connected and an account is on. It announces `beeper/3` if the header names it. If the header names only `beeper/2`, it announces that version and refuses each write.
 3. The bridge announces WhatsApp to every server. On a Mac without the WhatsApp reader, it does not announce WhatsApp after you connected Beeper one time.
 4. With Beeper, the bridge also sends a random connection ID. The ID stays the same during a pause, an outage and a restart. It changes when you connect Beeper again, or when you choose an account after all accounts were off. So Hosted Warden sees each removal, also one from a time when the bridge did not run.
 5. If nothing is left to serve, the bridge sends a `hello` without a provider to a server that supports Beeper. It then stays connected and gives no data.
@@ -248,6 +275,8 @@ Hosted Warden and the bridge can have different versions. The bridge learns what
 | New, no Beeper | Each one | WhatsApp, as before |
 | New, WhatsApp and Beeper | Earlier version | WhatsApp only. Beeper starts at the first connection after the server gets its new version. |
 | New, WhatsApp and Beeper | New | Both |
+| New, with Beeper | Only `beeper/2` | Beeper reads, as before. No drafts and no sends. |
+| Only `beeper/2` | New | Beeper reads, as before. No drafts and no sends. |
 | New, only Beeper | Earlier version | No `hello`. The bridge tries again until the server supports Beeper. `pair` stops with a message. |
 
 Deploy Hosted Warden first. Then release the Mac version that has Beeper.
@@ -312,6 +341,7 @@ All files are in the `bridge` folder of your Warden folder. Only your user can r
 | `device.json` | The server address, the device ID, the label, the token and `pairId`. `pairId` is a random name that each new pair gets. It is not a secret. A pair from an earlier version of Warden has no `pairId`, and Warden then uses the device ID in its place. |
 | `policy.json` | Your limits of the chats, if you made them, and the chosen Beeper accounts |
 | `beeper.enc`, `beeper-key` | The address and the token of Beeper, encrypted, and the key |
+| `beeper-writes.json` | The used approvals and request IDs of Beeper drafts and sends, as hashes with times. It has no text and no chat. The bridge removes an entry 30 days after the write, but it always keeps one without a known result. If the file is damaged, the bridge writes nothing to Beeper. Do not delete it: an old approval could then work again until it expires. |
 | `paused` | The pause, while it is on |
 | `disconnecting` | The pause of `warden bridge disconnect`. It stays after a disconnect that did not complete, until `warden bridge resume` |
 | `pause-generation` | A random value that each pause changes. It shows the bridge a pause that is over. |

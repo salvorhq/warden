@@ -33,6 +33,10 @@ export * from "./bridge/protocol.js";
 export * from "./bridge/validate.js";
 export * from "./bridge/whatsapp-contract.js";
 export * from "./bridge/beeper-contract.js";
+// The Beeper writes: the text that a draft or a message can have, and the rules. A new draft needs no approval by default, an Allow for
+// it needs one exact chat, and every send asks (BeeperPolicy.send).
+export { checkText as checkBeeperText, MAX_TEXT as MAX_BEEPER_TEXT } from "./beeper/check-text.js";
+export { BeeperPolicy, type BeeperInput, type BeeperOp } from "./beeper/policy.js";
 export { ALL_BEEPER, beeperAccountUri, beeperChatUri, isBeeperId, isBeeperResource, parseBeeperAccount, parseBeeperChat } from "./beeper/uri.js";
 export { HOSTED_WHATSAPP_LOCATOR_KEYS, HOSTED_WHATSAPP_TYPE, hostedWhatsAppLocator, isSupportedMedia, mediaType, safeName, safeWhatsAppName, type HostedWhatsAppLocator } from "./attachments.js";
 export type { ChatRef, CheckResult, DigestEntry, Message, QueryOperation, ReadRange, SearchFilter } from "./messages/types.js";
@@ -98,7 +102,7 @@ export type { AgentCredential, Authenticator, OwnerAuth, OwnerRequest, OwnerSess
 export type { AdminApi } from "./ports/admin.js";
 // The rule writes of a hosted AdminApi (rules.create, rules.update, rules.remove). RuleChanges checks the form, and it
 // commits each change and its audit entry in one transaction. The web handler turns the four errors into its answers.
-export { FullDriveUnconfirmedError, RuleChanges, RuleInputError, type RuleInput } from "./web/rule-changes.js";
+export { checkRuleInput, checkWriteRule, FullDriveUnconfirmedError, RuleChanges, RuleInputError, type RuleInput } from "./web/rule-changes.js";
 export { RuleChangedError, RuleConflictError, type RuleRow } from "./rules.js";
 export { vaultDefaultOf, type VaultDefaultOf } from "./web/pages/rules.js";
 export type { ApprovalNotice, ApprovalNotifier } from "./ports/approval-notify.js";

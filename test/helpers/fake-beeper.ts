@@ -177,7 +177,7 @@ export const bridgeChat = (id: string, accountID: string, title: string, over: P
 export const fakeMessage = (id: string, chatID: string, accountID: string, text: string, over: object = {}) =>
   ({ ...message(id, chatID, accountID, text), timestamp: "2026-12-20T09:00:00Z", ...over });
 
-/** The bridge only reads, so this one answers GET only. It records every call. */
+/** It records every call. It takes a draft and a message, as FakeBeeper does. */
 export class FakeBridgeBeeper extends FakeBeeper {
   /** The HTTP status of each answer, when it is not 200. */
   fault: number | undefined;
@@ -200,11 +200,12 @@ export class FakeBridgeBeeper extends FakeBeeper {
 
   protected override async answer(req: IncomingMessage): Promise<{ status: number; body: unknown }> {
     const url = new URL(req.url!, "http://127.0.0.1");
-    const call: Call = { method: req.method!, path: decodeURIComponent(url.pathname), query: url.searchParams, body: undefined, auth: req.headers.authorization };
+    let raw = "";
+    for await (const chunk of req) raw += String(chunk);
+    const call: Call = { method: req.method!, path: decodeURIComponent(url.pathname), query: url.searchParams, body: raw ? JSON.parse(raw) : undefined, auth: req.headers.authorization };
     this.calls.push(call);
     await this.before?.(call);
     const error = (status: number) => ({ status, body: { message: `failed for ${BEEPER_TOKEN}` } });
-    if (call.method !== "GET") return error(500);
     if (call.auth !== `Bearer ${BEEPER_TOKEN}`) return error(401);
     if (this.fault) return error(this.fault);
     /** One page, by the limit and the cursor of the call. The cursor names the last item of the page, also when the bridge must hide that item. */
@@ -221,6 +222,16 @@ export class FakeBridgeBeeper extends FakeBeeper {
     const [, id, messages] = /^\/v1\/chats\/([^/]+)(\/messages)?$/.exec(call.path) ?? [];
     const found = this.chats.find((c) => c.id === id);
     if (!found) return error(404);
+    if (call.method !== "GET") {
+      const fault = call.method === "PATCH" ? this.patchFault : this.sendFault;
+      // Like the real failure: the write happened, and only its answer is lost.
+      if (fault === "drop") { if (call.method === "POST") this.sent.push({ chat: found.id, text: (call.body as { text: string }).text }); return { status: 0, body: null }; }
+      if (fault) return error(fault);
+      if (call.method === "PATCH" && !messages) { found.draft = { text: this.storeDraft((call.body as { draft: { text: string } }).draft.text) }; return { status: 200, body: found }; }
+      if (call.method !== "POST" || !messages) return error(405);
+      this.sent.push({ chat: found.id, text: (call.body as { text: string }).text });
+      return { status: 200, body: { chatID: found.id, ...this.receipt } };
+    }
     return { status: 200, body: messages ? paged(this.messages.filter((m) => m.chatID === id)) : found };
   }
 }

@@ -4,7 +4,7 @@
  */
 import WebSocket, { type ClientOptions, type RawData } from "ws";
 import { BRIDGE_CLOSE, BRIDGE_LIMITS, BRIDGE_PROVIDERS_HEADER, BRIDGE_TIMEOUTS, BRIDGE_WS_PATH, BridgeError, PING, type BridgeErrorCode, type BridgeMode, type HelloMessage, type NegotiatedLimits, type ProviderCapability } from "../protocol.js";
-import { BEEPER_CAPABILITY } from "../beeper-contract.js";
+import { BEEPER_CAPABILITY, isBeeperWrite } from "../beeper-contract.js";
 import { announcedCapabilities, decodeFrame, encodeMessage, parseServerMessage, utf8Bytes, type RequestEnvelope } from "../validate.js";
 import { bridgeOrigin, type BridgeDevice } from "./device.js";
 import { errorMessage, type Dispatcher } from "./dispatch.js";
@@ -275,15 +275,17 @@ export class BridgeClient {
 
       const answer = async (request: RequestEnvelope, agreed: NegotiatedLimits) => {
         active.add(request.id);
-        let text = await dispatcher.handle(request, work.signal, agreed);
+        let text = await dispatcher.handle(request, work.signal, agreed, announced.find((c) => c.provider === BEEPER_CAPABILITY.provider)?.version);
         active.delete(request.id);
         if (ended) return;
         const refused = outdated(request);
         // The pause check is the last step before the answer leaves the Mac.
         if (checkPause()) return;
-        if (refused) return refuseOutdated(request);
+        // The result of a write goes out, also when the owner disconnected Beeper since: "try again" could send the message two times.
+        if (refused && !isBeeperWrite(request.args as { op: string })) return refuseOutdated(request);
         if (utf8Bytes(text) > agreed.maxMessageBytes) text = errorMessage(request.id, "PAYLOAD_TOO_LARGE");
         socket.send(text);
+        if (refused) finish({}, BRIDGE_CLOSE.normal);
       };
 
       const onMessage = (data: RawData, isBinary: boolean) => {

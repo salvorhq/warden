@@ -4,6 +4,7 @@
  * request fails. Each failure is a BridgeError with a fixed code, so no part of a bad message reaches a log or a reply.
  */
 import { z } from "zod";
+import { checkText } from "../beeper/check-text.js";
 import { isBeeperId, parseBeeperChat } from "../beeper/uri.js";
 import { isSupportedMedia, mediaType, safeWhatsAppName } from "../attachments.js";
 import { normalize } from "../messages/query.js";
@@ -14,8 +15,8 @@ import {
   type BridgeErrorCode, type HelloAckMessage, type HelloMessage, type NegotiatedLimits, type PingMessage, type PongMessage, type ProviderCapability, type RpcErrorBody, type RpcRequest,
 } from "./protocol.js";
 import {
-  BEEPER_CAPABILITY, BEEPER_LIMITS, BEEPER_TOOL_OPERATIONS,
-  type BeeperChatRef, type BeeperMessage, type BeeperOperation, type BeeperResults, type BeeperTool,
+  BEEPER_CAPABILITY, BEEPER_LIMITS, BEEPER_TOOL_OPERATIONS, BEEPER_WRITE_CAPABILITY, beeperWriteContentHash, isBeeperWrite, participantsHash,
+  type BeeperChatRef, type BeeperMessage, type BeeperOperation, type BeeperResults, type BeeperSent, type BeeperTool, type BeeperWriteOperation,
 } from "./beeper-contract.js";
 import {
   WHATSAPP_CAPABILITY, WHATSAPP_LIMITS, WHATSAPP_TOOL_OPERATIONS,
@@ -86,7 +87,7 @@ export function validDeviceLabel(label: unknown): label is string {
 const unique = (values: readonly string[]) => new Set(values).size === values.length;
 const name = z.string().min(1).max(64);
 const capabilitySchema = z.strictObject({
-  provider: name, version: z.number().int().positive(), readOnly: z.literal(true), tools: z.array(name).min(1).max(BRIDGE_LIMITS.maxTools).refine(unique),
+  provider: name, version: z.number().int().positive(), readOnly: z.boolean(), tools: z.array(name).min(1).max(BRIDGE_LIMITS.maxTools).refine(unique),
   connection: z.string().regex(BRIDGE_ID).optional(),
 });
 const helloSchema = z.strictObject({
@@ -108,29 +109,31 @@ const ackSchema = z.strictObject({
   }).refine(compatible),
 });
 
-/** Every capability that this version knows. */
-const CAPABILITIES: readonly ProviderCapability[] = Object.freeze([WHATSAPP_CAPABILITY, BEEPER_CAPABILITY]);
+/** Every capability that this version knows. An earlier Mac knows only beeper/2, so a server names both versions of Beeper. */
+const CAPABILITIES: readonly ProviderCapability[] = Object.freeze([WHATSAPP_CAPABILITY, BEEPER_CAPABILITY, BEEPER_WRITE_CAPABILITY]);
 /** The value of BRIDGE_PROVIDERS_HEADER for a server that accepts all of them. */
 export const BRIDGE_PROVIDERS: string = CAPABILITIES.map((c) => `${c.provider}/${c.version}`).join(",");
 
 /**
  * What the Mac announces in hello. `offer`: the value of BRIDGE_PROVIDERS_HEADER. A server from before the header refuses a hello
  * with any other provider than WhatsApp, so WhatsApp needs no offer and each other provider does. An empty list tells the server
- * that the Mac serves nothing now. Only a server that names this version of Beeper accepts it. null: the Mac sends no hello.
+ * that the Mac serves nothing now. Only a server that names a version of Beeper accepts it. null: the Mac sends no hello.
+ * A Mac that has the Beeper writes announces the read-only version to a server that names only that one.
  */
 export function announcedCapabilities(available: readonly ProviderCapability[], offer: unknown): ProviderCapability[] | null {
   const offered = new Set(typeof offer === "string" ? offer.split(",").map((part) => part.trim()) : []);
   const accepts = (c: ProviderCapability) => offered.has(`${c.provider}/${c.version}`);
-  const list = available.filter((c) => c.provider === WHATSAPP_CAPABILITY.provider || accepts(c));
-  return list.length || accepts(BEEPER_CAPABILITY) ? list : null;
+  const list = available.flatMap((c): ProviderCapability[] => c.provider === WHATSAPP_CAPABILITY.provider || accepts(c) ? [c]
+    : c.provider === BEEPER_WRITE_CAPABILITY.provider && c.version === BEEPER_WRITE_CAPABILITY.version && accepts(BEEPER_CAPABILITY) ? [{ ...BEEPER_CAPABILITY, connection: c.connection }] : []);
+  return list.length || accepts(BEEPER_CAPABILITY) || accepts(BEEPER_WRITE_CAPABILITY) ? list : null;
 }
 
 /** Only the capabilities that this version knows, each one complete. The list can be empty. Only Beeper has a connection, and always. An unknown provider, version or tool fails. */
 export function parseCapabilities(value: unknown): ProviderCapability[] {
   const list = check(z.array(capabilitySchema).max(BRIDGE_LIMITS.maxProviders).refine((all) => unique(all.map((c) => c.provider))), value, "PROTOCOL_ERROR");
   for (const c of list) {
-    const known = CAPABILITIES.find((k) => k.provider === c.provider);
-    if (!known || c.version !== known.version || c.tools.length !== known.tools.length || !known.tools.every((tool) => c.tools.includes(tool))
+    const known = CAPABILITIES.find((k) => k.provider === c.provider && k.version === c.version);
+    if (!known || c.readOnly !== known.readOnly || c.tools.length !== known.tools.length || !known.tools.every((tool) => c.tools.includes(tool))
       || (c.connection !== undefined) !== (c.provider === BEEPER_CAPABILITY.provider)) throw new BridgeError("PROTOCOL_ERROR");
   }
   return list;
@@ -330,6 +333,14 @@ const denyChats = z.array(beeperChat).max(BEEPER_LIMITS.maxDenyChats).refine(uni
 const words = z.string().max(BEEPER_LIMITS.maxQueryChars).refine((v) => v.trim().length > 0);
 const cursor = z.string().max(BEEPER_LIMITS.maxCursorChars).regex(/^[A-Za-z0-9_-]+$/);
 
+/** An ID of the server. The Mac only compares it. */
+const writeId = z.string().max(BEEPER_LIMITS.maxIdChars).regex(/^[\x21-\x7e]+$/);
+const digest = z.string().regex(/^[0-9a-f]{64}$/);
+/** The owner approves the text that they see, so a hidden character is refused on both sides. */
+const writeText = z.string().refine((value) => { const found = checkText(value); return "text" in found && found.text === value; });
+const ownerApproval = z.strictObject({ kind: z.literal("owner_approved"), approvalId: writeId, contentHash: digest, expiresAt: time });
+const draftPolicy = z.strictObject({ kind: z.literal("draft_policy"), requestId: writeId, contentHash: digest, expiresAt: time });
+
 const beeperSchema = z.discriminatedUnion("op", [
   z.strictObject({ op: z.literal("listAccounts") }),
   z.strictObject({ op: z.literal("listChats"), accounts, denyChats, query: words.optional(), limit: positive.max(BEEPER_LIMITS.maxChats), cursor: cursor.optional() }),
@@ -337,24 +348,56 @@ const beeperSchema = z.discriminatedUnion("op", [
   z.strictObject({ op: z.literal("search"), accounts, denyChats, chat: beeperChat.optional(), query: words, after: time.optional(), before: time.optional(), limit: positive.max(BEEPER_LIMITS.maxSearch), cursor: cursor.optional() })
     .refine((args) => ordered({ since: args.after, until: args.before }) && (args.chat === undefined || args.accounts.includes(parseBeeperChat(args.chat)?.account ?? ""))),
   z.strictObject({ op: z.literal("read"), chat: beeperChat, limit: positive.max(BEEPER_LIMITS.maxRead), cursor: cursor.optional() }),
+  z.strictObject({ op: z.literal("createDraft"), requestId: writeId, chat: beeperChat, text: writeText, authorization: z.discriminatedUnion("kind", [ownerApproval, draftPolicy]) })
+    .refine((args) => args.authorization.kind !== "draft_policy" || args.authorization.requestId === args.requestId),
+  z.strictObject({ op: z.literal("sendDraft"), requestId: writeId, chat: beeperChat, text: writeText, participantsHash: digest, draftFingerprint: digest, authorization: ownerApproval }),
+  z.strictObject({ op: z.literal("sendMessage"), requestId: writeId, chat: beeperChat, text: writeText, participantsHash: digest, authorization: ownerApproval }),
 ]);
 
-/** A read-only Beeper tool with one of its own operations and valid arguments. The static lists decide first, then the arguments. */
+/** A write names an approval of the owner. Only a new draft can have a grant of the draft policy in its place. */
+function authorized(args: BeeperWriteOperation): boolean {
+  // The arguments can come unchecked from the wire.
+  const given: unknown = args.authorization;
+  if (!given || typeof given !== "object") return false;
+  const { kind, approvalId } = given as { kind?: unknown; approvalId?: unknown };
+  return kind === "owner_approved" ? typeof approvalId === "string" && approvalId !== "" : args.op === "createDraft" && kind === "draft_policy";
+}
+
+/**
+ * The authorization of a write, against the exact write and the clock of the caller. The Mac calls it before each write, whatever the
+ * server checked. It does not know if an ID was used before.
+ */
+export function checkBeeperAuthorization(args: BeeperWriteOperation, now: number): void {
+  if (!authorized(args)) throw new BridgeError("APPROVAL_REQUIRED");
+  if (args.authorization.contentHash !== beeperWriteContentHash(args)) throw new BridgeError("CONTENT_HASH_MISMATCH");
+  // A time that nobody can read is not in the future.
+  if (!(Date.parse(args.authorization.expiresAt) + BRIDGE_LIMITS.deadlineSkewMs > now)) throw new BridgeError("APPROVAL_EXPIRED");
+}
+
+/** A Beeper tool with one of its own operations and valid arguments. The static lists decide first, then the authorization, then the arguments. */
 export function parseBeeperOperation(tool: string, args: unknown): { tool: BeeperTool; args: BeeperOperation } {
   const op = args && typeof args === "object" ? (args as { op?: unknown }).op : undefined;
   const allowed: readonly string[] = Object.hasOwn(BEEPER_TOOL_OPERATIONS, tool) ? BEEPER_TOOL_OPERATIONS[tool as BeeperTool] : [];
   if (typeof op !== "string" || !allowed.includes(op)) throw new BridgeError("FORBIDDEN_OPERATION");
+  if (isBeeperWrite(args as { op: string }) && !authorized(args as BeeperWriteOperation)) throw new BridgeError("APPROVAL_REQUIRED");
   return { tool: tool as BeeperTool, args: check(beeperSchema, args, "INVALID_REQUEST") as BeeperOperation };
 }
 
 const shortName = z.string().max(BEEPER_LIMITS.maxNameChars);
-const beeperChatSchema = z.strictObject({ uri: beeperChat, network: shortName, title: shortName, kind: z.enum(["person", "group"]), participants: z.array(shortName).max(BEEPER_LIMITS.maxParticipants),
-  participantCount: count, lastActivityAt: time.nullable() });
+const chatFields = { uri: beeperChat, network: shortName, title: shortName, kind: z.enum(["person", "group"]), participants: z.array(shortName).max(BEEPER_LIMITS.maxParticipants),
+  participantCount: count, lastActivityAt: time.nullable() };
+const beeperChatSchema = z.strictObject(chatFields);
+const beeperDetails = z.strictObject({ ...chatFields, people: z.array(z.strictObject({ id: beeperId, name: shortName, named: z.boolean(), handles: z.array(shortName).max(3), self: z.boolean() })),
+  participantsComplete: z.boolean(), participantsHash: digest.nullable(), hasDraft: z.boolean(), draftFingerprint: digest.nullable(), isMerged: z.boolean(), isReadOnly: z.boolean(), maxTextChars: count.nullable() })
+  .refine((chat) => chat.participantsComplete ? chat.participantsHash === participantsHash(chat.people) : chat.participantsHash === null && !chat.people.length)
+  .refine((chat) => chat.hasDraft || chat.draftFingerprint === null);
+const sentSchema = z.strictObject({ sent: z.literal(true), chat: beeperChat, messageId: beeperId });
 const beeperMessages = z.strictObject({ next: cursor.nullable(), messages: z.array(z.strictObject({ chat: beeperChat, chatTitle: shortName, from: shortName, fromOwner: z.boolean(), at: time.nullable(),
   text: z.string().max(BEEPER_LIMITS.maxTextChars).nullable(), textTruncated: z.boolean(), type: shortName.nullable(), attachments: count })) });
 const BEEPER_RESULT_SCHEMA = Object.freeze({
   listAccounts: z.array(z.strictObject({ account: beeperId, network: shortName })), listChats: z.strictObject({ chats: z.array(beeperChatSchema), next: cursor.nullable() }),
-  getChat: beeperChatSchema, search: beeperMessages, read: beeperMessages,
+  getChat: z.union([beeperChatSchema, beeperDetails]), search: beeperMessages, read: beeperMessages,
+  createDraft: beeperDetails.refine((chat) => chat.hasDraft), sendDraft: sentSchema, sendMessage: sentSchema,
 });
 
 /** A result must answer its own request, as for WhatsApp. */
@@ -369,7 +412,8 @@ function beeperFits(args: BeeperOperation, result: unknown): boolean {
       const uris = (result as { chats: BeeperChatRef[] }).chats.map((c) => c.uri);
       return uris.length <= args.limit && unique(uris) && uris.every(inScope(args));
     }
-    case "getChat": return (result as BeeperChatRef).uri === args.chat;
+    case "getChat": case "createDraft": return (result as BeeperChatRef).uri === args.chat;
+    case "sendDraft": case "sendMessage": return (result as BeeperSent).chat === args.chat;
     case "search": {
       const { messages } = result as { messages: BeeperMessage[] };
       const open = inScope(args);

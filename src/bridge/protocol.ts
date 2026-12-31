@@ -70,6 +70,28 @@ export const BRIDGE_ERRORS = Object.freeze({
   PAYLOAD_TOO_LARGE: false,
   ATTACHMENT_TOO_LARGE: false,
   PROTOCOL_ERROR: false,
+  // The codes of a Beeper write. Only a connection with beeper/3 can give them. None can be tried again with the same approval.
+  /** The chat has a draft already. Nothing changed. */
+  DRAFT_EXISTS: false,
+  /** The draft is gone, or it is another one now. Nothing was sent. */
+  DRAFT_CHANGED: false,
+  /** The people in the chat are not the ones of the approval. Nothing was sent. */
+  PARTICIPANTS_CHANGED: false,
+  /** Beeper did not give each participant, so nobody can check who gets the message. Nothing was sent. */
+  PARTICIPANTS_INCOMPLETE: false,
+  /** The chat is a part of a merged chat, or nobody can write in it. Nothing was written. */
+  CHAT_NOT_WRITABLE: false,
+  APPROVAL_REQUIRED: false,
+  APPROVAL_EXPIRED: false,
+  CONTENT_HASH_MISMATCH: false,
+  /** The Mac used this approval or this request ID already. */
+  REPLAY_DETECTED: false,
+  /** Beeper refused the write, or it got no request. Nothing was written, and the approval is used. */
+  WRITE_REFUSED: false,
+  /** Beeper can have sent the message. Never send it again. */
+  SEND_OUTCOME_UNKNOWN: false,
+  /** Beeper can have written the draft. */
+  DRAFT_OUTCOME_UNKNOWN: false,
 } as const);
 export type BridgeErrorCode = keyof typeof BRIDGE_ERRORS;
 
@@ -86,9 +108,10 @@ export class BridgeError extends Error {
 export interface ProviderCapability {
   readonly provider: string;
   readonly version: number;
-  readonly readOnly: true;
+  /** false only for beeper/3 (BEEPER_WRITE_CAPABILITY). */
+  readonly readOnly: boolean;
   readonly tools: readonly string[];
-  /** Beeper only, and always there: the connection of the owner on this Mac (BEEPER_CAPABILITY in ./beeper-contract.ts). */
+  /** Beeper only, and always there: the connection of the owner on this Mac (./beeper-contract.ts). */
   readonly connection?: string | undefined;
 }
 

@@ -378,6 +378,21 @@ describe("a Beeper connection that changes between two checks of the owner's fil
     t.stop.abort();
   });
 
+  it.each([["sendMessage", true], ["getChat", false]])("after a change of the connection during %s with a write tool, the answer goes out: %s", async (op, goes) => {
+    let release!: () => void;
+    const t = online((id) => new Promise((resolve) => { release = () => resolve(`answer ${id}`); }));
+    const request = { ...beeperRpc(), tool: "beeper_send_message", args: { op } };
+    t.last().message(request);
+    t.mac.connection = NEW;
+    release();
+    await t.tick();
+    // "Try again" after a send could send it two times. The facts of a chat stay on the Mac.
+    if (goes) expect(t.last().sent.slice(1)).toEqual([`answer ${request.id}`]);
+    else expect(JSON.parse(t.last().sent[1]!)).toMatchObject({ ok: false, error: { code: "SOURCE_UNAVAILABLE" } });
+    expect(t.last().closed).toBe(1000);
+    t.stop.abort();
+  });
+
   it("answers a Beeper request on the announced connection, and a WhatsApp request also after a change of Beeper", async () => {
     const t = online();
     const beeper = beeperRpc();

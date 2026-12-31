@@ -12,8 +12,8 @@ import { DEVICE_ID, TENANT, TOKEN } from "./bridge.js";
 
 export interface Peer { socket: WebSocket; hello: HelloMessage; request: IncomingMessage }
 
-/** `old`: a server from before Beeper. It names no provider in the upgrade, and it refuses each hello with another provider. */
-export async function bridgeServer(options: { old?: boolean; limits?: Partial<NegotiatedLimits>; ack?: Partial<HelloAckMessage> } = {}) {
+/** `providers`: the value of the provider header, for example of a server that knows only beeper/2. `old`: a server from before Beeper. It names no provider in the upgrade, and it refuses each hello with another provider. */
+export async function bridgeServer(options: { old?: boolean; providers?: string; limits?: Partial<NegotiatedLimits>; ack?: Partial<HelloAckMessage> } = {}) {
   let token: string | null = TOKEN;
   let refuse: { status: number; headers?: Record<string, string> } | null = null;
   let pings = 0;
@@ -24,7 +24,7 @@ export async function bridgeServer(options: { old?: boolean; limits?: Partial<Ne
   const arrivals = new Set<() => void>();
   const wake = () => { for (const check of [...arrivals]) check(); };
   const sockets = new WebSocketServer({ noServer: true, perMessageDeflate: false });
-  if (!options.old) sockets.on("headers", (headers) => headers.push(`${BRIDGE_PROVIDERS_HEADER}: ${BRIDGE_PROVIDERS}`));
+  if (!options.old) sockets.on("headers", (headers) => headers.push(`${BRIDGE_PROVIDERS_HEADER}: ${options.providers ?? BRIDGE_PROVIDERS}`));
   const http = createServer((req, res) => {
     const known = token !== null && req.headers.authorization === `Bearer ${token}`;
     if (req.method !== "POST" || req.url !== BRIDGE_DISCONNECT_PATH) { res.writeHead(404).end(); return; }

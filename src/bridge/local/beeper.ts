@@ -1,19 +1,24 @@
 /**
- * The Beeper side of the local bridge: read only, through the local REST API of Beeper. The owner's policy on this Mac decides
+ * The Beeper side of the local bridge, through the local REST API of Beeper. The owner's policy on this Mac decides
  * first. Then the limits that Hosted Warden sent decide. A chat that is not chosen, denied, merged or unknown gives one code, so
  * the answer does not tell which one it is.
  *
  * Each call to Beeper is between two checks: the pause, the policy and the connection must be the ones from the start of the
  * request. The person in each account is checked before the read and after it. So a change by the owner during a read gives no data.
+ *
+ * A write (writeBeeper) trusts no check of Hosted Warden. It checks the authorization, the policy, the person, the people in the chat
+ * and the draft itself, marks the approval as used, and then calls Beeper one time. It never repeats that call.
  */
 import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
+import { sourceOf } from "../../beeper/text.js";
 import { beeperChatUri, parseBeeperChat } from "../../beeper/uri.js";
-import { BEEPER_LIMITS, type BeeperChatRef, type BeeperMessage, type BeeperOperation, type BeeperResult } from "../beeper-contract.js";
+import { BEEPER_LIMITS, BEEPER_WRITE_CAPABILITY, draftFingerprint, participantsHash, type BeeperChatDetails, type BeeperChatRef, type BeeperMessage, type BeeperReadOperation, type BeeperResult, type BeeperSent, type BeeperWriteOperation } from "../beeper-contract.js";
 import { BRIDGE_LIMITS, BridgeError } from "../protocol.js";
-import { utf8Bytes } from "../validate.js";
-import { BeeperClient, BeeperError, type BeeperChat, type BeeperText } from "./beeper-api.js";
+import { checkBeeperAuthorization, utf8Bytes } from "../validate.js";
+import { BeeperClient, BeeperError, type BeeperChat, type BeeperChatFacts, type BeeperText } from "./beeper-api.js";
 import { loadBeeperConnection, type BeeperConnection } from "./beeper-credentials.js";
+import { BeeperWrites } from "./beeper-writes.js";
 import type { BridgeFiles } from "./device.js";
 import { hasBeeperChoice, loadBeeperPolicy, permitsBeeper, type BeeperPolicy } from "./policy.js";
 
@@ -27,17 +32,21 @@ export interface BeeperLocal {
   /** The ID of the connection when Beeper is connected and an account is on, or null. Local files only. With null, the bridge does not announce Beeper. */
   serving(): string | null;
   ready(): boolean;
+  /** The used approvals. */
+  readonly writes: BeeperWrites;
 }
 
 export function localBeeper(files: BridgeFiles): BeeperLocal {
   const connection = () => loadBeeperConnection(files);
   const policy = () => loadBeeperPolicy(files);
   const serving = () => { try { return policy().accounts.size > 0 ? connection()?.id ?? null : null; } catch { return null; } };
-  return { connection, policy, used: () => existsSync(files.beeper) || hasBeeperChoice(files), serving, ready: () => serving() !== null };
+  return { connection, policy, used: () => existsSync(files.beeper) || hasBeeperChoice(files), serving, ready: () => serving() !== null, writes: new BeeperWrites(files) };
 }
 
 /** `check` throws after a stop, after the deadline and after a pause since the request arrived. */
 export interface BeeperRun { signal: AbortSignal; check(): void }
+/** `began`: called right before the one call that writes. From then on, only the result of that call can be the answer. */
+export interface BeeperWriteRun extends BeeperRun { now(): number; began(): void }
 
 /** Beeper gives at most 20 found messages at a time. */
 const PAGE = Object.freeze({ chats: 50, search: 20 });
@@ -50,7 +59,8 @@ const MAX_ITEMS_BYTES = BRIDGE_LIMITS.maxResultBytes - 8_192;
 const denied = () => new BridgeError("LOCAL_POLICY_DENIED");
 const unavailable = () => new BridgeError("SOURCE_UNAVAILABLE");
 
-export async function readBeeper(local: BeeperLocal, args: BeeperOperation, run: BeeperRun): Promise<BeeperResult> {
+/** The owner's choices at the start of one request, and the calls to Beeper that are only good while these stay the same. */
+function session(local: BeeperLocal, run: BeeperRun) {
   const now = () => {
     const policy = local.policy();
     const connection = local.connection();
@@ -80,18 +90,25 @@ export async function readBeeper(local: BeeperLocal, args: BeeperOperation, run:
     return result;
   };
   /** Opens one chat by its exact ID. The policy decides before Beeper gets a call. */
-  const direct = async <T>(uri: string, work: (chat: BeeperChat) => Promise<T>): Promise<T> => {
+  const openChat = async <C extends BeeperChat, T>(uri: string, get: (client: BeeperClient, chat: string) => Promise<C>, work: (chat: C) => Promise<T>): Promise<T> => {
     if (!permitsBeeper(policy, uri)) throw denied();
     const target = parseBeeperChat(uri)!;
     const open = await live([target.account]);
     if (!open.size) throw denied();
     return during(open, async () => {
-      const chat = await ask((c) => c.chat(target.chat)).catch((error: unknown) => { throw error instanceof BeeperError && error.kind === "not_found" ? denied() : error; });
+      const chat = await ask((c) => get(c, target.chat)).catch((error: unknown) => { throw error instanceof BeeperError && error.kind === "not_found" ? denied() : error; });
       // Beeper also takes a short local ID. Only the full one counts.
       if (chat.id !== target.chat || chat.account !== target.account || chat.merged) throw denied();
       return work(chat);
     });
   };
+  return { policy, connection, client, unchanged, ask, live, during, openChat };
+}
+
+/** `version`: the version of Beeper in the hello. Version 2 gives getChat without the facts for a write. */
+export async function readBeeper(local: BeeperLocal, args: BeeperReadOperation, run: BeeperRun, version: number): Promise<BeeperResult> {
+  const { policy, connection, unchanged, ask, live, during, openChat } = session(local, run);
+  const direct = <T>(uri: string, work: (chat: BeeperChat) => Promise<T>): Promise<T> => openChat(uri, (c, chat) => c.chat(chat), work);
 
   switch (args.op) {
     case "listAccounts": {
@@ -99,7 +116,7 @@ export async function readBeeper(local: BeeperLocal, args: BeeperOperation, run:
       unchanged();
       return [...open].map(([account, network]) => ({ account, network: short(network) }));
     }
-    case "getChat": return direct(args.chat, async (chat) => chatRef(chat));
+    case "getChat": return version >= BEEPER_WRITE_CAPABILITY.version ? openChat(args.chat, (c, chat) => c.facts(chat), async (chat) => detailsOf(chat)) : direct(args.chat, async (chat) => chatRef(chat));
     case "read": {
       const pages = cursors(connection, ["read", args.chat]);
       const start = pages.open(args.cursor);
@@ -169,6 +186,64 @@ export async function readBeeper(local: BeeperLocal, args: BeeperOperation, run:
   }
 }
 
+/* ---------- The writes ---------- */
+
+/** The statuses that prove that Beeper did not write. A time-out, a server error and an answer that Warden cannot read prove nothing. */
+const DRAFT_REFUSED: ReadonlySet<number | undefined> = new Set([400, 401, 403, 404, 405, 409, 413, 422, 429]);
+const SEND_REFUSED: ReadonlySet<number | undefined> = new Set([401, 403, 404, 405, 429]);
+
+/** Whether this chat, as Beeper gives it now, is still the one of the write. */
+function checkChat(args: BeeperWriteOperation, chat: BeeperChatFacts): void {
+  if (chat.merged || chat.inMerged || chat.readOnly) throw new BridgeError("CHAT_NOT_WRITABLE");
+  if (chat.maxText !== null && args.text.length > chat.maxText) throw new BridgeError("INVALID_REQUEST");
+  if (args.op === "createDraft") {
+    if (chat.draft) throw new BridgeError("DRAFT_EXISTS");
+    return;
+  }
+  const people = detailsOf(chat).participantsHash;
+  if (people === null) throw new BridgeError("PARTICIPANTS_INCOMPLETE");
+  if (people !== args.participantsHash) throw new BridgeError("PARTICIPANTS_CHANGED");
+  if (args.op === "sendDraft" && fingerprintOf(chat) !== args.draftFingerprint) throw new BridgeError("DRAFT_CHANGED");
+}
+
+export async function writeBeeper(local: BeeperLocal, args: BeeperWriteOperation, run: BeeperWriteRun): Promise<BeeperChatDetails | BeeperSent> {
+  run.check();
+  checkBeeperAuthorization(args, run.now());
+  local.writes.check(args);
+  return local.writes.inOrder(args.chat, async () => {
+    const { client, unchanged, ask, openChat } = session(local, run);
+    // It checks the person in the account before the chat and again after it, as the last question to Beeper before the write.
+    const chat = await openChat(args.chat, (c, id) => c.facts(id), async (found) => { checkChat(args, found); return found; });
+    // Nothing waits from here to the call. The time of the approval can end while Beeper answers.
+    checkBeeperAuthorization(args, run.now());
+    unchanged();
+    local.writes.claim(args, run.now());
+    run.began();
+    let message: string | null = null;
+    try {
+      // The approved text, never the text in Beeper.
+      if (args.op === "createDraft") await client.draft(chat.id, args.text);
+      else message = await client.send(chat.id, args.text);
+    } catch (error) {
+      const draft = args.op === "createDraft";
+      const refused = error instanceof BeeperError && (error.unsent || (draft ? DRAFT_REFUSED : SEND_REFUSED).has(error.status));
+      // Without proof, the entry stays open, and the approval stays used for good.
+      if (!refused) throw new BridgeError(draft ? "DRAFT_OUTCOME_UNKNOWN" : "SEND_OUTCOME_UNKNOWN");
+      local.writes.close(args);
+      throw new BridgeError(draft && error.status === 409 ? "DRAFT_EXISTS" : "WRITE_REFUSED");
+    }
+    local.writes.close(args);
+    if (message !== null) return { sent: true, chat: args.chat, messageId: message };
+    // Beeper can keep the draft as rich text, so its fingerprint is the one of what Beeper keeps now. null: no send of this draft is possible.
+    let stored: string | null = null;
+    try {
+      const { draft } = await ask((c) => c.facts(chat.id));
+      if (draft && !draft.attachments && sourceOf(draft.text, draftFingerprint(args.text)) !== null) stored = draftFingerprint(draft.text);
+    } catch { /* The draft is there. */ }
+    return { ...detailsOf(chat), hasDraft: true, draftFingerprint: stored };
+  });
+}
+
 /* ---------- The results ---------- */
 
 const short = (value: string, max: number = BEEPER_LIMITS.maxNameChars): string => value.length > max ? value.slice(0, max).toWellFormed() : value;
@@ -179,6 +254,13 @@ const chatRef = (chat: BeeperChat): BeeperChatRef => ({
   uri: beeperChatUri(chat.account, chat.id), network: short(chat.network ?? "Beeper"), title: short(chat.title), kind: chat.group ? "group" : "person",
   participants: chat.participants.slice(0, BEEPER_LIMITS.maxParticipants).map((name) => short(name)), participantCount: chat.total, lastActivityAt: utc(chat.lastActivity),
 });
+const fingerprintOf = ({ draft }: BeeperChatFacts): string | null => draft && !draft.attachments ? draftFingerprint(draft.text) : null;
+function detailsOf(chat: BeeperChatFacts): BeeperChatDetails {
+  const people = chat.people.map((p) => ({ ...p, name: short(p.name), handles: p.handles.map((handle) => short(handle)) }));
+  const complete = chat.complete && utf8Bytes(JSON.stringify(people)) <= BEEPER_LIMITS.maxPeopleBytes;
+  return { ...chatRef(chat), people: complete ? people : [], participantsComplete: complete, participantsHash: complete ? participantsHash(people) : null,
+    hasDraft: chat.draft !== null, draftFingerprint: fingerprintOf(chat), isMerged: chat.merged || chat.inMerged, isReadOnly: chat.readOnly, maxTextChars: chat.maxText };
+}
 const messageOf = (m: BeeperText, chat: BeeperChat): BeeperMessage => ({
   chat: beeperChatUri(chat.account, chat.id), chatTitle: short(chat.title), from: short(m.sender), fromOwner: m.mine, at: utc(m.at), text: m.text === null ? null : short(m.text, BEEPER_LIMITS.maxTextChars),
   textTruncated: m.text !== null && m.text.length > BEEPER_LIMITS.maxTextChars, type: m.type === null ? null : short(m.type), attachments: m.attachments,

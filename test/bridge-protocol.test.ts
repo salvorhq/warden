@@ -6,6 +6,7 @@ import {
   base64Size, decodeFrame, encodeMessage, encodeRequest, parseBridgeToken, parseCapabilities, parseClientMessage, parseOperation, parseServerMessage, remainingMs, utf8Bytes,
   validateWhatsAppResult, validDeviceLabel,
 } from "../src/bridge/validate.js";
+import { BEEPER_CAPABILITY, BEEPER_WRITE_CAPABILITY } from "../src/bridge/beeper-contract.js";
 import { WHATSAPP_CAPABILITY, WHATSAPP_READ_TOOLS, type WhatsAppOperation } from "../src/bridge/whatsapp-contract.js";
 import { parseQuery } from "../src/messages/query.js";
 
@@ -48,6 +49,22 @@ describe("bridge envelopes", () => {
     expect(parseServerMessage(JSON.stringify(request))).toMatchObject({ type: "rpc_request", request: { id: ID, tool: "get_messages" } });
     expect(parseClientMessage(JSON.stringify({ v: 1, type: "rpc_response", id: ID, ok: true, result: null }))).toEqual({ type: "rpc_response", response: { id: ID, ok: true, result: null } });
     for (const [code, retryable] of Object.entries(BRIDGE_ERRORS)) expect(client({ v: 1, type: "rpc_response", id: ID, ok: false, error: { code, retryable } })).toBe("none");
+  });
+
+  it("accepts a hello with either version of Beeper, and never a write capability below another version", () => {
+    const connection = "a".repeat(32);
+    for (const beeper of [BEEPER_CAPABILITY, BEEPER_WRITE_CAPABILITY]) expect(client({ ...hello, capabilities: [WHATSAPP_CAPABILITY, { ...beeper, connection }] })).toBe("none");
+    for (const wrong of [{ ...BEEPER_CAPABILITY, readOnly: false }, { ...BEEPER_CAPABILITY, tools: BEEPER_WRITE_CAPABILITY.tools }, { ...BEEPER_WRITE_CAPABILITY, version: 2 }, BEEPER_WRITE_CAPABILITY])
+      expect(client({ ...hello, capabilities: [wrong === BEEPER_WRITE_CAPABILITY ? wrong : { ...wrong, connection }] })).toBe("PROTOCOL_ERROR");
+  });
+
+  it("marks no code of a write as one to try again, and its message is only the code", () => {
+    const codes: BridgeErrorCode[] = ["DRAFT_EXISTS", "DRAFT_CHANGED", "PARTICIPANTS_CHANGED", "PARTICIPANTS_INCOMPLETE", "CHAT_NOT_WRITABLE", "APPROVAL_REQUIRED", "APPROVAL_EXPIRED", "CONTENT_HASH_MISMATCH", "REPLAY_DETECTED",
+      "WRITE_REFUSED", "SEND_OUTCOME_UNKNOWN", "DRAFT_OUTCOME_UNKNOWN"];
+    for (const code of codes) {
+      expect(new BridgeError(code)).toMatchObject({ message: code, retryable: false });
+      expect(client({ v: 1, type: "rpc_response", id: ID, ok: false, error: { code, retryable: true } })).toBe("PROTOCOL_ERROR");
+    }
   });
 
   it("refuses a missing or unsupported version, an unknown type and a value that is not an object", () => {

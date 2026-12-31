@@ -1,8 +1,11 @@
 /** The Beeper contract of the bridge and the negotiation of the providers. Both sides use these validators. */
+import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { BEEPER_CAPABILITY, BEEPER_READ_TOOLS, type BeeperListChatsArgs, type BeeperMessage, type BeeperOperation, type BeeperReadArgs, type BeeperSearchArgs } from "../src/bridge/beeper-contract.js";
+import { sha256 } from "../src/beeper/text.js";
+import { BEEPER_CAPABILITY, BEEPER_READ_TOOLS, BEEPER_WRITE_CAPABILITY, beeperWriteContentHash, draftFingerprint, hasBeeperWrites, participantsHash, type BeeperListChatsArgs, type BeeperMessage, type BeeperOperation, type BeeperReadArgs, type BeeperSearchArgs, type BeeperWriteOperation } from "../src/bridge/beeper-contract.js";
 import { BRIDGE_LIMITS, BridgeError, type BridgeErrorCode } from "../src/bridge/protocol.js";
-import { announcedCapabilities, BRIDGE_PROVIDERS, encodeRequest, maxDurationMs, parseBeeperOperation, parseCapabilities, parseOperation, utf8Bytes, validateBeeperResult } from "../src/bridge/validate.js";
+import { sha256Hex } from "../src/bridge/sha256.js";
+import { announcedCapabilities, BRIDGE_PROVIDERS, checkBeeperAuthorization, encodeRequest, maxDurationMs, parseBeeperOperation, parseCapabilities, parseOperation, utf8Bytes, validateBeeperResult } from "../src/bridge/validate.js";
 import { WHATSAPP_CAPABILITY } from "../src/bridge/whatsapp-contract.js";
 import * as hosted from "../src/hosted-entry.js";
 import { BRIDGE_KIM as KIM, MERGED, SAM, SECRET, TEAM } from "./helpers/fake-beeper.js";
@@ -99,10 +102,23 @@ describe("the negotiation of the providers", () => {
   });
 
   it("announces Beeper only to a server that names this version of it, and WhatsApp to every server", () => {
-    expect(BRIDGE_PROVIDERS).toBe("whatsapp/1,beeper/2");
+    expect(BRIDGE_PROVIDERS).toBe("whatsapp/1,beeper/2,beeper/3");
     expect(announcedCapabilities(both, BRIDGE_PROVIDERS)).toEqual(both);
-    expect(announcedCapabilities(both, " beeper/2 , later/3")).toEqual(both);
+    expect(announcedCapabilities(both, " beeper/2 , later/4")).toEqual(both);
     for (const offer of [undefined, "", "whatsapp/1", "beeper/1", "beeper", "xbeeper/2"]) expect(announcedCapabilities(both, offer), String(offer)).toEqual([WHATSAPP_CAPABILITY]);
+  });
+
+  it("announces the writes to a server that names beeper/3, and only the reads to one that names beeper/2", () => {
+    const writes = { ...BEEPER_WRITE_CAPABILITY, connection: served.connection };
+    const all = [WHATSAPP_CAPABILITY, writes];
+    expect(parseCapabilities(all)).toEqual(all);
+    for (const offer of [BRIDGE_PROVIDERS, "beeper/3", "beeper/3,beeper/2"]) expect(announcedCapabilities(all, offer), offer).toEqual(all);
+    expect(announcedCapabilities(all, "whatsapp/1,beeper/2")).toEqual(both);
+    for (const offer of [undefined, "whatsapp/1", "beeper/4"]) expect(announcedCapabilities(all, offer)).toEqual([WHATSAPP_CAPABILITY]);
+    expect(announcedCapabilities([], "beeper/3")).toEqual([]);
+    expect([hasBeeperWrites(all), hasBeeperWrites(both), hasBeeperWrites([])]).toEqual([true, false, false]);
+    for (const change of [{ readOnly: true }, { version: 2 }, { version: 4 }, { connection: undefined }, { tools: BEEPER_READ_TOOLS }]) expect(codeOf(() => parseCapabilities([{ ...writes, ...change }]))).toBe("PROTOCOL_ERROR");
+    expect(codeOf(() => parseCapabilities([served, writes]))).toBe("PROTOCOL_ERROR");
   });
 
   it("gives an empty list only for a Mac that serves nothing, and only to a server that accepts it", () => {
@@ -111,10 +127,104 @@ describe("the negotiation of the providers", () => {
   });
 });
 
+describe("the Beeper writes", () => {
+  const PEOPLE = [{ id: "@me", self: true }, { id: "@sam", self: false }];
+  const HASH = "a".repeat(64);
+  const END = "2026-12-20T10:00:00.000Z";
+  const owner = { kind: "owner_approved", approvalId: "apr-1", contentHash: HASH, expiresAt: END } as const;
+  const base = { requestId: "req-1", chat: SAM, text: "Lunch?", authorization: owner };
+  const WRITES: Array<[string, BeeperWriteOperation]> = [["beeper_create_draft", { op: "createDraft", ...base }], ["beeper_create_draft", { op: "createDraft", ...base, authorization: { kind: "draft_policy", requestId: "req-1", contentHash: HASH, expiresAt: END } }],
+    ["beeper_send_draft", { op: "sendDraft", ...base, participantsHash: HASH, draftFingerprint: HASH }], ["beeper_send_message", { op: "sendMessage", ...base, participantsHash: HASH }]];
+
+  it("computes SHA-256 as Node does", () => {
+    for (const text of ["", "abc", ...Array.from({ length: 200 }, (_, i) => "x".repeat(i)), "\u4e2d\u{1f600}\ud800".repeat(700), "y".repeat(100_000)]) expect(sha256Hex(text)).toBe(createHash("sha256").update(text).digest("hex"));
+    expect(draftFingerprint("Lunch?")).toBe(sha256("Lunch?"));
+  });
+
+  it("hashes the people in any order, and sees another person and another owner", () => {
+    const hash = participantsHash(PEOPLE);
+    expect(participantsHash(PEOPLE.toReversed())).toBe(hash);
+    expect(participantsHash(PEOPLE.map((p) => ({ name: "x", ...p })))).toBe(hash);
+    for (const other of [[], PEOPLE.slice(1), [...PEOPLE, PEOPLE[1]!], PEOPLE.map((p) => ({ ...p, self: !p.self })), [{ id: "@me", self: true }, { id: "@kim", self: false }]]) expect(participantsHash(other)).not.toBe(hash);
+  });
+
+  // Warden Cloud and an earlier Mac must get the same values, so a change of the form is a new version of the capability.
+  it("keeps the form of the hashes", () => {
+    expect(participantsHash(PEOPLE)).toBe(sha256(JSON.stringify(["warden-beeper-people-1", ['["@me",true]', '["@sam",false]']])));
+    const p = { chat: SAM, text: "Lunch?", participantsHash: "p", draftFingerprint: "d" };
+    expect(beeperWriteContentHash({ op: "createDraft", ...p })).toBe(sha256(JSON.stringify(["warden-beeper-write-1", "createDraft", SAM, "Lunch?", null, null])));
+    expect(beeperWriteContentHash({ op: "sendMessage", ...p })).toBe(sha256(JSON.stringify(["warden-beeper-write-1", "sendMessage", SAM, "Lunch?", "p", null])));
+    expect(beeperWriteContentHash({ op: "sendDraft", ...p })).toBe(sha256(JSON.stringify(["warden-beeper-write-1", "sendDraft", SAM, "Lunch?", "p", "d"])));
+  });
+
+  it("accepts and encodes each write, with getChat for each write tool", () => {
+    for (const [tool, args] of WRITES) {
+      expect(parseBeeperOperation(tool, args)).toEqual({ tool, args });
+      expect(JSON.parse(encodeRequest({ id: "0".repeat(32), provider: "beeper", tool, args, deadlineMs: 1 } as Parameters<typeof encodeRequest>[0]))).toMatchObject({ tool, args });
+      expect(parseBeeperOperation(tool, { op: "getChat", chat: SAM }).tool).toBe(tool);
+      expect(codeOf(() => parseBeeperOperation("beeper_read_messages", args))).toBe("FORBIDDEN_OPERATION");
+    }
+    expect(codeOf(() => parseBeeperOperation("beeper_send_message", WRITES[2]![1]))).toBe("FORBIDDEN_OPERATION");
+  });
+
+  it.each<[string, object]>([["an unknown field", { clear: true }], ["an empty text", { text: " " }], ["a hidden character", { text: "a\u200bb" }], ["a Windows line break", { text: "a\r\nb" }], ["a long text", { text: "x".repeat(10_001) }],
+    ["no request ID", { requestId: "" }], ["a long request ID", { requestId: "x".repeat(201) }], ["a chat that is not a URI", { chat: "Sam" }], ["a bad people hash", { participantsHash: "A".repeat(64) }], ["a hash that is not one", { authorization: { ...owner, contentHash: "x" } }],
+    ["a local time", { authorization: { ...owner, expiresAt: "2026-12-20T10:00:00" } }]])("refuses a send with %s", (_name, change) => {
+    expect(codeOf(() => parseBeeperOperation("beeper_send_message", { ...WRITES[3]![1], ...change }))).toBe("INVALID_REQUEST");
+  });
+
+  it("checks the authorization against the write and the clock", () => {
+    const now = Date.parse(END);
+    for (const [, args] of WRITES) {
+      const good = { ...args, authorization: { ...args.authorization, contentHash: beeperWriteContentHash(args) } } as BeeperWriteOperation;
+      expect(codeOf(() => checkBeeperAuthorization(args, now))).toBe("CONTENT_HASH_MISMATCH");
+      expect(codeOf(() => checkBeeperAuthorization(good, now + 4_999))).toBe("none");
+      expect(codeOf(() => checkBeeperAuthorization(good, now + 5_000))).toBe("APPROVAL_EXPIRED");
+      if (args.op !== "createDraft") for (const authorization of [undefined, { ...owner, kind: "draft_policy" }, { ...owner, approvalId: "" }])
+        expect(codeOf(() => parseBeeperOperation(args.op === "sendDraft" ? "beeper_send_draft" : "beeper_send_message", { ...args, authorization }))).toBe("APPROVAL_REQUIRED");
+    }
+  });
+
+  it("accepts only results that answer the write", () => {
+    const details = (change: object = {}) => ({ ...chat(), people: PEOPLE.map((p) => ({ ...p, name: p.id, named: false, handles: [] })), participantsComplete: true, participantsHash: participantsHash(PEOPLE),
+      hasDraft: true, draftFingerprint: HASH, isMerged: false, isReadOnly: false, maxTextChars: null, ...change });
+    const [create, , , send] = WRITES.map(([, args]) => args);
+    const get = { op: "getChat", chat: SAM } as const;
+    for (const args of [create!, get]) expect(validateBeeperResult(args, details())).toEqual(details());
+    expect(validateBeeperResult(get, details({ people: [], participantsComplete: false, participantsHash: null, hasDraft: false, draftFingerprint: null }))).toMatchObject({ hasDraft: false });
+    for (const bad of [{ participantsHash: HASH }, { participantsHash: null }, { participantsComplete: false }, { hasDraft: false }, { draft: "text" }, { uri: TEAM }]) expect(codeOf(() => validateBeeperResult(get, details(bad)))).toBe("PROTOCOL_ERROR");
+    expect(codeOf(() => validateBeeperResult(create!, details({ hasDraft: false, draftFingerprint: null })))).toBe("PROTOCOL_ERROR");
+    expect(codeOf(() => validateBeeperResult(create!, chat()))).toBe("PROTOCOL_ERROR");
+    expect(validateBeeperResult(send!, { sent: true, chat: SAM, messageId: "p1" })).toMatchObject({ sent: true });
+    for (const bad of [{ sent: false }, { chat: TEAM }, { messageId: "" }]) expect(codeOf(() => validateBeeperResult(send!, { sent: true, chat: SAM, messageId: "p1", ...bad }))).toBe("PROTOCOL_ERROR");
+  });
+});
+
+describe("the hosted Beeper rules", () => {
+  const rule = (resource: string, decision: string, operation: string) => () => hosted.checkRuleInput(resource, { agent: "*", decision, operation, note: "" });
+  it("permits an Allow for a draft on one exact chat only, and no rule for a send", () => {
+    expect(rule(SAM, "allow", "create")()).toMatchObject({ operation: "create", decision: "allow" });
+    for (const wide of [hosted.ALL_BEEPER, hosted.beeperAccountUri("telegram")]) {
+      expect(rule(wide, "allow", "create")).toThrow(hosted.RuleInputError);
+      for (const decision of ["ask", "deny"]) expect(rule(wide, decision, "create")()).toMatchObject({ decision });
+    }
+    for (const operation of ["send", "sendMessage", "sendDraft", "update", "delete"]) expect(rule(SAM, "allow", operation), operation).toThrow(hosted.RuleInputError);
+  });
+
+  it("asks for every send, also with each Allow rule", () => {
+    const rows = ["*", "create", "read"].map((operation) => ({ agent: "a", resource: SAM, source: "owner", operation, decision: "allow" }));
+    const find = (agent: string, resource: string, _source: string, operation = "*") => rows.find((r) => r.agent === agent && r.resource === resource && r.operation === operation);
+    const policy = new hosted.BeeperPolicy({ find, findFor: find, findByResourcePrefix: () => rows } as never, 0.5);
+    expect(policy.send("a", "telegram", "!sam:local").kind).toBe("ask");
+    expect(policy.decide({ agent: "a", operation: "create", account: "telegram", chat: "!sam:local", purposeFit: 1 }).kind).toBe("allow");
+  });
+});
+
 describe("the hosted entry", () => {
   it("exports the portable contract and loads no local part", async () => {
     for (const name of ["BEEPER_CAPABILITY", "BEEPER_READ_TOOLS", "BEEPER_TOOL_OPERATIONS", "BEEPER_LIMITS", "BRIDGE_PROVIDERS", "BRIDGE_PROVIDERS_HEADER", "parseBeeperOperation", "validateBeeperResult",
-      "ALL_BEEPER", "beeperAccountUri", "beeperChatUri", "parseBeeperAccount", "parseBeeperChat", "isBeeperId", "isBeeperResource"]) expect(hosted, name).toHaveProperty(name);
+      "ALL_BEEPER", "beeperAccountUri", "beeperChatUri", "parseBeeperAccount", "parseBeeperChat", "isBeeperId", "isBeeperResource",
+      "BEEPER_WRITE_CAPABILITY", "BEEPER_WRITE_TOOLS", "hasBeeperWrites", "isBeeperWrite", "isBeeperChatDetails", "draftFingerprint", "participantsHash", "beeperWriteContentHash", "checkBeeperAuthorization", "checkBeeperText", "BeeperPolicy", "checkRuleInput"]) expect(hosted, name).toHaveProperty(name);
     const { checkGraph } = await import(new URL("../scripts/check-hosted-imports.mjs", import.meta.url).href) as { checkGraph(entries: string[], o: object): { files: string[]; findings: unknown[] } };
     const { files, findings } = checkGraph(["src/hosted-entry.ts"], { checkFetch: false, transportDefaults: [] });
     expect(findings).toEqual([]);

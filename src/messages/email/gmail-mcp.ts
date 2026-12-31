@@ -206,7 +206,7 @@ export class GmailMcpAdapter implements GmailAdapter {
       },
       content: async (draft, spend) => {
         const response = await read("get_draft", { draftId: draft.id.slice(2), messageFormat: "FULL_CONTENT" }, MCP_UNITS.draft, spend);
-        return response === null ? null : bodyOf(draft.id, response);
+        return response === null ? null : { ...bodyOf(draft.id, response), draft: draftMeta(parse(messageSchema, response)) };
       },
       thread: async (threadId, spend) => {
         const response = await read("get_thread", { threadId, messageFormat: "METADATA_ONLY" }, MCP_UNITS.thread, spend);

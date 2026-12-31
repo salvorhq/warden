@@ -376,7 +376,7 @@ describe("the question and the records", () => {
     expect(r.message).toBe(NOTE);
     // 12 drafts, and the first read of the next one.
     expect(cost(w)).toBe(12 * 245 + 45);
-    expect(w.network.sent.filter((each) => each.format === "FULL_CONTENT")).toHaveLength(12);
+    expect(w.network.sent.filter((each) => each.format === "FULL_CONTENT")).toHaveLength(13);
   });
 
   it("a retry of the read for the hash counts too", async () => {

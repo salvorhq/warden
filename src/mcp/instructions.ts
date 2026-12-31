@@ -22,8 +22,9 @@ const list = (words: string[]): string =>
  * the MCP server instructions for one session. They name only the enabled sources,
  * so an agent knows what Warden covers and where to look for the rest.
  * `googleListed`: the Google tools are listed for every account state, so their guidance is always present (self-hosted).
+ * `hosted`: Warden Cloud has no purpose check, so the text about a new Gmail draft does not name it.
  */
-export function buildInstructions(enabled: Iterable<SourceId>, options: { googleListed?: boolean; calendarWrite?: boolean; calendarEdit?: boolean; driveEdit?: boolean; gmailWrite?: boolean; superlistWrite?: boolean } = {}): string {
+export function buildInstructions(enabled: Iterable<SourceId>, options: { googleListed?: boolean; calendarWrite?: boolean; calendarEdit?: boolean; driveEdit?: boolean; gmailWrite?: boolean; superlistWrite?: boolean; hosted?: boolean } = {}): string {
   const on = new Set(enabled);
   const sources = SOURCES.filter((source) => on.has(source));
   const covers = sources.length ? list(sources.map((source) => COVERS[source])) : "none at the moment";
@@ -74,7 +75,7 @@ export function buildInstructions(enabled: Iterable<SourceId>, options: { google
   );
   if (options.gmailWrite) parts.push(
     "To change the owner's Gmail, use gmail_create_draft, gmail_update_draft, gmail_send_draft, gmail_send_message, gmail_modify_labels, gmail_trash_message and gmail_delete_draft. " +
-    "The owner always approves each send, each move to Trash and each deleted draft. A new draft needs no approval, unless the owner has an Ask rule for new drafts or the purpose does not fit. Other changes need the approval unless the owner made a rule for that exact change. " +
+    "The owner always approves each send, each move to Trash and each deleted draft. A new draft needs no approval, unless the owner has an Ask rule for new drafts" + (options.hosted ? "" : " or the purpose does not fit") + ". Other changes need the approval unless the owner made a rule for that exact change. " +
     "Never send an email again when Warden does not know if Gmail sent it.",
   );
   if (on.has("granola")) parts.push(

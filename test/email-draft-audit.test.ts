@@ -337,11 +337,11 @@ describe("the audit log does not release", () => {
 
   it("a draft of Warden over the limit of 3,000 units", async () => {
     const { t } = await world();
-    // Each draft costs 200 units: two times get_draft and one time get_thread.
+    // Each draft costs 245 units: three times get_draft and one time get_thread.
     for (let i = 0; i < 16; i++) t.show(await t.create({ subject: `Draft ${i}` }));
     t.mcp();
     const r = await t.app.emailMessages.search(t.ctx(), { query: "words", limit: 50, ...P });
-    expect(drafts(r)).toBe(15);
+    expect(drafts(r)).toBe(12);
     expect(r.message).toBe(NOTE);
   });
 });

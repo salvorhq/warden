@@ -51,6 +51,8 @@ export interface MessageBody {
    * round 4, finding 4). In memory only. It never reaches the agent or storage.
    */
   files?: SnapshotPart[];
+  /** Only from DraftOriginSource.content: the metadata of the draft in the same answer. It never reaches the agent. */
+  draft?: MessageMeta;
 }
 
 /**

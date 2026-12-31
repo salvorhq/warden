@@ -32,6 +32,23 @@ describe("a hosted context without the port has no Gmail write path", () => {
     await client.close(); await server.close();
   });
 
+  it("the texts for agents name the purpose check in self-hosted Warden only", async () => {
+    for (const hosted of [true, false]) {
+      const app = hosted ? createTenantContext({ ...hostedPorts(), gmailWriteFetch: noGoogleFetch }, { googleFetch: noGoogleFetch, watch: false }) : makeApp({}, undefined, { googleFetch: noGoogleFetch });
+      app.toolSet.available = () => true;
+      const server = buildMcpServer(app, testConfig(), app.agents.add("text-bot").agent);
+      const [a, b] = InMemoryTransport.createLinkedPair();
+      const client = new Client({ name: "t", version: "1" });
+      await Promise.all([server.connect(b), client.connect(a)]);
+      const { tools } = await client.listTools();
+      const texts = [client.getInstructions()!, tools.find((t) => t.name === "gmail_create_draft")!.description!];
+      expect(texts[0]).toContain(`unless the owner has an Ask rule for new drafts${hosted ? "" : " or the purpose does not fit"}. Other changes`);
+      expect(texts[1]).toContain(`only when an Ask rule for new drafts covers it${hosted ? "" : ", or when the purpose does not fit"}. A Deny rule blocks it.`);
+      for (const text of texts) expect(text.includes("purpose does not fit")).toBe(!hosted);
+      await client.close(); await server.close();
+    }
+  });
+
   it("localAdmin reports no Gmail write access and refuses each Gmail change rule in the hosted profile only, except an ask and a deny for new drafts", async () => {
     for (const hosted of [true, false]) {
       const app = makeApp({}, undefined, { googleFetch: noGoogleFetch, ...(hosted ? { ports: { profile: HOSTED } } : {}) });

@@ -48,7 +48,7 @@ export interface DraftOriginSource {
   recordedOriginals?(draft: MessageMeta): string[] | null;
   /** Only next to replyHeaders(). One email that is not a draft, by its ID. null: Google does not have it. */
   message?(id: string, spend: Spend): Promise<MessageMeta | null>;
-  /** Only next to replyHeaders(). The content of a draft, for the proof of an approval. null: Google does not have it. */
+  /** Only next to replyHeaders(). The content of a draft, with its metadata from the same answer (MessageBody.draft). null: Google does not have it. */
   content?(draft: MessageMeta, spend: Spend): Promise<MessageBody | null>;
 }
 
@@ -119,6 +119,11 @@ export interface DraftCheck {
    * original that the audit log records. Only an approval that says this releases it (EmailFlow).
    */
   unverified: MessageMeta | null;
+  /**
+   * Only in Warden Cloud: the content of the draft from before each other lookup of this check. A draft keeps its ID when it changes, so only
+   * this content is checked. null: this path has no such content, or the check stopped before it.
+   */
+  content: MessageBody | null;
   /** Each version (draftVersion) of the other drafts of its thread that the caller gave to this check. */
   siblings: ReadonlySet<string>;
   stop: CheckStop | null;
@@ -149,6 +154,14 @@ const addressesOf = (people: readonly Addr[]): string => JSON.stringify([...new 
  */
 export const draftVersion = (m: MessageMeta): string => JSON.stringify([m.id, m.draftMessageId ?? null, m.at, m.participantsValid, m.from?.address ?? null,
   addressesOf(m.to), addressesOf(m.cc), m.bcc ? addressesOf(m.bcc) : m.bcc === null ? "unreadable" : null]);
+/** The same people and date in two answers of get_draft. The message ID counts only when both answers have it. */
+const sameVersion = (a: MessageMeta, b: MessageMeta): boolean =>
+  draftVersion({ ...a, draftMessageId: a.draftMessageId ?? b.draftMessageId }) === draftVersion({ ...b, draftMessageId: b.draftMessageId ?? a.draftMessageId });
+/** The same people, date, text and attachments in two answers with the content of one draft. An answer without its metadata proves nothing. */
+export const sameContent = (a: MessageBody, b: MessageBody): boolean => {
+  const words = (m: MessageBody) => JSON.stringify([m.subject, m.text, m.html, m.attachments.map((file) => [file.name, file.type, file.size])]);
+  return !!a.draft && !!b.draft && sameVersion(a.draft, b.draft) && words(a) === words(b);
+};
 /**
  * get_thread can only give the draft itself by mistake. Only the ID of its message proves that. Without that ID, a message with the same date,
  * recipients and sender can be the draft or another email. Then nobody can tell, and Warden holds the draft back.
@@ -223,11 +236,11 @@ export class DraftOrigins {
     return this.once(`draft ${account.id} ${draftVersion(draft)}`, () => source.headers(draft, this.spendOf(source)));
   }
 
-  /** The content of an unverified draft. It uses the units of the call, as each other lookup. */
-  async content(account: Owner, draft: MessageMeta): Promise<MessageBody | null> {
+  /** The content of a draft now, for its delivery. As the read of each other email of the answer, it uses no units of the checks. */
+  async current(account: Owner, draft: MessageMeta): Promise<MessageBody | null> {
     const source = this.sourceFor(account.id);
     if (!source?.content) throw new OriginUnresolvedError();
-    return this.once(`content ${account.id} ${draftVersion(draft)}`, () => source.content!(draft, this.spendOf(source)));
+    return source.content(draft, () => {});
   }
 
   /**
@@ -258,7 +271,7 @@ export class DraftOrigins {
    * unverified draft uses them.
    */
   async check(account: Owner, meta: MessageMeta, thread: readonly MessageMeta[], siblings: readonly MessageMeta[] = []): Promise<DraftCheck> {
-    const result: DraftCheck = { draft: true, own: [], originals: [], unknown: false, nameless: false, unverified: null, siblings: new Set(siblings.map(draftVersion)), stop: null, error: undefined };
+    const result: DraftCheck = { draft: true, own: [], originals: [], unknown: false, nameless: false, unverified: null, content: null, siblings: new Set(siblings.map(draftVersion)), stop: null, error: undefined };
     const source = this.sourceFor(account.id);
     if (await this.kindOf(account, source, meta, thread) === "normal") return { ...result, draft: false };
     try {
@@ -268,8 +281,16 @@ export class DraftOrigins {
       let draft = meta;
       let unverified = false;
       if (!meta.origin) {
+        // This read comes first. When the content is still the same at the delivery, each lookup between the two reads was for this content.
+        if (source.replyHeaders) {
+          const content = source.content ? await this.once(`content ${account.id} ${draftVersion(meta)}`, () => source.content!(meta, spend)) : null;
+          if (!content?.draft) throw new OriginUnresolvedError();
+          result.content = content;
+        }
         const read = await (source.replyHeaders ? this.draftOf(account, source, meta) : source.headers(meta, spend));
         if (!read?.origin || !read.participantsValid) throw new OriginUnresolvedError();
+        // The draft changed between the two reads. A retry can work.
+        if (result.content && !sameVersion(result.content.draft!, read)) throw new SourceUnavailableError("The draft changed during its check.");
         // No RAW of this draft can release it. So without the proof in the audit log, only the owner can.
         unverified = read.listsFiles === true && !source.createdAlone?.(read);
         draft = read;
@@ -285,7 +306,7 @@ export class DraftOrigins {
         // The reply headers can name an email outside the thread. Without them, the thread alone never releases the draft.
         // Without a RAW, only the audit log can say that the draft has none. Each other email of the thread still counts.
         const named = draft;
-        const reply = unverified ? NO_LINKS : await this.once(`raw ${account.id} ${draft.id}`, () => source.replyHeaders!(named, spend)).catch((error: unknown): ReplyHeaders => {
+        const reply = unverified ? NO_LINKS : await this.once(`raw ${account.id} ${draftVersion(meta)}`, () => source.replyHeaders!(named, spend)).catch((error: unknown): ReplyHeaders => {
           if (!(error instanceof RawUnavailableError || error instanceof RawListsFilesError)) throw error;
           const alone = source.createdAlone?.(draft) === true;
           if (alone && error instanceof RawListsFilesError) throw error;

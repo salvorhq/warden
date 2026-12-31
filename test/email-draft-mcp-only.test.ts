@@ -46,7 +46,8 @@ type Answer = Response | Error | ((id: number) => Response);
 /** The answer of the network in place of the one of the fake. `nth` counts the requests with the same tool and format, from 1. */
 type Fault = (request: Sent, nth: number) => Answer | undefined;
 const COST: Record<string, number> = { get_draft: 45, get_thread: 110, search_threads: 700 };
-/** The query cost of each request of the check that reached the network, also of a retry. The read of the body is not a part of the check. */
+/** The query cost of each request of the check that reached the network, also of a retry. It leaves out each read of
+ * the content: the first one costs 45 units of the check, and the one of the delivery is not a part of it. */
 const costOf = (sent: Sent[]) => sent.filter((r) => r.format === "METADATA_ONLY" || r.format === "RAW" || r.query).reduce((sum, r) => sum + (COST[r.tool] ?? 0), 0);
 
 async function setup(mailbox: FixtureMessage[], opts: Omit<NonNullable<Parameters<typeof startFakeGmail>[0]>, "mailbox"> = {}) {
@@ -553,10 +554,10 @@ describe("RAW of a simple draft", () => {
 });
 
 describe("the limits of the check", () => {
-  /** Drafts without a reply header, each one with an email in its thread. Each one costs 45 + 110 + 45 = 200. The last one is the newest. */
+  /** Drafts without a reply header, each one with an email in its thread. Each one costs 45 (the content) + 45 + 110 + 45 = 245. The last one is the newest. */
   const cheap = (n: number, over: Partial<FixtureMessage> = {}) => Array.from({ length: n }, (_, i) => [message(`o${i}`, { threadId: `t${i}` }),
     draft({ id: `f${i}`, threadId: `t${i}`, date: `2026-10-13T09:${String(i).padStart(2, "0")}:00Z`, subject: `Cheap ${i}`, headers: { "Message-ID": `<f${i}@drafts.example>` }, ...over })]).flat();
-  /** Replies with the original in their thread. Each one costs 900. They are newer than the ones of cheap(). */
+  /** Replies with the original in their thread. Each one costs 945. They are newer than the ones of cheap(). */
   const replies = (n: number) => Array.from({ length: n }, (_, i) => [message(`ro${i}`, { threadId: `rt${i}` }),
     draft({ id: `r${i}`, threadId: `rt${i}`, date: `2026-10-13T10:0${i}:00Z`, subject: `Reply ${i}`, headers: { "In-Reply-To": `<ro${i}@bank.example>` } })]).flat();
   /** The subjects of cheap(), from this one to the last one. */
@@ -568,9 +569,10 @@ describe("the limits of the check", () => {
     const s = await setup(cheap(16));
     allow(s);
     const r = await s.flow.read(s.ctx(), { chat: NEW, limit: 100, ...P });
-    expect(subjects(r)).toEqual([...newest(1, 16), "Plain"].sort());
+    // 12 drafts cost 2,940. The content of the next one fits, and its metadata does not.
+    expect(subjects(r)).toEqual([...newest(4, 16), "Plain"].sort());
     expect(r.message).toBe(NOTE);
-    expect(costOf(s.sent)).toBe(3000);
+    expect(costOf(s.sent)).toBe(12 * 200);
     expect(fake.calls.filter((c) => c === "list_drafts")).toHaveLength(1);
   });
 
@@ -581,7 +583,7 @@ describe("the limits of the check", () => {
     expect(subjects(r)).toEqual(["Plain", "Reply 1", "Reply 2", "Reply 3"]);
     expect(r.message).toBe(NOTE);
     expect(s.lookups()).toHaveLength(3);
-    expect(costOf(s.sent)).toBe(2700 + 200);
+    expect(costOf(s.sent)).toBe(2700 + 45);
   });
 
   it.each([401, 429])("a retry of the search after HTTP %i counts too, so it does not fit", async (status) => {
@@ -597,13 +599,13 @@ describe("the limits of the check", () => {
   it.each([401, 429])("a retry after HTTP %i counts in the limit of 3,000 units", async (status) => {
     const s = await setup(cheap(16));
     allow(s);
-    // The requests before cost 2,755. The retry of get_thread number 14 fits, and then get_thread of the next draft does not.
-    s.network.fault = ({ tool }, nth) => tool === "get_thread" && nth === 14 ? limited(status) : undefined;
+    // The requests before cost 2,650. The retry of get_thread number 11 fits, and then get_thread of the next draft does not.
+    s.network.fault = ({ tool }, nth) => tool === "get_thread" && nth === 11 ? limited(status) : undefined;
     s.rule(`email://addr/${NEW}`, "ask");
     const r = await s.flow.read(s.ctx(true), { chat: NEW, limit: 100, ...P });
     expect(r).toMatchObject({ status: "ok", message: NOTE, pending: null });
-    expect(subjects(r)).toEqual([...newest(2, 16), "Plain"].sort());
-    expect(costOf(s.sent)).toBe(2955);
+    expect(subjects(r)).toEqual([...newest(5, 16), "Plain"].sort());
+    expect(costOf(s.sent)).toBe(11 * 200 + 110 + 45);
     expect(s.accounts.get("salvor")!.status).toBe("ok");
   });
 
@@ -620,24 +622,24 @@ describe("the limits of the check", () => {
     s.rule("email:salvor:*", "allow");
     s.network.fault = ({ tool }, nth) => status && tool === "get_thread" && nth === 1 ? limited(status) : undefined;
     await s.flow.read(s.ctx(), { chat: "quiet", ...P });
-    // Without a retry: 7 drafts, and get_draft of the next one. With one: draft number 7 has no units for its RAW.
-    expect(costOf(s.sent)).toBe(status ? 1465 : 1445);
+    // Without a retry: 6 drafts. With one: draft number 6 has no units for its get_thread.
+    expect(costOf(s.sent)).toBe(status ? 5 * 200 + 110 + 45 : 6 * 200);
   });
 
   it("without units for the next request, no session opens: the check says over the limit, also when a session would fail", async () => {
-    // 1,800 for 2 replies and 1,200 for 6 other drafts: nothing is left for the last draft.
-    const s = await setup([...cheap(7), ...replies(2)]);
+    // 2,000 for 2 replies, one with its original in another thread, and 980 for 4 other drafts: 20 units are left for the last draft.
+    const s = await setup([...cheap(5), ...replies(2).map((m) => m.id === "ro0" ? { ...m, threadId: "t-far" } : m)]);
     const account = s.accounts.get("salvor")!;
     const drafts = (await s.source.collect(account, "", { withSpam: false })).messages.filter((m) => m.labelIds.includes("DRAFT"));
-    expect(drafts).toHaveLength(9);
+    expect(drafts).toHaveLength(7);
     s.sent.length = 0; s.network.sessions = 0;
     const origins = new DraftOrigins(() => s.source.origins(account), () => s.source.owners());
-    for (const each of drafts.slice(0, 8)) expect((await origins.check(account, each, [])).stop).toBeNull();
-    expect(costOf(s.sent)).toBe(3000);
+    for (const each of drafts.slice(0, 6)) expect((await origins.check(account, each, [])).stop).toBeNull();
+    expect(costOf(s.sent)).toBe(2980 - 6 * 45);
     expect(origins.overBudget).toBe(false);
     expect(s.network.sessions).toBe(s.sent.length);
     s.network.open = new Error("No session.");
-    expect((await origins.check(account, drafts[8]!, [])).stop).toBe("over_budget");
+    expect((await origins.check(account, drafts[6]!, [])).stop).toBe("over_budget");
     expect(origins.overBudget).toBe(true);
     expect(s.network.sessions).toBe(s.sent.length);
   });
@@ -652,9 +654,9 @@ describe("the limits of the check", () => {
     s.accounts.add("personal", "alex@gmail.example", "api"); s.accounts.setStatus("personal", "ok");
     allow(s);
     const r = await s.flow.read(s.ctx(), { chat: NEW, limit: 100, ...P });
-    // 20 forwards of 25 units in the Gmail API, and 15 drafts of 200 units with MCP.
+    // 20 forwards of 25 units in the Gmail API, and 12 drafts of 245 units with MCP.
     expect(subjects(r).filter((each) => each!.startsWith("Api"))).toHaveLength(20);
-    expect(subjects(r).filter((each) => each!.startsWith("Cheap"))).toHaveLength(15);
+    expect(subjects(r).filter((each) => each!.startsWith("Cheap"))).toHaveLength(12);
     expect(r.message).toBe(NOTE);
   });
 

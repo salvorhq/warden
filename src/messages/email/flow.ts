@@ -20,7 +20,7 @@ import { CATEGORIES, HOSTED_OPERATION_FORMAT, IS_DRAFT, MAX_CANDIDATES, MESSAGE_
 import type { EmailAccountRow } from "./accounts.js";
 import { folderOf, mayBeDraft, withoutBcc, type Addr, type MessageBody, type MessageMeta, type ReadBudget, type SnapshotPart } from "./adapter.js";
 import { bodyText } from "./body.js";
-import { draftVersion, DraftOrigins, OriginUnresolvedError, OverBudgetError, type DraftCheck } from "./draft-origins.js";
+import { draftVersion, DraftOrigins, sameContent, type DraftCheck } from "./draft-origins.js";
 import type { EmailPolicy } from "./policy.js";
 import { buildGmailQuery } from "./query.js";
 import { AccountFailure, type EmailSource } from "./source.js";
@@ -503,26 +503,41 @@ export class EmailFlow {
       result.error = new AccountFailure(account.id, "transient", "upstream failure");
     }
     frame.checks.set(messageKey(account.id, meta.id), { accountId: account.id, meta, result, versions: new Set([...earlier?.versions ?? [], draftVersion(meta)]) });
-    if (result.unverified && !result.stop && this.messageDecision(frame, account.id, meta).verdict !== "deny") await this.readUnverified(frame, account, result, result.unverified);
+    // The content of an earlier check never goes out for this one.
+    frame.drafts.delete(messageKey(account.id, meta.id));
+    if (result.unverified && !result.stop && this.messageDecision(frame, account.id, meta).verdict !== "deny") this.bindUnverified(frame, account, result, result.unverified);
     return result;
   }
-  /** Reads the content of an unverified draft, to bind a question to it or to compare it with an approval. No content, no question. */
-  private async readUnverified(frame: Frame, account: EmailAccountRow, check: DraftCheck, draft: MessageMeta): Promise<void> {
-    try {
-      const body = await frame.origins.content(account, draft);
-      if (!body) { check.stop = "unresolved"; return; }
-      const asked = frame.op!.drafts?.find((one) => one.account === account.id && one.draft === draft.id);
-      const approved = asked !== undefined && draftProof(asked.proof.split(".")[0]!, account.id, draft, body) === asked.proof;
-      frame.drafts.set(messageKey(account.id, draft.id), { accountId: account.id, body, approved,
-        bound: { account: account.id, draft: draft.id, proof: draftProof(proofSalt(), account.id, draft, body) } });
-    } catch (error) {
-      if (error instanceof OverBudgetError) check.stop = "over_budget";
-      else if (error instanceof OriginUnresolvedError) check.stop = "unresolved";
-      else if (error instanceof AccountFailure) check.stop = "failed";
-      else throw error;
-      check.error = error;
-    }
+  /** Binds a question to the content of an unverified draft, or compares it with an approval. No content, no question. */
+  private bindUnverified(frame: Frame, account: EmailAccountRow, check: DraftCheck, draft: MessageMeta): void {
+    const body = check.content;
+    if (!body) { check.stop = "unresolved"; return; }
+    const asked = frame.op!.drafts?.find((one) => one.account === account.id && one.draft === draft.id);
+    const approved = asked !== undefined && draftProof(asked.proof.split(".")[0]!, account.id, draft, body) === asked.proof;
+    frame.drafts.set(messageKey(account.id, draft.id), { accountId: account.id, body, approved,
+      bound: { account: account.id, draft: draft.id, proof: draftProof(proofSalt(), account.id, draft, body) } });
   }
+  /**
+   * The content of a selected message. An unverified draft goes out with the content that the approval is for. Each other draft of Warden Cloud
+   * on the MCP path goes out only when its content is still the one of its check. Else the check failed: nothing of the draft goes out, an approval stays,
+   * and the next call checks the draft again. The people of the new version count too, so a Deny rule for one of them blocks it.
+   */
+  private async bodyOf(frame: Frame, account: EmailAccountRow, meta: MessageMeta): Promise<MessageBody | null> {
+    const bound = frame.drafts.get(messageKey(account.id, meta.id));
+    if (bound) return bound.body;
+    const check = this.checkOf(frame, account.id, meta);
+    if (!check?.content) return this.deps.source.body(account, meta.id);
+    const now = await frame.origins.current(account, meta);
+    if (!now || sameContent(check.content, now)) return now;
+    const people = now.draft ? this.peopleIn(now.draft) : [];
+    if (people.length) check.originals.push(people);
+    check.stop = "failed";
+    check.error = new AccountFailure(account.id, "transient", "The draft changed after its check.");
+    // The search alone does not make an answer without this draft complete.
+    if (this.messageDecision(frame, account.id, meta).verdict !== "deny") frame.metadataSuccess.delete(account.id);
+    throw check.error;
+  }
+  private peopleIn(meta: MessageMeta): Addr[] { return [meta.from, ...meta.to, ...meta.cc, ...(meta.bcc ?? [])].filter((a): a is Addr => a !== null); }
   /** True for an unverified draft that only the owner can release: no rule denies it, and this call has no approval for it. */
   private needsOwner(frame: Frame, account: string, meta: MessageMeta): boolean {
     const check = this.checkOf(frame, account, meta);
@@ -792,8 +807,7 @@ export class EmailFlow {
       const batch = selected.slice(offset, offset + BODY_BATCH).filter((e) => current.has(e.accountId) && this.messageDecision(frame, e.accountId, e.meta).verdict === "deliver");
       await Promise.all(batch.map(async (e) => {
         try {
-          // An unverified draft goes out with the content that the approval is for.
-          const body = frame.drafts.get(messageKey(e.accountId, e.meta.id))?.body ?? await this.deps.source.body(current.get(e.accountId)!, e.meta.id);
+          const body = await this.bodyOf(frame, current.get(e.accountId)!, e.meta);
           e.state = body ? "returned" : "missing"; e.body = body ? this.output(frame, e, body) : null; e.parts = body?.parts; e.revisions = body?.revisions;
           if (this.deps.hosted) e.files = body?.files;
         } catch (error) { this.fail(frame, e.accountId, error); e.state = "failed"; }

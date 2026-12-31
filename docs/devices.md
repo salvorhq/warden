@@ -4,7 +4,13 @@ The Warden iPhone app can approve and deny the requests of a self-hosted Warden.
 
 ## Pair an iPhone
 
-Before you start, set `web.public_origins` or `web.approval_origin` in `config.yaml` to the Tailscale address of the web app. Without one, the QR code has the address of the page that you opened.
+Before you start, set `web.public_origins` in `config.yaml` to the `https://` Tailscale address of the web app. The iPhone needs HTTPS. The QR code has the first HTTPS address of this list:
+
+1. `web.approval_origin`
+2. `web.public_origins`
+3. The address of the page that you opened
+
+If none of them is HTTPS, Warden shows an error and makes no QR code.
 
 1. In the web app, open **Settings**, then **Manage devices**.
 2. Select **Pair iPhone**.
@@ -14,17 +20,17 @@ Before you start, set `web.public_origins` or `web.approval_origin` in `config.y
 
 To stop an iPhone, open its `...` menu on the Devices page and select **Revoke**. It stops at once.
 
-If you replace the web access token, every iPhone stops at once. Pair them again.
+If you replace the web access token, every iPhone stops at once. Pair them again. If `warden token rotate web` cannot revoke the iPhones in the database, it shows an error and its exit code is 1. Correct the error, then run the command again.
 
 ## Database
 
 Schema version 7 adds four tables: `device_instance_meta`, `device_pairing_sessions`, `paired_devices` and `device_nonces`. It changes no other table. An older Warden refuses to open a database with version 7, so make a backup before you upgrade.
 
-Warden keeps only hashes of the pairing code, the poll secret and the device token. The one exception is a new device token. Warden keeps it from **Confirm** until the iPhone collects it. If the iPhone does not collect it in time, Warden deletes the token and revokes the device.
+Warden keeps only hashes of the pairing code, the poll secret and the device token. The one exception is a new device token. Warden keeps it from **Confirm** until the iPhone collects it. If the iPhone does not collect it in time, Warden deletes the token and revokes the device. The web app does this check at its start and every 5 seconds.
 
 ## Device API
 
-Every path starts with `/api/device/`. Every body is JSON. The API never reads an owner cookie and never accepts an agent token. A refusal is `{ "error": "<word>" }`.
+Every path starts with `/api/device/`. Every body is JSON. The API never reads an owner cookie and never accepts an agent token. A refusal is `{ "error": "<word>" }`. A body that is too large gets `413` and `payload_too_large`. A body that is not JSON by its `Content-Type` gets `415` and `unsupported_media_type`.
 
 | Route | Authentication |
 | --- | --- |

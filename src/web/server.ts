@@ -91,11 +91,14 @@ export interface WebOptions {
   socketHosts?: string[];
   /** The address of the MCP server, for the Agents page. Absent: the page shows a placeholder. */
   mcpUrl?: string;
-  /** The address of the web app for a paired iPhone (web.approval_origin). Default: the first of publicOrigins, else the address of the request. */
+  /** The address of the web app for a paired iPhone (web.approval_origin). The iPhone needs HTTPS, so for an HTTP address the first of publicOrigins is used, else the address of the request. */
   deviceOrigin?: string;
   /** The name of this Warden on a paired iPhone. Default: the host name of this computer. */
   instanceName?: string;
 }
+
+/** How often the web app looks for ended pairings. A device token that no iPhone collected stays at most this long after its end. */
+const PAIRING_SWEEP_MS = 5_000;
 
 /** The most bytes of a refused form that the bridge reads and drops, so that the 413 can reach the client. More closes the connection. */
 const DRAIN_LIMIT = 1024 * 1024;
@@ -221,7 +224,7 @@ export async function startWeb(app: App, opts: WebOptions): Promise<WebServer> {
 
   // The paired iPhones belong to the local owner token: a new token ends them.
   const deviceStore = local ? new DeviceStore(app.db, () => readWebToken(tokenPath), now) : null;
-  const deviceOrigin = opts.deviceOrigin ?? opts.publicOrigins?.[0];
+  const deviceOrigin = [opts.deviceOrigin, ...(opts.publicOrigins ?? [])].find((origin) => origin !== undefined && new URL(origin).protocol === "https:");
   const devices = deviceStore && { store: deviceStore, api: deviceApi(app, deviceStore, opts.instanceName ?? hostname().replace(/\.local$/i, ""), now),
     ...(deviceOrigin ? { origin: new URL(deviceOrigin).origin } : {}) };
 
@@ -306,6 +309,19 @@ export async function startWeb(app: App, opts: WebOptions): Promise<WebServer> {
     throw error;
   }
   for (const host of httpsHosts) allowedHosts.add(host);
+
+  // An iPhone that never collects its token asks for nothing more, so its token must go without a request.
+  if (deviceStore) {
+    // One log line for each series of failures.
+    let failed = false;
+    const sweep = () => {
+      try { deviceStore.sweep(); failed = false; } catch { if (!failed) console.error("[warden-web] warning: the ended pairings could not be removed. Warden tries again."); failed = true; }
+    };
+    sweep();
+    const timer = setInterval(sweep, PAIRING_SWEEP_MS);
+    timer.unref();
+    cleanups.push(() => clearInterval(timer));
+  }
 
   return { port, urls, routes: core.routes, close: closeAll };
 }

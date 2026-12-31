@@ -207,7 +207,8 @@ describe("the route table", () => {
 
   it("every route answers the owner", async () => {
     const app = connectGoogle(makeApp());
-    const server = await serve(app);
+    // The pairing code needs an HTTPS address.
+    const server = await serve(app, { publicOrigins: ["https://box.example.ts.net:7443"] });
     const s = await login();
     const get = (path: string) => send("GET", path, { cookie: s.cookie });
     const post = (path: string, form: Record<string, string> = {}) => send("POST", path, { cookie: s.cookie, form: { csrf: s.csrf, ...form } });

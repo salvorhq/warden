@@ -64,7 +64,14 @@ export function contentHash({ id, agent, agent_id, integration, tool, summary, p
 export const decisionMessage = (d: { instance_id: string; request_id: string; content_hash: string; decision: string; nonce: string; expires_at: string }): string =>
   ["warden-decision-v1", d.instance_id, d.request_id, d.content_hash, d.decision, d.nonce, d.expires_at].join("\n");
 
-const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+const ISO_TIME = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.\d{1,9})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/;
+/** The milliseconds of an ISO 8601 time. NaN: the text has another form, or the date or the time does not exist. Date.parse alone changes February 30 to March 2. */
+export function isoTime(value: string): number {
+  const local = ISO_TIME.exec(value)?.[1];
+  const utc = Date.parse(`${local}Z`);
+  return Number.isFinite(utc) && new Date(utc).toISOString().slice(0, 19) === local ? Date.parse(value) : NaN;
+}
+
 const text = (body: Record<string, unknown>, name: string, max = 512): string => {
   const value = body[name];
   if (typeof value !== "string" || !value || value.length > max) throw new DeviceError(400, "invalid_request");
@@ -118,7 +125,7 @@ export function deviceApi(app: App, store: DeviceStore, instanceName: string, no
     if (decision !== "approve" && decision !== "deny") throw new DeviceError(400, "invalid_decision");
     if (signed.request_id !== id) throw new DeviceError(400, "request_mismatch");
     if (signed.instance_id !== store.instance().instance_id) throw new DeviceError(400, "instance_mismatch");
-    const until = ISO_TIME.test(signed.expires_at) ? Date.parse(signed.expires_at) : NaN;
+    const until = isoTime(signed.expires_at);
     if (!Number.isFinite(until)) throw new DeviceError(400, "invalid_expires_at");
     if (now() > until) throw new DeviceError(400, "decision_expired");
     store.useNonce(signed.nonce, device.device_id, id, until);

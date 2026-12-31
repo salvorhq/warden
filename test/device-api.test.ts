@@ -3,12 +3,12 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { App } from "../src/app.js";
-import { confirmCode, deviceName, p256Key } from "../src/device-pairing.js";
-import { canonicalJson, contentHash, decisionMessage, type SelfHostedApproval } from "../src/web/device-api.js";
+import { confirmCode, deviceName, p256Key, verifySignature } from "../src/device-pairing.js";
+import { canonicalJson, contentHash, decisionMessage, isoTime, type SelfHostedApproval } from "../src/web/device-api.js";
 import { ensureWebToken, rotateWebToken } from "../src/web/auth.js";
-import { startWeb, type WebServer } from "../src/web/server.js";
+import { startWeb, type WebOptions, type WebServer } from "../src/web/server.js";
 import { makeApp } from "./helpers.js";
 
 type Reply = { status: number; headers: Record<string, string | string[] | undefined>; text: string; json: any };
@@ -33,6 +33,33 @@ function send(method: string, path: string, body?: { json?: unknown; form?: Reco
     req.on("error", reject);
     req.end(data);
   });
+}
+/** Sends the headers and the first byte of the body. finish() sends the rest, so the test decides when the body ends. */
+function hold(phone: Phone, path: string, json: unknown): { started: Promise<void>; finish(): void; reply: Promise<Reply> } {
+  const data = Buffer.from(JSON.stringify(json));
+  let started!: Promise<void>;
+  let finish!: () => void;
+  const reply = new Promise<Reply>((resolve, reject) => {
+    const req = httpRequest({ host: "127.0.0.1", port: web.port, method: "POST", path, headers: { Host: `127.0.0.1:${web.port}`, Authorization: `Bearer ${phone.token}`, "Content-Type": "application/json", "Content-Length": String(data.length) } }, (res) => {
+      const chunks: Buffer[] = [];
+      res.on("data", (c: Buffer) => chunks.push(c));
+      res.on("end", () => { const text = Buffer.concat(chunks).toString("utf8"); resolve({ status: res.statusCode!, headers: res.headers, text, json: JSON.parse(text) }); });
+    });
+    req.on("error", reject);
+    started = new Promise((sent) => req.write(data.subarray(0, 1), () => sent()));
+    finish = () => req.end(data.subarray(1));
+  });
+  return { started, finish, reply };
+}
+/** Starts every request before one body ends, so each passes the first check of its token. Then all of them end together. */
+async function race(calls: Array<{ phone: Phone; path: string; json: unknown }>, between: () => void = () => undefined): Promise<Reply[]> {
+  const held = calls.map(({ phone, path, json }) => hold(phone, path, json));
+  await Promise.all(held.map((h) => h.started));
+  // One answered request on a new connection: the server read the earlier headers.
+  for (const { phone } of calls) await call(phone, "GET", "/api/device/me");
+  between();
+  for (const h of held) h.finish();
+  return Promise.all(held.map((h) => h.reply));
 }
 const get = (path: string) => send("GET", path, undefined, { Cookie: cookie });
 const post = (path: string, form: Record<string, string> = {}) => send("POST", path, { form: { csrf, ...form } }, { Cookie: cookie });
@@ -143,6 +170,33 @@ describe("pairing", () => {
     expect((await post(`/devices/pair/${used.session}/confirm`)).status).toBe(409);
   });
 
+  it("an expired code gives 410 after each use of it, before and after a poll", async () => {
+    const { x963 } = phoneKey();
+    const [waiting, rejected, confirmed] = [await start(), await start(), await start()];
+    const registered = (await register(waiting.code, x963)).json;
+    await register(rejected.code, x963);
+    await post(`/devices/pair/${rejected.session}/reject`);
+    await register(confirmed.code, x963);
+    clock += 5 * 60_000 - 1;
+    // The confirmation gives the token two minutes more. The code gets none of them.
+    await post(`/devices/pair/${confirmed.session}/confirm`);
+    for (const { code } of [waiting, rejected, confirmed]) expect(refusal(await register(code, x963))).toEqual([409, "pairing_code_used"]);
+    clock += 1;
+    for (const { code } of [waiting, rejected, confirmed]) expect(refusal(await register(code, x963))).toEqual([410, "pairing_code_expired"]);
+    expect((await poll(registered)).json).toEqual({ status: "expired" });
+    expect(refusal(await register(waiting.code, x963))).toEqual([410, "pairing_code_expired"]);
+  });
+
+  it("two iPhones cannot take one code, and two polls cannot take one token", async () => {
+    const { code, session } = await start();
+    const taken = await Promise.all([register(code, phoneKey().x963, "One"), register(code, phoneKey().x963, "Two")]);
+    expect(taken.map((r) => r.status).sort()).toEqual([200, 409]);
+    await post(`/devices/pair/${session}/confirm`);
+    const registered = taken.find((r) => r.status === 200)!.json;
+    const polls = await Promise.all(Array.from({ length: 5 }, () => poll(registered)));
+    expect(polls.filter((r) => r.json.device_token !== undefined)).toHaveLength(1);
+  });
+
   it("a rejected phone gets no token", async () => {
     const { code, session } = await start();
     const registered = (await register(code, phoneKey().x963)).json;
@@ -187,6 +241,113 @@ describe("pairing", () => {
     const ecdh = createECDH("prime256v1");
     expect(p256Key(ecdh.generateKeys("base64"))).not.toBeNull();
     expect(deviceName(" Jay\u2019s iPhone ")).toBe("Jay\u2019s iPhone");
+  });
+});
+
+describe("the address in the QR code", () => {
+  /** A second web app on the same database and the same owner session file. */
+  async function other(options: Partial<WebOptions>, work: () => Promise<void>): Promise<void> {
+    const main = web;
+    web = await startWeb(app, { hosts: ["127.0.0.1"], port: 0, tokenPath, instanceName: "Test Mac", now: () => clock, ...options });
+    try { await work(); } finally { await web.close(); web = main; }
+  }
+  const sessions = () => app.db.prepare("SELECT count(*) FROM device_pairing_sessions").pluck().get();
+
+  it("refuses an HTTP address before it makes a session, and tells the owner what to do", async () => {
+    for (const options of [{}, { deviceOrigin: "http://100.64.0.1:7420" }]) {
+      await other(options, async () => {
+        const page = await post("/devices/pair/start");
+        expect(page.status).toBe(409);
+        expect(page.text).toContain("An iPhone needs an HTTPS address. Set web.public_origins in config.yaml");
+        expect(page.text).not.toMatch(/warden:\/\/pair|class="qr"/);
+      });
+    }
+    expect(sessions()).toBe(0);
+  });
+
+  it("takes the first HTTPS address: the approval address, then the public addresses", async () => {
+    const second = "https://second.example.ts.net";
+    for (const [options, expected] of [
+      [{ deviceOrigin: `${second}/`, publicOrigins: [ORIGIN] }, second],
+      [{ deviceOrigin: "http://100.64.0.1:7420", publicOrigins: [ORIGIN, second] }, ORIGIN],
+    ] as const) await other({ ...options, publicOrigins: [...options.publicOrigins] }, async () => { expect((await start()).uri.searchParams.get("url")).toBe(expected); });
+  });
+});
+
+describe("the removal of a token that nobody collects", () => {
+  beforeEach(() => { vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] }); });
+  afterEach(() => { vi.useRealTimers(); });
+  const rows = () => app.db.prepare("SELECT status, pending_token_plaintext_once AS token FROM device_pairing_sessions").all();
+  const revoked = () => app.db.prepare("SELECT revoked_at FROM paired_devices").pluck().all();
+  const uncollected = async () => {
+    const { code, session } = await start();
+    await register(code, phoneKey().x963);
+    await post(`/devices/pair/${session}/confirm`);
+    expect(rows()).toEqual([{ status: "confirmed", token: expect.stringMatching(/^warden_dev_/) }]);
+  };
+  const again = () => startWeb(app, { hosts: ["127.0.0.1"], port: 0, tokenPath, publicOrigins: [ORIGIN], now: () => clock });
+
+  it("the timer removes it at its end, with no request, and the close of the server stops the timer", async () => {
+    await uncollected();
+    const second = await again();
+    try {
+      expect(vi.getTimerCount()).toBe(1);
+      clock += 5 * 60_000 - 1;
+      vi.advanceTimersByTime(5_000);
+      expect(rows()).toEqual([{ status: "confirmed", token: expect.any(String) }]);
+      clock += 1;
+      vi.advanceTimersByTime(5_000);
+      expect(rows()).toEqual([{ status: "expired", token: null }]);
+      expect(revoked()).toEqual([expect.any(String)]);
+    } finally { await second.close(); }
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("the start of the server removes it", async () => {
+    await uncollected();
+    clock += 5 * 60_000;
+    expect(rows()).toEqual([{ status: "confirmed", token: expect.any(String) }]);
+    await (await again()).close();
+    expect(rows()).toEqual([{ status: "expired", token: null }]);
+    expect(revoked()).toEqual([expect.any(String)]);
+  });
+
+  it("a database error does not stop the server or the timer", async () => {
+    await uncollected();
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    app.db.exec("CREATE TEMP TRIGGER no_sweep BEFORE UPDATE ON device_pairing_sessions BEGIN SELECT RAISE(ABORT, 'fictional'); END");
+    clock += 5 * 60_000;
+    const second = await again();
+    try {
+      expect(log).toHaveBeenCalledWith("[warden-web] warning: the ended pairings could not be removed. Warden tries again.");
+      vi.advanceTimersByTime(10_000);
+      expect(log).toHaveBeenCalledTimes(1);
+      app.db.exec("DROP TRIGGER no_sweep");
+      vi.advanceTimersByTime(5_000);
+      expect(rows()).toEqual([{ status: "expired", token: null }]);
+    } finally { log.mockRestore(); await second.close(); }
+  });
+});
+
+describe("a body that the device API cannot read", () => {
+  it("gets JSON for 413 and 415 on every POST route, also for a browser", async () => {
+    const phone = await pair();
+    const posts = web.routes.filter((r) => r.access === "device" && r.method === "POST");
+    expect(posts).toHaveLength(4);
+    const large = JSON.stringify({ text: "x".repeat(200_000) });
+    for (const route of posts) {
+      const path = route.path.replace(":request", "req_AAAAAAAAAAAA");
+      for (const headers of [{}, { Accept: "text/html" }] as Array<Record<string, string>>) {
+        const auth = { Authorization: `Bearer ${phone.token}`, ...headers };
+        const tooLarge = await send("POST", path, { raw: large }, auth);
+        expect([route.name, ...refusal(tooLarge)]).toEqual([route.name, 413, "payload_too_large"]);
+        const form = await send("POST", path, { form: { a: "b" } }, auth);
+        expect([route.name, ...refusal(form)]).toEqual([route.name, 415, "unsupported_media_type"]);
+        for (const reply of [tooLarge, form]) expect(reply.headers["content-type"]).toBe("application/json; charset=utf-8");
+      }
+    }
+    // The owner pages keep their plain text.
+    expect(await send("POST", "/devices/pair/start", { json: {} }, { Cookie: cookie })).toMatchObject({ status: 415, text: "Send a form." });
   });
 });
 
@@ -243,6 +404,64 @@ describe("a signed decision", () => {
     expect(state(id)).toBe("pending");
   });
 
+  it("refuses a date and a time that do not exist, and keeps the nonce", async () => {
+    const phone = await pair();
+    const { id } = request();
+    const bad = ["2026-13-01T00:00:00Z", "2026-12-40T00:00:00Z", "2026-02-30T00:00:00Z", "2027-02-29T00:00:00Z", "2027-04-31T00:00:00Z", "2026-00-10T00:00:00Z", "2026-12-00T00:00:00Z", "2026-12-31T25:00:00Z",
+      "2026-12-31T24:00:00Z", "2026-12-31T18:60:00Z", "2026-12-31T18:01:60Z", "2026-12-31T18:01:00+24:00", "2026-12-31T18:01:00+01:60", "2026-12-31T18:01:00", "2026-12-31", "2026-12-31 18:01:00Z", " 2026-12-31T18:01:00Z"];
+    for (const expires_at of bad) {
+      expect([expires_at, isoTime(expires_at)]).toEqual([expires_at, NaN]);
+      expect([expires_at, ...refusal(await decide(phone, id, await signed(phone, id, "approve", { expires_at })))]).toEqual([expires_at, 400, "invalid_expires_at"]);
+    }
+    expect(app.db.prepare("SELECT count(*) FROM device_nonces WHERE used_at IS NOT NULL").pluck().get()).toBe(0);
+    expect(isoTime("2028-02-29T23:59:59.123Z")).toBe(Date.UTC(2028, 1, 29, 23, 59, 59, 123));
+    // The local date of an offset can be another day than the UTC date.
+    expect(isoTime("2027-01-01T00:01:00+06:00")).toBe(Date.UTC(2026, 11, 31, 18, 1));
+    expect((await decide(phone, id, await signed(phone, id, "approve", { expires_at: "2027-01-01T00:01:00+06:00" }))).status).toBe(200);
+  });
+
+  it("a nonce ends at 120 seconds, and a decision cannot end after its nonce", async () => {
+    const phone = await pair();
+    const [a, b] = [request(), request("Another purpose")];
+    const first = await signed(phone, a.id, "deny");
+    expect(first.expires_at).toBe("2026-12-31T18:02:00.000Z");
+    // A decision with a later end is refused, and it does not use the nonce.
+    const nonce = { nonce: first.nonce };
+    expect(refusal(await decide(phone, a.id, await signed(phone, a.id, "deny", { ...nonce, expires_at: "2026-12-31T18:02:00.001Z" })))).toEqual([400, "invalid_expires_at"]);
+    const late = await signed(phone, b.id, "deny");
+    clock += 119_999;
+    expect((await decide(phone, a.id, first)).status).toBe(200);
+    clock += 1;
+    // At its end exactly: the decision is still in time, and the nonce is not.
+    expect(refusal(await decide(phone, b.id, late))).toEqual([409, "nonce_expired"]);
+    clock += 1;
+    expect(refusal(await decide(phone, b.id, late))).toEqual([400, "decision_expired"]);
+    expect(refusal(await decide(phone, b.id, await signed(phone, b.id, "deny", { nonce: late.nonce })))).toEqual([409, "nonce_expired"]);
+    expect(state(b.id)).toBe("pending");
+    expect((await decide(phone, b.id, await signed(phone, b.id, "deny"))).status).toBe(200);
+  });
+
+  it("five copies of one decision at the same time give one decision", async () => {
+    const phone = await pair();
+    const { id } = request();
+    const json = await signed(phone, id, "approve");
+    const replies = await race(Array.from({ length: 5 }, () => ({ phone, path: `/api/device/approvals/${id}/decision`, json })));
+    expect(replies.map((r) => r.json.error ?? r.status).sort()).toEqual([200, ...Array(4).fill("nonce_replayed")]);
+    expect(state(id)).toBe("approved_once");
+    expect(app.audit.tail(20).filter(({ entry }) => entry.tool === "owner_decision")).toHaveLength(1);
+  });
+
+  it("an approval and a denial of two iPhones at the same time give one decision", async () => {
+    const [one, two] = [await pair("One"), await pair("Two")];
+    const { id } = request();
+    const path = `/api/device/approvals/${id}/decision`;
+    const replies = await race([{ phone: one, path, json: await signed(one, id, "approve") }, { phone: two, path, json: await signed(two, id, "deny") }]);
+    expect(replies.map((r) => r.json.error ?? r.status).sort()).toEqual([200, "not_pending"]);
+    const won = replies.find((r) => r.status === 200)!.json;
+    expect(state(id)).toBe(won.decision === "approve" ? "approved_once" : "denied");
+    expect(app.audit.tail(20).filter(({ entry }) => entry.tool === "owner_decision")).toHaveLength(1);
+  });
+
   it("refuses a request whose content changed after the phone showed it", async () => {
     const phone = await pair();
     const { id } = request();
@@ -275,6 +494,47 @@ describe("a signed decision", () => {
     expect(state(id)).toBe("denied");
   });
 
+  // Apple CryptoKit made the key, the hash and the signature. No code of Warden made a value of this fixture.
+  const FIXTURE = {
+    key: "BLmfXJkx292J28jpQINKPtqpA7YX136wLdZM8TiCqi1SPE3CDtTamMgqYaiXgybLdAsH1G4x4U1CzKRPgYpsCKA=",
+    hash: "5de572d44327778f0a5614ab54c40d261190f8de7dfeb667f0bea647cbb1d358",
+    signature: "ghPWox4TVH4dNns8gMWrA9XVafr6cr6/TRCyna+4ZY+Bpsc8gTPAbGcG2pAdQZLaXZPr9P+xVMWAYfH7tbWsFQ==",
+    message: "warden-decision-v1\ninst_AAAAAAAAAAAAAAAAAAAAAAAA\nreq_fixture00001\n5de572d44327778f0a5614ab54c40d261190f8de7dfeb667f0bea647cbb1d358\napprove\nnonce_fixture\n2026-12-31T18:02:00.000Z",
+  };
+
+  it("agrees with CryptoKit on the hash, the message and the signature", () => {
+    // The keys are not in the sorted order here.
+    const hash = contentHash({ tool: "request_data", summary: 'Share the home address\nand "more"', risk_level: "medium", purpose: null, integration: "vault", id: "req_fixture00001", agent_id: "claude-code", agent: "Claude Code",
+      args: { limit: 5, approval_items: [{ resource: "vault://address/home", reason: "Your rule asks first", description: "Café / address", count: 1 }] } });
+    expect(hash).toBe(FIXTURE.hash);
+    const fields = { instance_id: "inst_AAAAAAAAAAAAAAAAAAAAAAAA", request_id: "req_fixture00001", content_hash: hash, decision: "approve", nonce: "nonce_fixture", expires_at: "2026-12-31T18:02:00.000Z" };
+    expect(decisionMessage(fields)).toBe(FIXTURE.message);
+    expect(verifySignature(FIXTURE.key, FIXTURE.message, FIXTURE.signature)).toBe(true);
+    // The signature covers each field.
+    for (const [name, value] of Object.entries({ instance_id: "inst_B", request_id: "req_B", content_hash: "0".repeat(64), decision: "deny", nonce: "nonce_B", expires_at: "2026-12-31T18:02:00.001Z" })) {
+      expect([name, verifySignature(FIXTURE.key, decisionMessage({ ...fields, [name]: value }), FIXTURE.signature)]).toEqual([name, false]);
+    }
+    const changed = Buffer.from(FIXTURE.signature, "base64"); changed[63]! ^= 1;
+    expect(verifySignature(FIXTURE.key, FIXTURE.message, changed.toString("base64"))).toBe(false);
+    expect(verifySignature(phoneKey().x963, FIXTURE.message, FIXTURE.signature)).toBe(false);
+  });
+
+  it("takes a decision that WebCrypto signed over a message from the contract, not from the helper of Warden", async () => {
+    const pairOf = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
+    const x963 = Buffer.from(await crypto.subtle.exportKey("raw", pairOf.publicKey)).toString("base64");
+    const { code, session } = await start();
+    const registered = (await register(code, x963)).json;
+    await post(`/devices/pair/${session}/confirm`);
+    const phone = { token: (await poll(registered)).json.device_token } as Phone;
+    const { id } = request();
+    const { content_hash } = (await call(phone, "GET", `/api/device/approvals/${id}`)).json.approval;
+    const { nonce, expires_at, instance_id } = (await call(phone, "POST", "/api/device/nonce", { request_id: id })).json;
+    const message = `warden-decision-v1\n${instance_id}\n${id}\n${content_hash}\napprove\n${nonce}\n${expires_at}`;
+    const signature = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, pairOf.privateKey, Buffer.from(message));
+    const reply = await decide(phone, id, { decision: "approve", instance_id, request_id: id, content_hash, nonce, expires_at, signature_b64: Buffer.from(signature).toString("base64") });
+    expect([reply.status, reply.json]).toEqual([200, { id, decision: "approve", status: "approved" }]);
+  });
+
   it("hashes sorted JSON with no spaces", () => {
     expect(canonicalJson({ b: [1, { d: null, c: "é" }], a: true })).toBe('{"a":true,"b":[1,{"c":"é","d":null}]}');
   });
@@ -303,6 +563,43 @@ describe("the end of a pair, and the separation of the credentials", () => {
     expect(refusal(await register(open.code, phoneKey().x963))).toEqual([410, "pairing_code_expired"]);
     expect((await poll(registered)).json).toEqual({ status: "expired" });
     expect(app.db.prepare("SELECT revoked_at FROM paired_devices").pluck().all()).toEqual([null]);
+  });
+
+  it("a new owner token stops the iPhone on every protected route, and a new pair works", async () => {
+    const phone = await pair();
+    const { id } = request();
+    const body = await signed(phone, id, "approve");
+    const device = web.routes.filter((r) => r.access === "device" && !r.name.startsWith("device.pair."));
+    expect(device.map((r) => r.name).sort()).toEqual(["device.approvals", "device.approvals.show", "device.decide", "device.me", "device.nonce"]);
+    const answers = async (of: Phone, sent: unknown) => {
+      const out: unknown[] = [];
+      for (const route of device) out.push([route.name, ...refusal(await call(of, route.method, route.path.replace(":request", id), route.method === "GET" ? undefined : route.name === "device.nonce" ? { request_id: id } : sent))]);
+      return out;
+    };
+    rotateWebToken(tokenPath);
+    expect(await answers(phone, body)).toEqual(device.map((r) => [r.name, 401, "device_revoked"]));
+    // The refused calls changed nothing.
+    expect(state(id)).toBe("pending");
+    expect(app.db.prepare("SELECT used_at FROM device_nonces").pluck().all()).toEqual([null]);
+
+    // The old owner session ended too. Sign in with the new token, then pair again.
+    const form = await send("GET", "/login");
+    const done = await send("POST", "/login", { form: { csrf: /name="csrf" value="([^"]+)"/.exec(form.text)![1]!, token: ensureWebToken(tokenPath).token } }, { Cookie: (form.headers["set-cookie"] as string[])[0]!.split(";")[0]! });
+    cookie = (done.headers["set-cookie"] as string[])[0]!.split(";")[0]!;
+    csrf = /name="csrf" value="([^"]+)"/.exec((await get("/settings")).text)![1]!;
+    const fresh = await pair();
+    expect(await answers(fresh, await signed(fresh, id, "deny"))).toEqual(device.map((r) => [r.name, 200, undefined]));
+    expect(await answers(phone, body)).toEqual(device.map((r) => [r.name, 401, "device_revoked"]));
+  });
+
+  it("a new owner token during the upload of a body stops the request", async () => {
+    const phone = await pair();
+    const { id } = request();
+    const json = await signed(phone, id, "approve");
+    const replies = await race([{ phone, path: `/api/device/approvals/${id}/decision`, json }, { phone, path: "/api/device/nonce", json: { request_id: id } }], () => { rotateWebToken(tokenPath); });
+    expect(replies.map(refusal)).toEqual([[401, "device_revoked"], [401, "device_revoked"]]);
+    expect(state(id)).toBe("pending");
+    expect(app.db.prepare("SELECT count(*) FROM device_nonces").pluck().get()).toBe(1);
   });
 
   it("an owner cookie and an agent token give nothing on the device API, and a device token gives no owner page", async () => {

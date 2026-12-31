@@ -60,14 +60,19 @@ async function showAgentToken(rest: string[], { io, openManaged }: Ctx): Promise
 
 /**
  * Print the web access token. With rotate, replace it first: every web session and every paired iPhone ends.
- * The new file alone already stops each iPhone, so an unreadable config or database does not stop the rotation.
+ * The new file alone already stops each iPhone, so an unreadable config or database does not stop the rotation. The command
+ * then fails and does not print the token: the owner runs it again, and the next rotation revokes the same iPhones.
  */
 function showWebToken({ io, openManaged }: Ctx, rotate: boolean): number {
   const token = rotate ? rotateWebToken() : ensureWebToken().token;
   if (rotate) {
     io.err("The old token and every web session no longer work.");
     try { if (revokeAllDevices(openManaged().app.db)) io.err("The paired iPhones no longer work. Pair them again on the Devices page."); }
-    catch { io.err("Caution: Warden could not mark the paired iPhones as revoked. The new token still stops them."); }
+    catch (error) {
+      io.err(`Error: Warden could not revoke the paired iPhones in its database: ${error instanceof Error ? error.message : "unknown error"}`);
+      io.err("The rotation is not complete. The new token already stops these iPhones. Correct the error, then run warden token rotate web again.");
+      return 1;
+    }
   }
   io.out(token);
   return 0;

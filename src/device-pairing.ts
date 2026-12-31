@@ -122,6 +122,13 @@ export class DeviceStore {
     statement(this.db, "DELETE FROM device_pairing_sessions WHERE expires_at <= ?").run(this.at(-KEEP_MS));
   }
 
+  /** Ends the due sessions with no request. The server calls it at its start and at an interval. It takes the write lock only when a session is due. */
+  sweep(): void {
+    const due = statement(this.db, `SELECT 1 FROM device_pairing_sessions
+      WHERE expires_at <= ? AND (status IN ('open','awaiting_confirm') OR pending_token_plaintext_once IS NOT NULL) LIMIT 1`).get(this.at());
+    if (due) this.locked(() => this.expireDue());
+  }
+
   /* ---------- The owner ---------- */
 
   /** A new pairing session. Only this answer has the code. */
@@ -198,7 +205,9 @@ export class DeviceStore {
     return this.locked(() => {
       const row = statement(this.db, "SELECT * FROM device_pairing_sessions WHERE code_hash = ?").get(sha256Hex(code)) as SessionRow | undefined;
       if (!row) throw new DeviceError(404, "pairing_code_invalid");
-      if (row.status === "expired" || (row.status === "open" && (row.expires_at <= this.at() || !sameSecret(row.owner_token_hash, this.ownerHash())))) throw new DeviceError(410, "pairing_code_expired");
+      // The end of the code comes before its use, so a late code gets one answer. A confirmation gives expires_at more time for the token, not for the code: created_at has the end of the code.
+      const ended = row.status === "expired" || row.expires_at <= this.at() || row.created_at <= this.at(-PAIRING_TTL_MS);
+      if (ended || (row.status === "open" && !sameSecret(row.owner_token_hash, this.ownerHash()))) throw new DeviceError(410, "pairing_code_expired");
       if (row.status !== "open") throw new DeviceError(409, "pairing_code_used");
       const made = { session_id: row.session_id, device_id: `dev_${random(16)}`, confirm_code: confirmCode(code, publicKey, identity.instance_fingerprint), poll_secret: random(32), expires_at: row.expires_at };
       statement(this.db, `UPDATE device_pairing_sessions SET status = 'awaiting_confirm', device_id = ?, device_name = ?, public_key_x963_b64 = ?, confirm_code = ?, poll_secret_hash = ?

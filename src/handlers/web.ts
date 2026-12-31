@@ -59,6 +59,8 @@ const csvField = (value: unknown): string => {
 /** The most requests that one bulk answer takes. */
 const MAX_BULK = 100;
 const DEVICE_API = "/api/device/";
+/** The word of a body that the device API refuses before its route reads it. */
+const DEVICE_BODY_REFUSAL: Readonly<Record<number, string>> = Object.freeze({ 413: "payload_too_large", 415: "unsupported_media_type" });
 const REQUEST_ID = /^req_[A-Za-z0-9_-]{1,64}$/;
 
 // font-src 'self' lets the page load the self-hosted fonts. Nothing else changed.
@@ -189,7 +191,7 @@ export interface WebFetchOptions {
 export interface WebDevices {
   store: Pick<DeviceStore, "start" | "session" | "waiting" | "devices" | "confirm" | "reject" | "revoke">;
   api: readonly DeviceRoute[];
-  /** The address that the phone uses. Absent: the address of the request. */
+  /** The HTTPS address that the phone uses. Absent: the address of the request, when that is HTTPS. */
   origin?: string;
 }
 
@@ -1169,6 +1171,10 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     add("devices.pair.start", "POST", "/devices/pair/start", "owner", async (c) => {
       const origin = devices.origin ?? `${c.input.secure ? "https" : "http"}://${first(c.input.headers.host)}`;
       await c.current();
+      // The iPhone app refuses HTTP, so a code with such an address is of no use. No session starts.
+      if (new URL(origin).protocol !== "https:") {
+        return devicesView(c, 409, { kind: "error", text: "An iPhone needs an HTTPS address. Set web.public_origins in config.yaml to the https:// Tailscale address of Warden. Restart Warden, then pair again." });
+      }
       const started = devices.store.start();
       const uri = `warden://pair?v=1&url=${encodeURIComponent(origin)}&code=${started.code}&fp=${started.instance_fingerprint}&id=${started.instance_id}`;
       const loopback = ["127.0.0.1", "localhost"].includes(new URL(origin).hostname);
@@ -1193,8 +1199,14 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     });
     for (const { name, method, path, handle } of devices.api) {
       add(name, method, path, "device", async ({ input, res }, params) => {
-        const { status, body } = await handle({ authorization: first(input.headers.authorization), params, body: () => readJson(input) });
-        return json(res, status, body);
+        try {
+          const { status, body } = await handle({ authorization: first(input.headers.authorization), params, body: () => readJson(input) });
+          return json(res, status, body);
+        } catch (error) {
+          const word = error instanceof HttpError ? DEVICE_BODY_REFUSAL[error.status] : undefined;
+          if (word === undefined) throw error;
+          return json(res, (error as HttpError).status, { error: word });
+        }
       });
     }
   }

@@ -132,6 +132,37 @@ describe("warden CLI", () => {
     db.close();
   });
 
+  it("token rotate web fails when the database cannot revoke the iPhones, and the next one completes it", async () => {
+    initHome({ name: "Alex", noTailscale: true }, io);
+    const token = () => readFileSync(join(home, "web-token"), "utf8").trim();
+    expect(await cli("token", "show", "web")).toBe(0);
+    const first = token();
+    const db = openDb(join(home, "warden.db"));
+    try {
+      const store = new DeviceStore(db, token);
+      const { code, session_id } = store.start();
+      store.register(code, "Fictional iPhone", createECDH("prime256v1").generateKeys("base64"));
+      expect(store.confirm(session_id)).toBe(true);
+      const revoked = () => db.prepare("SELECT revoked_at FROM paired_devices").pluck().all();
+      db.exec("CREATE TRIGGER no_revoke BEFORE UPDATE ON paired_devices BEGIN SELECT RAISE(ABORT, 'fictional failure'); END");
+      out = []; err = [];
+      expect(await cli("token", "rotate", "web")).toBe(1);
+      expect(out).toEqual([]);
+      expect(err).toEqual(["The old token and every web session no longer work.", "Error: Warden could not revoke the paired iPhones in its database: fictional failure",
+        "The rotation is not complete. The new token already stops these iPhones. Correct the error, then run warden token rotate web again."]);
+      expect(token()).not.toBe(first);
+      expect(revoked()).toEqual([null]);
+
+      db.exec("DROP TRIGGER no_revoke");
+      out = []; err = [];
+      expect(await cli("token", "rotate", "web")).toBe(0);
+      expect(out).toEqual([token()]);
+      expect(err).toEqual(["The old token and every web session no longer work.", "The paired iPhones no longer work. Pair them again on the Devices page."]);
+      expect(revoked()).toEqual([expect.any(String)]);
+      expect(db.prepare("SELECT pending_token_plaintext_once FROM device_pairing_sessions").pluck().all()).toEqual([null]);
+    } finally { db.close(); }
+  });
+
   it("trust set takes google and refuses gmail", async () => {
     initHome({ name: "Alex", noTailscale: true }, io);
     expect(await cli("trust", "set", "gmail", "auto")).toBe(1);

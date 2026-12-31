@@ -38,7 +38,7 @@ export const BRIDGE_LIMITS = Object.freeze({
   deadPeerMs: 90_000,
   /** The Mac sends hello, and the server answers it, within this time. */
   helloMs: 5_000,
-  /** The clock tolerance of an absolute deadline. */
+  /** The clock tolerance of the absolute deadline of a request. The end of a Beeper approval has none. */
   deadlineSkewMs: 5_000,
   maxProviders: 16,
   maxTools: 32,

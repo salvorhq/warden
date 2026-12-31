@@ -178,8 +178,9 @@ describe("the Beeper writes", () => {
     for (const [, args] of WRITES) {
       const good = { ...args, authorization: { ...args.authorization, contentHash: beeperWriteContentHash(args) } } as BeeperWriteOperation;
       expect(codeOf(() => checkBeeperAuthorization(args, now))).toBe("CONTENT_HASH_MISMATCH");
-      expect(codeOf(() => checkBeeperAuthorization(good, now + 4_999))).toBe("none");
-      expect(codeOf(() => checkBeeperAuthorization(good, now + 5_000))).toBe("APPROVAL_EXPIRED");
+      expect(codeOf(() => checkBeeperAuthorization(good, now - 1))).toBe("none");
+      // The end is strict. The clock tolerance of a deadline does not count here.
+      for (const late of [0, 1, BRIDGE_LIMITS.deadlineSkewMs - 1]) expect(codeOf(() => checkBeeperAuthorization(good, now + late))).toBe("APPROVAL_EXPIRED");
       if (args.op !== "createDraft") for (const authorization of [undefined, { ...owner, kind: "draft_policy" }, { ...owner, approvalId: "" }])
         expect(codeOf(() => parseBeeperOperation(args.op === "sendDraft" ? "beeper_send_draft" : "beeper_send_message", { ...args, authorization }))).toBe("APPROVAL_REQUIRED");
     }
@@ -190,11 +191,13 @@ describe("the Beeper writes", () => {
       hasDraft: true, draftFingerprint: HASH, isMerged: false, isReadOnly: false, maxTextChars: null, ...change });
     const [create, , , send] = WRITES.map(([, args]) => args);
     const get = { op: "getChat", chat: SAM } as const;
-    for (const args of [create!, get]) expect(validateBeeperResult(args, details())).toEqual(details());
+    expect(validateBeeperResult(get, details())).toEqual(details());
     expect(validateBeeperResult(get, details({ people: [], participantsComplete: false, participantsHash: null, hasDraft: false, draftFingerprint: null }))).toMatchObject({ hasDraft: false });
     for (const bad of [{ participantsHash: HASH }, { participantsHash: null }, { participantsComplete: false }, { hasDraft: false }, { draft: "text" }, { uri: TEAM }]) expect(codeOf(() => validateBeeperResult(get, details(bad)))).toBe("PROTOCOL_ERROR");
-    expect(codeOf(() => validateBeeperResult(create!, details({ hasDraft: false, draftFingerprint: null })))).toBe("PROTOCOL_ERROR");
-    expect(codeOf(() => validateBeeperResult(create!, chat()))).toBe("PROTOCOL_ERROR");
+    const receipt = { chat: SAM, accountId: "telegram", hasDraft: true, draftFingerprint: HASH, participantsHash: HASH };
+    for (const good of [receipt, { ...receipt, draftFingerprint: null, participantsHash: null }]) expect(validateBeeperResult(create!, good)).toEqual(good);
+    for (const bad of [{ ...receipt, hasDraft: false }, { ...receipt, chat: TEAM }, { ...receipt, accountId: "slack" }, { ...receipt, people: [] }, { ...receipt, draftFingerprint: "x" }, details(), chat()])
+      expect(codeOf(() => validateBeeperResult(create!, bad))).toBe("PROTOCOL_ERROR");
     expect(validateBeeperResult(send!, { sent: true, chat: SAM, messageId: "p1" })).toMatchObject({ sent: true });
     for (const bad of [{ sent: false }, { chat: TEAM }, { messageId: "" }]) expect(codeOf(() => validateBeeperResult(send!, { sent: true, chat: SAM, messageId: "p1", ...bad }))).toBe("PROTOCOL_ERROR");
   });

@@ -8,7 +8,8 @@
  * the message already. An answer without a known result says so, and it can never be tried again.
  */
 import { chatOfMessage, type ChatRef, type DigestEntry, type Message } from "../../messages/types.js";
-import { BEEPER_CAPABILITY, BEEPER_WRITE_CAPABILITY, isBeeperWrite, type BeeperOperation, type BeeperResult } from "../beeper-contract.js";
+import { parseBeeperChat } from "../../beeper/uri.js";
+import { BEEPER_CAPABILITY, BEEPER_WRITE_CAPABILITY, isBeeperWrite, type BeeperDraftReceipt, type BeeperOperation, type BeeperResult, type BeeperSent, type BeeperWriteOperation } from "../beeper-contract.js";
 import { BRIDGE_ERRORS, BridgeError, NEGOTIATED_LIMITS, type BridgeErrorCode, type NegotiatedLimits, type ProviderCapability, type RpcResponse } from "../protocol.js";
 import { encodeMessage, parseBeeperOperation, parseOperation, remainingMs, utf8Bytes, validateBeeperResult, validateWhatsAppResult, type RequestEnvelope } from "../validate.js";
 import { WHATSAPP_CAPABILITY, type WhatsAppOperation, type WhatsAppResult } from "../whatsapp-contract.js";
@@ -27,6 +28,13 @@ export interface DispatchDeps {
 
 /** The codes that tell the result of a write that began. */
 const WRITE_RESULTS: ReadonlySet<BridgeErrorCode> = new Set(["WRITE_REFUSED", "DRAFT_EXISTS", "SEND_OUTCOME_UNKNOWN", "DRAFT_OUTCOME_UNKNOWN"]);
+
+/** The largest result that this write can have. A message ID has at most 500 characters, each with at most 3 bytes in JSON. */
+function largestResult(args: BeeperWriteOperation): BeeperDraftReceipt | BeeperSent {
+  const hash = "0".repeat(64);
+  return args.op === "createDraft" ? { chat: args.chat, accountId: parseBeeperChat(args.chat)!.account, hasDraft: true, draftFingerprint: hash, participantsHash: hash }
+    : { sent: true, chat: args.chat, messageId: "\uffff".repeat(500) };
+}
 
 export function errorMessage(id: string, code: BridgeErrorCode): string {
   return encodeMessage({ v: 1, type: "rpc_response", id, ok: false, error: { code, retryable: BRIDGE_ERRORS[code] } } satisfies RpcResponse);
@@ -69,6 +77,8 @@ export class Dispatcher {
         const within = (total: number) => { end = Math.min(end, accepted + total); clearTimeout(timer); timer = start(); check(); };
         const response = (result: WhatsAppResult | BeeperResult): RpcResponse => ({ v: 1, type: "rpc_response", id: request.id, ok: true, result });
         const room = (result: WhatsAppResult) => limits.maxMessageBytes - utf8Bytes(JSON.stringify(response(result)));
+        // After the write, a limit of the server must not hide its result. So an answer that could be too large stops the write before it begins.
+        if (beeper && isBeeperWrite(beeper)) encodeMessage(response(largestResult(beeper)), limits.maxMessageBytes);
         const result = await untilAborted<WhatsAppResult | BeeperResult>(signal, () => beeper ? this.beeper(beeper, signal, () => { check(); open(); }, beeperVersion, (op) => { write = op; }) : this.run(whatsapp!, { signal, left, check, within, room, maxAttachmentBytes: limits.maxAttachmentBytes }, policy), () => write !== undefined);
         const text = encodeMessage(response(result), limits.maxMessageBytes);
         if (!write) check();

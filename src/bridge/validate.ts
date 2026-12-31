@@ -16,7 +16,7 @@ import {
 } from "./protocol.js";
 import {
   BEEPER_CAPABILITY, BEEPER_LIMITS, BEEPER_TOOL_OPERATIONS, BEEPER_WRITE_CAPABILITY, beeperWriteContentHash, isBeeperWrite, participantsHash,
-  type BeeperChatRef, type BeeperMessage, type BeeperOperation, type BeeperResults, type BeeperSent, type BeeperTool, type BeeperWriteOperation,
+  type BeeperChatRef, type BeeperDraftReceipt, type BeeperMessage, type BeeperOperation, type BeeperResults, type BeeperSent, type BeeperTool, type BeeperWriteOperation,
 } from "./beeper-contract.js";
 import {
   WHATSAPP_CAPABILITY, WHATSAPP_LIMITS, WHATSAPP_TOOL_OPERATIONS,
@@ -365,13 +365,13 @@ function authorized(args: BeeperWriteOperation): boolean {
 
 /**
  * The authorization of a write, against the exact write and the clock of the caller. The Mac calls it before each write, whatever the
- * server checked. It does not know if an ID was used before.
+ * server checked. The end is strict: an approval has no clock tolerance. It does not know if an ID was used before.
  */
 export function checkBeeperAuthorization(args: BeeperWriteOperation, now: number): void {
   if (!authorized(args)) throw new BridgeError("APPROVAL_REQUIRED");
   if (args.authorization.contentHash !== beeperWriteContentHash(args)) throw new BridgeError("CONTENT_HASH_MISMATCH");
   // A time that nobody can read is not in the future.
-  if (!(Date.parse(args.authorization.expiresAt) + BRIDGE_LIMITS.deadlineSkewMs > now)) throw new BridgeError("APPROVAL_EXPIRED");
+  if (!(Date.parse(args.authorization.expiresAt) > now)) throw new BridgeError("APPROVAL_EXPIRED");
 }
 
 /** A Beeper tool with one of its own operations and valid arguments. The static lists decide first, then the authorization, then the arguments. */
@@ -391,13 +391,14 @@ const beeperDetails = z.strictObject({ ...chatFields, people: z.array(z.strictOb
   participantsComplete: z.boolean(), participantsHash: digest.nullable(), hasDraft: z.boolean(), draftFingerprint: digest.nullable(), isMerged: z.boolean(), isReadOnly: z.boolean(), maxTextChars: count.nullable() })
   .refine((chat) => chat.participantsComplete ? chat.participantsHash === participantsHash(chat.people) : chat.participantsHash === null && !chat.people.length)
   .refine((chat) => chat.hasDraft || chat.draftFingerprint === null);
+const draftReceipt = z.strictObject({ chat: beeperChat, accountId: beeperId, hasDraft: z.literal(true), draftFingerprint: digest.nullable(), participantsHash: digest.nullable() });
 const sentSchema = z.strictObject({ sent: z.literal(true), chat: beeperChat, messageId: beeperId });
 const beeperMessages = z.strictObject({ next: cursor.nullable(), messages: z.array(z.strictObject({ chat: beeperChat, chatTitle: shortName, from: shortName, fromOwner: z.boolean(), at: time.nullable(),
   text: z.string().max(BEEPER_LIMITS.maxTextChars).nullable(), textTruncated: z.boolean(), type: shortName.nullable(), attachments: count })) });
 const BEEPER_RESULT_SCHEMA = Object.freeze({
   listAccounts: z.array(z.strictObject({ account: beeperId, network: shortName })), listChats: z.strictObject({ chats: z.array(beeperChatSchema), next: cursor.nullable() }),
   getChat: z.union([beeperChatSchema, beeperDetails]), search: beeperMessages, read: beeperMessages,
-  createDraft: beeperDetails.refine((chat) => chat.hasDraft), sendDraft: sentSchema, sendMessage: sentSchema,
+  createDraft: draftReceipt, sendDraft: sentSchema, sendMessage: sentSchema,
 });
 
 /** A result must answer its own request, as for WhatsApp. */
@@ -412,7 +413,11 @@ function beeperFits(args: BeeperOperation, result: unknown): boolean {
       const uris = (result as { chats: BeeperChatRef[] }).chats.map((c) => c.uri);
       return uris.length <= args.limit && unique(uris) && uris.every(inScope(args));
     }
-    case "getChat": case "createDraft": return (result as BeeperChatRef).uri === args.chat;
+    case "getChat": return (result as BeeperChatRef).uri === args.chat;
+    case "createDraft": {
+      const { chat, accountId } = result as BeeperDraftReceipt;
+      return chat === args.chat && accountId === parseBeeperChat(args.chat)!.account;
+    }
     case "sendDraft": case "sendMessage": return (result as BeeperSent).chat === args.chat;
     case "search": {
       const { messages } = result as { messages: BeeperMessage[] };

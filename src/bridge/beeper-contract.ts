@@ -94,7 +94,7 @@ export interface BeeperChatDetails extends BeeperChatRef {
   /** participantsHash of `people`. null exactly when they are not complete: no send is possible. */
   participantsHash: string | null;
   hasDraft: boolean;
-  /** draftFingerprint of the text that Beeper keeps. null: no draft, a draft with an attachment, or (after createDraft) one that Warden cannot read back exactly. */
+  /** draftFingerprint of the text that Beeper keeps. null: no draft, or a draft with an attachment. */
   draftFingerprint: string | null;
   /** The chat is a part of a merged chat. It can be read, and nobody can write there. The merged chat itself is never shown. */
   isMerged: boolean;
@@ -103,6 +103,12 @@ export interface BeeperChatDetails extends BeeperChatRef {
   maxTextChars: number | null;
 }
 export const isBeeperChatDetails = (chat: BeeperChatRef): chat is BeeperChatDetails => Object.hasOwn(chat, "participantsHash");
+/**
+ * The new draft. It has no list of people, so its size does not grow with the chat and the Mac knows before the write that the answer fits.
+ * `chat`: the chat URI of the request. `accountId`: the account in it. `participantsHash`: as in BeeperChatDetails, from the newest facts that the Mac has.
+ * `draftFingerprint`: of the text that Beeper keeps. null: Warden cannot read the draft back exactly, so no send of it is possible.
+ */
+export interface BeeperDraftReceipt { chat: string; accountId: string; hasDraft: true; draftFingerprint: string | null; participantsHash: string | null }
 /** Beeper accepted the message. It is no proof of delivery. */
 export interface BeeperSent { sent: true; chat: string; messageId: string }
 /** `attachments`: only their number. */
@@ -116,8 +122,7 @@ export interface BeeperResults {
   getChat: BeeperChatRef | BeeperChatDetails;
   search: { messages: BeeperMessage[]; next: string | null };
   read: { messages: BeeperMessage[]; next: string | null };
-  /** The chat with its new draft. */
-  createDraft: BeeperChatDetails;
+  createDraft: BeeperDraftReceipt;
   sendDraft: BeeperSent;
   sendMessage: BeeperSent;
 }

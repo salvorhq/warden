@@ -21,7 +21,7 @@ import { WHATSAPP_CAPABILITY } from "../src/bridge/whatsapp-contract.js";
 import { bridgeCommand, type BridgeCommandDeps } from "../src/cli/bridge.js";
 import { ARGS, CHAT, DEVICE, fakeWhatsApp, JID, requestOf, tempHome, TOKEN } from "./helpers/bridge.js";
 import { bridgeServer } from "./helpers/bridge-server.js";
-import { BEEPER_TOKEN, BRIDGE_KIM as KIM, bridgeChat as fakeChat, FakeBridgeBeeper as FakeBeeper, fakeMessage, MERGED, SAM, SECRET, TEAM } from "./helpers/fake-beeper.js";
+import { BEEPER_TOKEN, BRIDGE_KIM as KIM, bridgeChat as fakeChat, FakeBridgeBeeper as FakeBeeper, fakeMessage, MERGED, people, SAM, SECRET, TEAM } from "./helpers/fake-beeper.js";
 import { fakeLaunchd } from "./helpers/launchd.js";
 
 let home: string;
@@ -441,10 +441,10 @@ const message = (change: object = {}, auth?: object) => approved({ op: "sendMess
 
 describe("the Beeper writes", () => {
   /** A new dispatcher has only what is on the disk, as after a restart of the bridge. */
-  const mac = (now?: () => number, stop: AbortSignal = never) => {
+  const mac = (now?: () => number, stop: AbortSignal = never, limits?: Parameters<Dispatcher["handle"]>[2]) => {
     const dispatcher = new Dispatcher({ whatsapp: fakeWhatsApp().local, beeper: localBeeper(files), access: localAccess(files), now });
     const ask = async <A extends BeeperOperation>(args: A, ms = 10_000, version = 3): Promise<BeeperResults[A["op"]]> => {
-      const text = await dispatcher.handle({ ...requestOf(TOOL[args.op], args as unknown as Record<string, unknown>, ms), provider: "beeper" }, stop, undefined, version);
+      const text = await dispatcher.handle({ ...requestOf(TOOL[args.op], args as unknown as Record<string, unknown>, ms), provider: "beeper" }, stop, limits, version);
       for (const secret of [BEEPER_TOKEN, "CANARY", "127.0.0.1", "failed for"]) expect(text).not.toContain(secret);
       const answer = JSON.parse(text) as { ok: boolean; result?: unknown; error?: { code: string; retryable: boolean } };
       if (!answer.ok) throw new Error(answer.error!.code);
@@ -482,9 +482,9 @@ describe("the Beeper writes", () => {
   });
 
   describe("createDraft", () => {
-    it("writes only the draft field of an empty chat, and gives the facts of the chat", async () => {
+    it("writes only the draft field of an empty chat, and gives a short receipt", async () => {
       const made = await mac().ask(draft());
-      expect(made).toMatchObject({ uri: SAM, network: "Telegram", hasDraft: true, draftFingerprint: draftFingerprint("See you at noon"), participantsHash: SAM_PEOPLE });
+      expect(made).toEqual({ chat: SAM, accountId: "telegram", hasDraft: true, draftFingerprint: draftFingerprint("See you at noon"), participantsHash: SAM_PEOPLE });
       expect(beeper.writes().map((c) => [c.method, c.path, c.body])).toEqual([["PATCH", "/v1/chats/!sam:local", { draft: { text: "See you at noon" } }]]);
       expect(beeper.sent).toEqual([]);
     });
@@ -527,6 +527,40 @@ describe("the Beeper writes", () => {
       chat().draft = null;
       beeper.storeDraft = () => "other";
       expect(await mac().ask(draft())).toMatchObject({ hasDraft: true, draftFingerprint: null });
+    });
+
+    /** Runs `change` right before Beeper answers the read that follows the write. */
+    const afterWrite = (change: () => void) => { beeper.before = (call) => { if (call.method === "GET" && call.path === "/v1/chats/!sam:local" && beeper.writes().length) change(); }; };
+
+    it("gives the newest facts of the chat after the write", async () => {
+      afterWrite(() => { chat().participants = people("Sam", "Kim"); });
+      const now = participantsHash([{ id: "@me", self: true }, { id: "@sam", self: false }, { id: "@kim", self: false }]);
+      expect(await mac().ask(draft())).toMatchObject({ hasDraft: true, draftFingerprint: draftFingerprint("See you at noon"), participantsHash: now });
+    });
+
+    it("gives an unknown result when Beeper has no draft after the write, and the approval stays used", async () => {
+      afterWrite(() => { chat().draft = null; });
+      const args = draft();
+      await expect(mac().ask(args)).rejects.toThrow("DRAFT_OUTCOME_UNKNOWN");
+      expect(ledger().entries).toMatchObject([{ open: true }]);
+      await expect(mac().ask(args)).rejects.toThrow("REPLAY_DETECTED");
+      expect(beeper.writes()).toHaveLength(1);
+    });
+
+    it("gives the facts from before the write, without a fingerprint, when the read after it fails", async () => {
+      afterWrite(() => { beeper.fault = 500; });
+      expect(await mac().ask(draft())).toEqual({ chat: SAM, accountId: "telegram", hasDraft: true, draftFingerprint: null, participantsHash: SAM_PEOPLE });
+      expect(ledger().entries).toMatchObject([{ open: false }]);
+    });
+
+    it("answers in a small message limit also for a chat with many people", async () => {
+      const limits = { maxMessageBytes: 4_096, maxAttachmentBytes: 900 };
+      chat().participants = people(...Array.from({ length: 49 }, (_, i) => `Person ${i} ${"x".repeat(100)}`));
+      // The facts of this chat are over the limit, so the test would see a list of people in the receipt.
+      await expect(mac(undefined, never, limits).ask({ op: "getChat", chat: SAM })).rejects.toThrow("PAYLOAD_TOO_LARGE");
+      const made = await mac(undefined, never, limits).ask(draft());
+      expect(made).toMatchObject({ chat: SAM, hasDraft: true, draftFingerprint: draftFingerprint("See you at noon"), participantsHash: expect.stringMatching(/^[0-9a-f]{64}$/) });
+      expect(beeper.writes()).toHaveLength(1);
     });
 
     it("tells apart a refusal of Beeper and an unknown result", async () => {
@@ -587,6 +621,13 @@ describe("the Beeper writes", () => {
       expect(beeper.writes()).toEqual([]);
     });
 
+    it("refuses a write whose answer could be over the message limit before it calls Beeper, and leaves the approval unused", async () => {
+      const args = each();
+      for (const write of args) await expect(mac(undefined, never, { maxMessageBytes: 300, maxAttachmentBytes: 1 }).ask(write), write.op).rejects.toThrow("PAYLOAD_TOO_LARGE");
+      expect(beeper.calls).toEqual([]);
+      expect(await mac(undefined, never, { maxMessageBytes: 4_096, maxAttachmentBytes: 1 }).ask(args[2]!)).toMatchObject({ sent: true });
+    });
+
     it("refuses each write on a connection with beeper/2", async () => {
       for (const args of each()) await expect(mac().ask(args, 10_000, 2)).rejects.toThrow("FORBIDDEN_OPERATION");
       expect(beeper.calls).toEqual([]);
@@ -621,14 +662,15 @@ describe("the Beeper writes", () => {
       await refused({ ...message(), authorization: draft().authorization } as never, "CONTENT_HASH_MISMATCH");
     });
 
-    it("refuses an approval after its end, with the clock tolerance, also when it ends during the checks", async () => {
-      await refused(message({}, { expiresAt: inMs(-6_000) }), "APPROVAL_EXPIRED");
+    it("refuses an approval from its end on, without a clock tolerance, also when it ends during the checks", async () => {
+      for (const ms of [-6_000, -1_000]) await refused(message({}, { expiresAt: inMs(ms) }), "APPROVAL_EXPIRED");
+      const end = Date.now() + 5_000;
+      await refused(message({}, { expiresAt: new Date(end).toISOString() }), "APPROVAL_EXPIRED", () => end);
       await refused(message({}, { expiresAt: "later" }), "INVALID_REQUEST");
-      expect(await mac().ask(message({}, { expiresAt: inMs(-1_000) }))).toMatchObject({ sent: true });
       let late = 0;
       beeper.before = (call) => { if (call.path === "/v1/chats/!sam:local") late = 8_000; };
-      await expect(mac(() => Date.now() + late).ask(message({}, { expiresAt: inMs(1_000) }))).rejects.toThrow("APPROVAL_EXPIRED");
-      expect(beeper.sent).toHaveLength(1);
+      await expect(mac(() => Date.now() + late).ask(message({}, { expiresAt: inMs(5_000) }))).rejects.toThrow("APPROVAL_EXPIRED");
+      expect(beeper.sent).toEqual([]);
     });
   });
 

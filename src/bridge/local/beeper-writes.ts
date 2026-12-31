@@ -8,7 +8,7 @@ import { randomBytes } from "node:crypto";
 import { dirname } from "node:path";
 import { z } from "zod";
 import type { BeeperWriteOperation } from "../beeper-contract.js";
-import { BRIDGE_LIMITS, BridgeError } from "../protocol.js";
+import { BridgeError } from "../protocol.js";
 import { sha256Hex } from "../sha256.js";
 import { readPrivate, writePrivate, type BridgeFiles } from "./device.js";
 
@@ -65,7 +65,7 @@ export class BeeperWrites {
     this.unused(args, entries);
     const kept = entries.filter((entry) => entry.open || entry.until > now || entry.at + KEEP_MS > now);
     if (kept.length >= MAX_WRITE_ENTRIES) throw new BridgeError("SOURCE_UNAVAILABLE");
-    this.save([...kept, { ids: idsOf(args), at: now, until: Date.parse(args.authorization.expiresAt) + BRIDGE_LIMITS.deadlineSkewMs, open: true }]);
+    this.save([...kept, { ids: idsOf(args), at: now, until: Date.parse(args.authorization.expiresAt), open: true }]);
   }
 
   /** The result is known, so the entry can go later. After an error here it stays for good, which is also safe. */

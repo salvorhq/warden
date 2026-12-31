@@ -13,7 +13,7 @@ import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes }
 import { existsSync } from "node:fs";
 import { sourceOf } from "../../beeper/text.js";
 import { beeperChatUri, parseBeeperChat } from "../../beeper/uri.js";
-import { BEEPER_LIMITS, BEEPER_WRITE_CAPABILITY, draftFingerprint, participantsHash, type BeeperChatDetails, type BeeperChatRef, type BeeperMessage, type BeeperReadOperation, type BeeperResult, type BeeperSent, type BeeperWriteOperation } from "../beeper-contract.js";
+import { BEEPER_LIMITS, BEEPER_WRITE_CAPABILITY, draftFingerprint, participantsHash, type BeeperChatDetails, type BeeperChatRef, type BeeperDraftReceipt, type BeeperMessage, type BeeperReadOperation, type BeeperResult, type BeeperSent, type BeeperWriteOperation } from "../beeper-contract.js";
 import { BRIDGE_LIMITS, BridgeError } from "../protocol.js";
 import { checkBeeperAuthorization, utf8Bytes } from "../validate.js";
 import { BeeperClient, BeeperError, type BeeperChat, type BeeperChatFacts, type BeeperText } from "./beeper-api.js";
@@ -206,7 +206,7 @@ function checkChat(args: BeeperWriteOperation, chat: BeeperChatFacts): void {
   if (args.op === "sendDraft" && fingerprintOf(chat) !== args.draftFingerprint) throw new BridgeError("DRAFT_CHANGED");
 }
 
-export async function writeBeeper(local: BeeperLocal, args: BeeperWriteOperation, run: BeeperWriteRun): Promise<BeeperChatDetails | BeeperSent> {
+export async function writeBeeper(local: BeeperLocal, args: BeeperWriteOperation, run: BeeperWriteRun): Promise<BeeperDraftReceipt | BeeperSent> {
   run.check();
   checkBeeperAuthorization(args, run.now());
   local.writes.check(args);
@@ -232,15 +232,22 @@ export async function writeBeeper(local: BeeperLocal, args: BeeperWriteOperation
       local.writes.close(args);
       throw new BridgeError(draft && error.status === 409 ? "DRAFT_EXISTS" : "WRITE_REFUSED");
     }
-    local.writes.close(args);
-    if (message !== null) return { sent: true, chat: args.chat, messageId: message };
-    // Beeper can keep the draft as rich text, so its fingerprint is the one of what Beeper keeps now. null: no send of this draft is possible.
-    let stored: string | null = null;
+    if (message !== null) {
+      local.writes.close(args);
+      return { sent: true, chat: args.chat, messageId: message };
+    }
+    let latest: BeeperChatFacts | null = null;
     try {
-      const { draft } = await ask((c) => c.facts(chat.id));
-      if (draft && !draft.attachments && sourceOf(draft.text, draftFingerprint(args.text)) !== null) stored = draftFingerprint(draft.text);
-    } catch { /* The draft is there. */ }
-    return { ...detailsOf(chat), hasDraft: true, draftFingerprint: stored };
+      const found = await ask((c) => c.facts(chat.id));
+      if (found.id === chat.id && found.account === chat.account) latest = found;
+    } catch { /* Beeper accepted the draft. Only the newest facts are missing. */ }
+    // Beeper accepted the draft and does not have it. So the result is not known, and the entry stays open.
+    if (latest && !latest.draft) throw new BridgeError("DRAFT_OUTCOME_UNKNOWN");
+    local.writes.close(args);
+    // Beeper can keep the draft as rich text, so its fingerprint is the one of what Beeper keeps now. null: no send of this draft is possible.
+    const draft = latest?.draft;
+    const stored = draft && !draft.attachments && sourceOf(draft.text, draftFingerprint(args.text)) !== null ? draftFingerprint(draft.text) : null;
+    return { chat: args.chat, accountId: chat.account, hasDraft: true, draftFingerprint: stored, participantsHash: detailsOf(latest ?? chat).participantsHash };
   });
 }
 

@@ -233,12 +233,12 @@ An earlier version of Warden does not know the `beeper` part and then blocks all
 
 Your Mac does not rely on the checks of Hosted Warden. Before each write, it checks these things itself:
 
-1. The request has an approval that is not expired. A send needs your own approval. A new draft can have a grant of your draft rules instead.
+1. The request has an approval that is not expired. The end time is strict: the approval ends at that exact time by the clock of your Mac, with no tolerance. A send needs your own approval. A new draft can have a grant of your draft rules instead.
 2. The approval has a SHA-256 hash of the exact write: the operation, the chat, the text, the participants and the draft. The Mac computes the hash again.
 3. Nobody used the approval or the request ID before.
 4. The local limits permit the chat, and the account still has the person that you chose.
 5. The chat is not merged and not a part of a merged chat, and you can write in it.
-6. For a draft: the chat has no draft. The bridge never overwrites one.
+6. For a draft: the chat has no draft right before the write. If there is one, the bridge writes nothing.
 7. For a send: Beeper gives the full list of participants, and they are the ones that you approved.
 8. For the send of a draft: the draft is still there and did not change.
 
@@ -247,7 +247,8 @@ Your Mac does not rely on the checks of Hosted Warden. Before each write, it che
 - One approval is one attempt. The bridge saves its use on the disk before it calls Beeper, so the approval does not work again after a restart.
 - The bridge never tries a send again. If the connection to Beeper stops during a send, the result is `SEND_OUTCOME_UNKNOWN`. Look at the chat in Beeper before you ask for a new send.
 - Hosted Warden gets the participants of a chat for your approval, and a fingerprint (SHA-256) of a draft. It does not get the text of a draft from Beeper.
-- Beeper has no call that checks a chat and sends in one step. The bridge cannot see a change in the last moment before the send.
+- Beeper has no call that checks a chat and writes or sends in one step. The bridge cannot see a change in the last moment before a write. So a draft that you start in that moment can be overwritten, and a send can miss an edit of the draft.
+- After it writes a draft, the bridge reads the chat again. If Beeper then shows no draft, the result is `DRAFT_OUTCOME_UNKNOWN`. Look at the chat in Beeper before you ask for a new draft.
 
 ### Remove Beeper
 

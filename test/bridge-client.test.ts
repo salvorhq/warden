@@ -4,9 +4,9 @@ import type WebSocket from "ws";
 import type { ClientOptions } from "ws";
 import { backoffMs, BridgeClient, MAX_REQUEST_IDS, retryAfterMs, socketOptions, socketUrl, type LinkState } from "../src/bridge/local/client.js";
 import { bridgeOrigin, type BridgeDevice } from "../src/bridge/local/device.js";
-import { BEEPER_CAPABILITY } from "../src/bridge/beeper-contract.js";
+import { BEEPER_CAPABILITY, BEEPER_WRITE_CAPABILITY, beeperWriteContentHash } from "../src/bridge/beeper-contract.js";
 import { BRIDGE_PROVIDERS_HEADER, NEGOTIATED_LIMITS, PING, PONG, type BridgeErrorCode, type ProviderCapability } from "../src/bridge/protocol.js";
-import { BRIDGE_PROVIDERS } from "../src/bridge/validate.js";
+import { BRIDGE_PROVIDERS, parseBeeperOperation } from "../src/bridge/validate.js";
 import { WHATSAPP_CAPABILITY } from "../src/bridge/whatsapp-contract.js";
 import { ARGS, DEVICE, DEVICE_ID, requestOf, TENANT, TOKEN } from "./helpers/bridge.js";
 
@@ -335,9 +335,9 @@ describe("a Beeper connection that changes between two checks of the owner's fil
   const [OLD, NEW] = ["a".repeat(32), "b".repeat(32)];
   const beeperRpc = () => ({ ...rpc(), provider: "beeper", tool: "beeper_list_chats", args: { op: "listAccounts" } });
   /** One client that is online with the connection OLD. The test changes the connection without a tick of the clock, so the poll does not see it. */
-  const online = (handle?: (id: string) => Promise<string>) => {
+  const online = (handle?: (id: string) => Promise<string>, capability: ProviderCapability = BEEPER_CAPABILITY) => {
     const mac: { connection: string | null } = { connection: OLD };
-    const t = setup({ handle, capabilities: () => [WHATSAPP_CAPABILITY, ...(mac.connection === null ? [] : [{ ...BEEPER_CAPABILITY, connection: mac.connection }])] });
+    const t = setup({ handle, capabilities: () => [WHATSAPP_CAPABILITY, ...(mac.connection === null ? [] : [{ ...capability, connection: mac.connection }])] });
     const open = () => { t.last().emit("upgrade", { headers: { [BRIDGE_PROVIDERS_HEADER]: BRIDGE_PROVIDERS } }); t.last().online(); };
     /** The Beeper connection in the hello of the last socket. */
     const announced = () => (JSON.parse(t.last().sent[0]!) as { capabilities: ProviderCapability[] }).capabilities.find((c) => c.provider === "beeper")?.connection;
@@ -378,10 +378,15 @@ describe("a Beeper connection that changes between two checks of the owner's fil
     t.stop.abort();
   });
 
-  it.each([["sendMessage", true], ["getChat", false]])("after a change of the connection during %s with a write tool, the answer goes out: %s", async (op, goes) => {
+  const chat = "beeper:chat:telegram:%21sam%3Alocal";
+  const send = { op: "sendMessage", chat, text: "Lunch?", participantsHash: "a".repeat(64) } as const;
+  const SEND = { ...send, requestId: "req-1", authorization: { kind: "owner_approved", approvalId: "apr-1", contentHash: beeperWriteContentHash(send), expiresAt: "2099-01-01T00:00:00.000Z" } };
+
+  it.each<[string, boolean, Record<string, unknown>]>([["sendMessage", true, SEND], ["getChat", false, { op: "getChat", chat }]])("after a change of the connection during %s with a write tool, the answer goes out: %s", async (_op, goes, args) => {
+    expect(parseBeeperOperation("beeper_send_message", args).args).toEqual(args);
     let release!: () => void;
-    const t = online((id) => new Promise((resolve) => { release = () => resolve(`answer ${id}`); }));
-    const request = { ...beeperRpc(), tool: "beeper_send_message", args: { op } };
+    const t = online((id) => new Promise((resolve) => { release = () => resolve(`answer ${id}`); }), BEEPER_WRITE_CAPABILITY);
+    const request = { ...beeperRpc(), tool: "beeper_send_message", args };
     t.last().message(request);
     t.mac.connection = NEW;
     release();

@@ -445,6 +445,98 @@ describe("Superlist list names when the cleanup of a finished request fails", ()
   });
 });
 
+describe("Superlist list names and the stored JSON of the host", () => {
+  const read = { tool: "superlist_get_list", list_uuid: ACME } as const;
+  const START = Date.parse("2026-12-15T12:00:00Z");
+  let clock = START;
+  beforeEach(() => { clock = START; });
+  const make = () => setup({ now: () => new Date(clock) });
+  type Setup = ReturnType<typeof make>;
+  const ENDS = ["delivery", "deny", "withdraw", "expiry", "disconnect"] as const;
+  type End = (typeof ENDS)[number];
+  const operation = (h: Setup, id: string) => (h.db.prepare("SELECT operation FROM pending_requests WHERE id = ?").get(id) as { operation: string }).operation;
+  const open = async (h: Setup, end: End) => {
+    const id = await h.ask(read);
+    if (end === "delivery" || end === "withdraw") h.app.owner.decide(id, "allow_once");
+    return id;
+  };
+  const finish = async (h: Setup, id: string, end: End) => {
+    if (end === "delivery") return h.resume(id);
+    if (end === "deny") h.app.owner.decide(id, "deny");
+    else if (end === "withdraw") h.app.owner.withdraw(id);
+    else if (end === "disconnect") h.app.pending.closeAll("superlist:", "superlist");
+    else { clock += 1000 * 3_600_000; h.app.pending.sweep(); }
+    return null;
+  };
+  const STATE = { delivery: "delivered", deny: "denied", withdraw: "denied", expiry: "expired", disconnect: "denied" } as const;
+  const expectGone = (h: Setup, id: string, end: End) => {
+    const row = h.app.pending.peek(id)!;
+    expect(row).toMatchObject({ purpose: "", task_id: null, items: [{ state: STATE[end] }] });
+    expect(row.payload!.temporary).toBeUndefined();
+    const kept = JSON.stringify(dumpAll(h.db));
+    expect(kept).not.toContain("Acme launch");
+    expect(kept).not.toContain(PURPOSE);
+  };
+
+  describe.each([
+    ["before the fields of Warden", (stored: Record<string, unknown>) => ({ host: "h1", ...stored })],
+    ["between them, in the opposite order", (stored: Record<string, unknown>) => Object.fromEntries([...Object.entries(stored), ["host", "h1"]].reverse())],
+  ])("a host field %s", (_label, change) => {
+    it.each(ENDS)("%s removes the name and the purpose", async (end) => {
+      const h = make();
+      const id = await open(h, end);
+      h.db.prepare("UPDATE pending_requests SET operation = ? WHERE id = ?").run(JSON.stringify(change(JSON.parse(operation(h, id)) as Record<string, unknown>)), id);
+      expect(h.app.owner.show(id).question).toContain("Acme launch");
+      const result = await finish(h, id, end);
+      if (end === "delivery") expect(result!.superlist?.list?.title).toBe("Acme launch");
+      expectGone(h, id, end);
+      expect(JSON.parse(operation(h, id))).toMatchObject({ host: "h1" });
+    });
+  });
+
+  it("a sweep and a disconnect find a closed request that an earlier version left with its content", async () => {
+    for (const clear of [(h: Setup) => h.app.pending.sweep(), (h: Setup) => { h.app.pending.closeAll("superlist:", "superlist"); }]) {
+      const h = make();
+      const id = await h.ask(read);
+      h.db.prepare("UPDATE pending_requests SET operation = ? WHERE id = ?").run(JSON.stringify({ host: "h1", ...JSON.parse(operation(h, id)) as object }), id);
+      h.db.prepare("UPDATE pending_items SET state = 'denied' WHERE request_id = ?").run(id);
+      clear(h);
+      expectGone(h, id, "deny");
+    }
+  });
+
+  it.each(ENDS)("%s rolls back when the database ignores the cleanup without an error", async (end) => {
+    const h = make();
+    const id = await open(h, end);
+    const before = h.state(id);
+    const entries = h.audit().length;
+    h.db.exec("CREATE TRIGGER cleanup_ignored BEFORE UPDATE OF operation ON pending_requests BEGIN SELECT RAISE(IGNORE); END");
+    if (end === "delivery") {
+      expect(await finish(h, id, end)).toMatchObject({ status: "upstream_error", superlist: null });
+      expect(h.audit().at(-1)).toMatchObject({ request_id: id, status: "upstream_error", items: [] });
+    } else {
+      await expect(finish(h, id, end)).rejects.toThrow("could not remove the content");
+      expect(h.audit()).toHaveLength(entries);
+    }
+    expect(h.app.pending.peek(id)!.items[0]!.state).toBe(before);
+    expect(JSON.stringify(h.audit())).not.toContain("Acme launch");
+    expect(JSON.stringify(h.audit())).not.toContain(PURPOSE);
+    h.db.exec("DROP TRIGGER cleanup_ignored");
+    await finish(h, id, end);
+    expectGone(h, id, end);
+  });
+
+  it("one request that cannot be cleared does not keep the content of the others", async () => {
+    const h = make();
+    const [stuck, other] = [await h.ask(read), await h.ask({ tool: "superlist_get_list", list_uuid: HOME })];
+    h.db.exec(`CREATE TRIGGER cleanup_ignored BEFORE UPDATE OF operation ON pending_requests WHEN OLD.id = '${stuck}' BEGIN SELECT RAISE(IGNORE); END`);
+    clock += 1000 * 3_600_000;
+    expect(() => h.app.pending.sweep()).toThrow("could not remove the content");
+    expect(h.app.pending.peek(stuck)!.items[0]!.state).toBe("pending");
+    expect(h.app.pending.peek(other)).toMatchObject({ purpose: "", items: [{ state: "expired" }] });
+  });
+});
+
 describe("Superlist list names in the approval queue", () => {
   const view = async (name: string, purpose = PURPOSE) => {
     const h = setup();
@@ -468,6 +560,18 @@ describe("Superlist list names in the approval queue", () => {
     expect(html).toContain(PURPOSE);
     // The details page has the whole name and the whole ID.
     expect(approvalPage(request, "csrf", 0, null, "newest", [], true).html.replace(/<[^>]*>/g, "")).toContain(`“${name}” (${ACME})`);
+  });
+
+  it.each([["an emoji", "\u{1f680}"], ["a joined emoji", "\u{1f469}\u200d\u{1f4bb}"], ["a flag", "\u{1f1e7}\u{1f1ea}"], ["a letter with an accent", "e\u0301"]])("a cut never splits %s", async (_label, character) => {
+    // Warden replaces the joiner in a name, so the first half of a joined emoji is a whole emoji.
+    const inRow = await view(`${"a".repeat(78)}${character} and more text`);
+    const html = row(inRow);
+    expect(html).toContain(`“${"a".repeat(78)}…”`);
+    expect(html).toContain('data-choice="once"');
+    expect(html).toContain(`<bdi class="list-id">${ACME}</bdi>`);
+    const stored = await view(`${"a".repeat(498)}${character} and more text`);
+    expect(stored.question).toContain(`“${"a".repeat(498)}…” (${ACME})`);
+    for (const text of [html, stored.question!]) { expect(text.isWellFormed()).toBe(true); expect(text).not.toContain("\ufffd"); }
   });
 
   it("a purpose that the row cannot show whole still needs Details", async () => {

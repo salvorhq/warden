@@ -67,7 +67,7 @@ export interface PayloadCodec<Op> {
   finished?(payload: Op): unknown;
   /**
    * Only with `finished`, for a connector of reads. true: the delivery and the removal of the content are one step. When the
-   * removal fails, the whole delivery rolls back, no data leaves, and the request stays open. Absent: the next sweep removes the content.
+   * removal fails, or the content is still there after it, the whole delivery rolls back, no data leaves, and the request stays open. Absent: the next sweep removes the content.
    */
   readonly clearsWithDelivery?: true;
   /** Reads a payload that this connector wrote in the envelope. Returns null when it cannot read that version: the request then fails closed. */
@@ -82,6 +82,8 @@ export interface PayloadCodec<Op> {
 export interface OwnerView<Op> {
   /**
    * What the owner list and `warden approval show` print. It must not hold private content that the prompt did not show.
+   * One exception: the name of the list that a hosted Superlist read asks for. The prompt goes through the agent, so it has only the
+   * ID. The owner view shows the name with the full ID while the request is open. The name goes when the request closes (`finished`).
    * `writeState`: the state of the provider call of this request. undefined: there is none.
    */
   summary(request: PendingRequest, op: Op, writeState?: () => WriteState | undefined): OwnerSummary;

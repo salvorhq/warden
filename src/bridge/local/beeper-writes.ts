@@ -59,13 +59,19 @@ export class BeeperWrites {
   }
   check(args: BeeperWriteOperation): void { this.unused(args, this.read()); }
 
-  /** Marks the IDs of this write as used, right before the write. It has no wait inside, so of two equal writes one gets it. */
-  claim(args: BeeperWriteOperation, now: number): void {
+  /**
+   * Marks the IDs of this write as used, right before the write. It has no wait inside, so of two equal writes one gets it. It reads
+   * the clock after the file, so an approval that ended by then stays unused. The save takes time too: the caller checks the end again.
+   */
+  claim(args: BeeperWriteOperation, clock: () => number): void {
     const entries = this.read();
     this.unused(args, entries);
+    const now = clock();
+    const until = Date.parse(args.authorization.expiresAt);
+    if (!(until > now)) throw new BridgeError("APPROVAL_EXPIRED");
     const kept = entries.filter((entry) => entry.open || entry.until > now || entry.at + KEEP_MS > now);
     if (kept.length >= MAX_WRITE_ENTRIES) throw new BridgeError("SOURCE_UNAVAILABLE");
-    this.save([...kept, { ids: idsOf(args), at: now, until: Date.parse(args.authorization.expiresAt), open: true }]);
+    this.save([...kept, { ids: idsOf(args), at: now, until, open: true }]);
   }
 
   /** The result is known, so the entry can go later. After an error here it stays for good, which is also safe. */

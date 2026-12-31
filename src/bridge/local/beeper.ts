@@ -214,10 +214,15 @@ export async function writeBeeper(local: BeeperLocal, args: BeeperWriteOperation
     const { client, unchanged, ask, openChat } = session(local, run);
     // It checks the person in the account before the chat and again after it, as the last question to Beeper before the write.
     const chat = await openChat(args.chat, (c, id) => c.facts(id), async (found) => { checkChat(args, found); return found; });
-    // Nothing waits from here to the call. The time of the approval can end while Beeper answers.
-    checkBeeperAuthorization(args, run.now());
+    // Nothing waits from here to the call. The approval can end while Beeper answers, and also while the files are read and saved.
     unchanged();
-    local.writes.claim(args, run.now());
+    checkBeeperAuthorization(args, run.now());
+    local.writes.claim(args, run.now);
+    try { checkBeeperAuthorization(args, run.now()); } catch (error) {
+      // Beeper got no call, so the result is known. The approval stays used.
+      local.writes.close(args);
+      throw error;
+    }
     run.began();
     let message: string | null = null;
     try {

@@ -342,7 +342,7 @@ All files are in the `bridge` folder of your Warden folder. Only your user can r
 | `device.json` | The server address, the device ID, the label, the token and `pairId`. `pairId` is a random name that each new pair gets. It is not a secret. A pair from an earlier version of Warden has no `pairId`, and Warden then uses the device ID in its place. |
 | `policy.json` | Your limits of the chats, if you made them, and the chosen Beeper accounts |
 | `beeper.enc`, `beeper-key` | The address and the token of Beeper, encrypted, and the key |
-| `beeper-writes.json` | The used approvals and request IDs of Beeper drafts and sends, as hashes with times. It has no text and no chat. The bridge removes an entry 30 days after the write, but it always keeps one without a known result. If the file is damaged, the bridge writes nothing to Beeper. Do not delete it: an old approval could then work again until it expires. |
+| `beeper-writes.json` | The used approvals and request IDs of Beeper drafts and sends, as hashes with times. It has no text and no chat. The bridge keeps an entry with a known result for at least 30 days, and at least until its approval expires. After that, a later write removes the entry. The bridge always keeps an entry without a known result. If the file is damaged, the bridge writes nothing to Beeper. Do not delete it: an old approval could then work again until it expires. |
 | `paused` | The pause, while it is on |
 | `disconnecting` | The pause of `warden bridge disconnect`. It stays after a disconnect that did not complete, until `warden bridge resume` |
 | `pause-generation` | A random value that each pause changes. It shows the bridge a pause that is over. |

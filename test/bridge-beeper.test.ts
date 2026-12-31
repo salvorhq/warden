@@ -9,7 +9,7 @@ import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BEEPER_CAPABILITY, BEEPER_WRITE_CAPABILITY, beeperWriteContentHash, draftFingerprint, participantsHash, type BeeperChatDetails, type BeeperOperation, type BeeperResults, type BeeperTool, type BeeperWriteOperation, type BeeperWritePayload } from "../src/bridge/beeper-contract.js";
 import { BeeperClient } from "../src/bridge/local/beeper-api.js";
-import { MAX_WRITE_ENTRIES } from "../src/bridge/local/beeper-writes.js";
+import { BeeperWrites, MAX_WRITE_ENTRIES } from "../src/bridge/local/beeper-writes.js";
 import { localBeeper, loopbackOrigin } from "../src/bridge/local/beeper.js";
 import { loadBeeperConnection } from "../src/bridge/local/beeper-credentials.js";
 import { runDaemon } from "../src/bridge/local/daemon.js";
@@ -441,8 +441,8 @@ const message = (change: object = {}, auth?: object) => approved({ op: "sendMess
 
 describe("the Beeper writes", () => {
   /** A new dispatcher has only what is on the disk, as after a restart of the bridge. */
-  const mac = (now?: () => number, stop: AbortSignal = never, limits?: Parameters<Dispatcher["handle"]>[2]) => {
-    const dispatcher = new Dispatcher({ whatsapp: fakeWhatsApp().local, beeper: localBeeper(files), access: localAccess(files), now });
+  const mac = (now?: () => number, stop: AbortSignal = never, limits?: Parameters<Dispatcher["handle"]>[2], local = localBeeper(files)) => {
+    const dispatcher = new Dispatcher({ whatsapp: fakeWhatsApp().local, beeper: local, access: localAccess(files), now });
     const ask = async <A extends BeeperOperation>(args: A, ms = 10_000, version = 3): Promise<BeeperResults[A["op"]]> => {
       const text = await dispatcher.handle({ ...requestOf(TOOL[args.op], args as unknown as Record<string, unknown>, ms), provider: "beeper" }, stop, limits, version);
       for (const secret of [BEEPER_TOKEN, "CANARY", "127.0.0.1", "failed for"]) expect(text).not.toContain(secret);
@@ -671,6 +671,35 @@ describe("the Beeper writes", () => {
       beeper.before = (call) => { if (call.path === "/v1/chats/!sam:local") late = 8_000; };
       await expect(mac(() => Date.now() + late).ask(message({}, { expiresAt: inMs(5_000) }))).rejects.toThrow("APPROVAL_EXPIRED");
       expect(beeper.sent).toEqual([]);
+    });
+
+    describe.each([["createDraft", draft], ["sendDraft", sendDraft], ["sendMessage", message]] as const)("%s at the exact end of its approval", (op, make) => {
+      let end: number;
+      const args = () => make({}, { expiresAt: new Date(end).toISOString() }) as BeeperWriteOperation;
+      beforeEach(() => { end = Date.now(); if (op === "sendDraft") chat().draft = { text: "See you at noon" }; });
+
+      it("leaves the approval unused when it ends after the checks and before the claim", async () => {
+        let now = end - 1;
+        class SlowBeforeClaim extends BeeperWrites {
+          override claim(...given: Parameters<BeeperWrites["claim"]>): void { now = end; super.claim(...given); }
+        }
+        const write = args();
+        await expect(mac(() => now, never, undefined, { ...localBeeper(files), writes: new SlowBeforeClaim(files) }).ask(write)).rejects.toThrow("APPROVAL_EXPIRED");
+        expect(beeper.writes()).toEqual([]);
+        expect(existsSync(files.beeperWrites)).toBe(false);
+        // Nothing used it: with a clock before the end, the same approval works.
+        await mac(() => end - 1).ask(write);
+        expect(beeper.writes()).toHaveLength(1);
+      });
+
+      it("closes the used approval without a call to Beeper when it ends while the claim goes to the disk", async () => {
+        const write = args();
+        await expect(mac(() => existsSync(files.beeperWrites) ? end : end - 1).ask(write)).rejects.toThrow("APPROVAL_EXPIRED");
+        expect(beeper.writes()).toEqual([]);
+        expect(ledger().entries).toMatchObject([{ at: end - 1, until: end, open: false }]);
+        await expect(mac(() => end - 1).ask(write)).rejects.toThrow("REPLAY_DETECTED");
+        expect(beeper.writes()).toEqual([]);
+      });
     });
   });
 

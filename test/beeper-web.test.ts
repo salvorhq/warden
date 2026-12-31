@@ -135,7 +135,7 @@ describe("the Integrations page", () => {
     expect(await w.post("/beeper/accounts", [connection, ["account", "telegram"], ["account", "signal"]])).toMatchObject({ status: 303, location: "/connections?ok=beeper-accounts" });
     const page = await w.get("/connections?ok=beeper-accounts");
     expect(page).toContain("The Beeper accounts are saved.");
-    expect(row(page)).toContain('<h3>Beeper</h3><p><span class="count">2 accounts</span></p>');
+    expect(row(page)).toContain('<h3><button type="button" class="svc-open" data-row-open="beeper-details" aria-haspopup="dialog" aria-label="Beeper details">Beeper</button></h3><p><span class="count">2 accounts</span></p>');
     expect(row(page)).toContain('href="/connections?beeper=accounts">Accounts</a>');
     expect(row(page)).toContain(">Healthy<");
     expect(w.app.beeper!.status().accounts.map((a) => a.id)).toEqual(["telegram", "signal"]);
@@ -147,7 +147,7 @@ describe("the Integrations page", () => {
   it("shows no count for one account, and names it in Details", async () => {
     const w = await web({ select: ["telegram"] });
     const page = await w.get("/connections");
-    expect(row(page)).toContain("</h3></div>");
+    expect(row(page)).toMatch(/<h3><button[^>]* class="svc-open"[^>]*>Beeper<\/button><\/h3><\/div>/);
     expect(dialogOf(page, "beeper-details")).toContain("<dt>Accounts</dt><dd>Telegram (Alex Example)</dd>");
   });
 

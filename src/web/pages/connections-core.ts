@@ -207,6 +207,10 @@ function serviceRow(s: ServiceRow, c: TableContext): Raw {
   const panel = googleService(s) ? "google-details" : `${s.id}-details`;
   const macOnly = rank(s, c) === 2;
   const name = CONNECTOR_NAME[s.id];
+  const hasDetails = !macOnly && !idle(s);
+  const title = hasDetails
+    ? html`<button type="button" class="svc-open" data-row-open="${panel}" aria-haspopup="dialog" aria-label="${needsRepair(s) ? `Repair ${name}` : `${name} details`}">${name}</button>`
+    : name;
   const count = s.count ? html`<span class="count">${s.count}</span>` : "";
   const meta = macOnly ? "Self-hosted macOS only" : count;
   const access = idle(s) || macOnly ? "" : s.state === "error" ? "Check access" : s.write
@@ -224,7 +228,7 @@ ${rulesLink(s.id)}
 ${canDisconnect ? html`<a class="danger" data-open="${disconnectId}" aria-haspopup="dialog" href="#${disconnectId}">Disconnect</a>` : ""}
 </div></details>`;
   return html`<tr class="svc${macOnly ? " unavailable" : ""}" id="${s.id}"${macOnly ? html` aria-disabled="true"` : ""}>
-<td><div class="svc-name">${icon(s.iconFile, c.assets)}<div><h3>${name}</h3>${meta ? html`<p>${meta}</p>` : ""}</div></div></td>
+<td><div class="svc-name">${icon(s.iconFile, c.assets)}<div><h3>${title}</h3>${meta ? html`<p>${meta}</p>` : ""}</div></div></td>
 <td>${macOnly ? "" : googleService(s) ? "Google" : s.id === "whatsapp" ? c.hosted ? "Local bridge" : "Desktop" : s.id === "beeper" ? "Local API" : name}</td>
 <td><div class="access">${access}</div></td>
 <td>${macOnly || idle(s) || bridged(s, c) ? "" : s.checked ?? "Unknown"}</td>

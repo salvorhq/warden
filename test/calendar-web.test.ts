@@ -190,7 +190,7 @@ describe("connections page", () => {
     const view = { whatsapp: { ok: false as const, cause: "not_configured" as const, detail: "x" }, accounts: app.emailAccounts.list(),
       calendar: calendarAccess(app.emailAccounts, app.googleTokens), drive: [], notion, agents: [] };
     const page = connectionsPage(view, Date.now()).html;
-    expect(page).toContain("<h3>Google Calendar</h3>");
+    expect(page).toContain('<h3><button type="button" class="svc-open" data-row-open="google-details" aria-haspopup="dialog" aria-label="Google Calendar details">Google Calendar</button></h3>');
     expect(page).toMatch(/id="google-calendar">[\s\S]*?<span class="count">2 accounts<\/span>[\s\S]*?<span class="pill allow">Healthy<\/span>/);
     expect(page).toContain('<li>Calendar <span class="note">read only</span></li>');
     expect(page).not.toContain("Partly on");

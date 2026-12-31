@@ -441,6 +441,27 @@ for (const opener of document.querySelectorAll("[data-open]")) {
   });
   modals.add(modal);
 }
+for (const row of document.querySelectorAll("tr.svc")) {
+  const trigger = row.querySelector("button.svc-open[data-row-open]");
+  if (!trigger) continue;
+  const modal = document.getElementById(trigger.dataset.rowOpen);
+  if (typeof modal?.showModal !== "function") continue;
+  modals.add(modal);
+  const open = () => {
+    if (!modal.open) modal.showModal();
+  };
+  trigger.addEventListener("click", (e) => {
+    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || (e.button != null && e.button !== 0)) return;
+    open();
+  });
+  row.addEventListener("click", (e) => {
+    if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || (e.button != null && e.button !== 0)) return;
+    if (e.target?.closest?.("a, button, details, summary, input, select, textarea, label, .info-panel, .info-wrap, .svc-menu")) return;
+    const selection = window.getSelection?.();
+    if (selection && !selection.isCollapsed && selection.toString().trim()) return;
+    open();
+  });
+}
 for (const modal of modals) {
   for (const close of modal.querySelectorAll("[data-dismiss]")) {
     close.addEventListener("click", () => modal.close());

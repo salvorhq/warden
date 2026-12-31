@@ -16,7 +16,7 @@ import { DrivePolicy } from "./drive/policy.js";
 import { GMAIL_WRITE_TOOLS, gmailAccess } from "./gmail/accounts.js";
 import { GmailWriteApi } from "./gmail/api.js";
 import { GmailFlow } from "./gmail/flow.js";
-import { currentOrigins, draftOrigins, isForward, messageOrigins, ownDraftHash, savedDraftHash } from "./gmail/origins.js";
+import { createdAlone, currentOrigins, draftOrigins, isForward, messageOrigins, ownDraftHash, recordedOriginals, savedDraftHash } from "./gmail/origins.js";
 import { GmailWritePolicy } from "./gmail/policy.js";
 import { FeedbackStore } from "./feedback.js";
 import { GMAIL_READONLY, grantedScopes } from "./google/oauth.js";
@@ -449,10 +449,16 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   const gmailScope = (id: string) => { try { return grantedScopes(tokens.load(id)?.scope ?? "").includes(GMAIL_READONLY); } catch { return false; } };
   const emailSource = new EmailSource({ accounts: emailAccounts, adapterFor, attachmentAdapterFor, ensureReady: emailEnsureReady,
     ownerAliases: () => config.email.owner_aliases, config: config.email,
-    ...(profile.hosted ? { gmailScope, tokenFailure: (error: unknown) => tokenFailureOf(tokens, error) } : {}) });
+    ...(profile.hosted ? { gmailScope, tokenFailure: (error: unknown) => tokenFailureOf(tokens, error), mcpOnly: true,
+      // The database of this context only, so a tenant never reads the audit log of another one.
+      createdAlone: (account: EmailAccountRow, draftId: string, threadId: string) => createdAlone(db, account, draftId, threadId),
+      recordedOriginals: (account: EmailAccountRow, draftId: string, threadId: string) => recordedOriginals(db, account.id, draftId, threadId) } : {}) });
   const emailPolicy = new EmailPolicy(rules, labels, config.thresholds.purpose_fit_min);
   // Hosted: requests and handles bind the connection ID of the token port (GoogleTokenInfo.generation, review round 1, M5).
   const connection = (id: string) => connectionOf(tokens, id);
+  const gmailWrites = ports.gmailWriteFetch;
+  const gmailWriteApi = !gmailWrites ? null : (a: EmailAccountRow) => new GmailWriteApi({ base: config.email.google.gmail_api, fetchImpl: gmailWrites,
+    bearer: () => tokens.fresh(a.id), refresh: () => tokens.invalidate(a.id) });
   const emailMessages = new EmailFlow({ source: emailSource, policy: emailPolicy, config, now, lifecycle, attachments: attachmentStore, hosted: profile.hosted,
     ...(profile.hosted ? { connection } : {}) });
   const extract = ports.attachmentText.slots;
@@ -523,14 +529,12 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
     apiFor: options.driveApiFor ?? ((a) => new GoogleDriveApi({ base: config.email.google.drive_api, upload: config.email.google.drive_upload, account: a.id,
       fetchImpl: googleFetch, bearer: googleBearer(a.id), refresh: () => tokens.invalidate(a.id) })) });
   // Without the port, this context registers no Gmail connector, so it has no Gmail write path at all.
-  const { gmailWriteFetch } = ports;
-  const gmail = !gmailWriteFetch ? null : new GmailFlow({ accounts: emailAccounts, tokens, now, lifecycle, ownerAliases: () => config.email.owner_aliases,
+  const gmail = !gmailWriteApi ? null : new GmailFlow({ accounts: emailAccounts, tokens, now, lifecycle, ownerAliases: () => config.email.owner_aliases,
     savedDraftHash: (accountId, draftId) => savedDraftHash(db, accountId, draftId), ownDraftHash: (agent, accountId, draftId) => ownDraftHash(db, agent, accountId, draftId),
     originsOf: (draftId) => draftOrigins(db, draftId), isForward: (accountId, draftId) => isForward(db, accountId, draftId),
     originsOfMessage: (messageId, threadId) => messageOrigins(db, messageId, threadId), originsNow: (query) => currentOrigins(db, query),
     policy: new GmailWritePolicy(rules, labels, emailPolicy, config.thresholds.purpose_fit_min),
-    apiFor: (a) => new GmailWriteApi({ base: config.email.google.gmail_api, fetchImpl: gmailWriteFetch,
-      bearer: () => tokens.fresh(a.id), refresh: () => tokens.invalidate(a.id) }) });
+    apiFor: gmailWriteApi });
   // Beeper runs next to a self-hosted Warden. A hosted context never opens it, whatever the caller passes.
   const beeper = profile.hosted ? undefined : ports.beeper?.open({ lifecycle, rules, executions, audit, pending, purposeFitMin: config.thresholds.purpose_fit_min, watch });
   // A fixture source without a test folder is always on, as before this fix.

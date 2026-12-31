@@ -7,7 +7,7 @@ import type { GmailResponse } from "../src/gmail/flow.js";
 import { ElicitationApprover } from "../src/approvals/elicitation.js";
 import { FakeApprover, testConfig } from "./helpers.js";
 import { mail } from "./helpers/fake-gmail-write.js";
-import { CALLS, OPTIONAL, P, savedByWarden, setup, type Setup, TOOLS } from "./helpers/gmail-setup.js";
+import { askDrafts, CALLS, OPTIONAL, P, savedByWarden, setup, type Setup, TOOLS } from "./helpers/gmail-setup.js";
 
 const LATE = "late@bad.example";
 const SEND_DIRECT = "The owner can send this draft directly from Gmail.";
@@ -297,6 +297,7 @@ describe("check_request shows the form again only for a change that can still ru
   it("each of the seven tools checks the rules again", async () => {
     for (const tool of TOOLS) {
       const s = setup();
+      if (tool === "gmail_create_draft") askDrafts(s);
       const r = await CALLS[tool](s);
       const { forms, call } = await connect(s);
       expect((await call("check_request", { request_id: r.pending!.request_id })).pending, tool).not.toBeNull();

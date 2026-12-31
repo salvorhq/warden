@@ -3,7 +3,7 @@ import { ChatApprover } from "../src/approvals/chat.js";
 import { type RuleOperation } from "../src/messages/types.js";
 import { FakeApprover } from "./helpers.js";
 import { mail } from "./helpers/fake-gmail-write.js";
-import { P, CALLS, EVERY_OPERATION, FLOOR, OPTIONAL, OWNER_ONLY, savedByWarden, setup, type Setup, TOOLS } from "./helpers/gmail-setup.js";
+import { askDrafts, P, CALLS, EVERY_OPERATION, FLOOR, OPTIONAL, OWNER_ONLY, savedByWarden, setup, type Setup, TOOLS } from "./helpers/gmail-setup.js";
 
 describe("rules", () => {
   const SCOPES = ["email:work:*", "email:*", "email://addr/kim@partner.example", "email://domain/partner.example", "label:partners"];
@@ -32,6 +32,8 @@ describe("rules", () => {
 
   it.each(OPTIONAL)("%s: only the exact operation on the exact account allows", async (tool, op) => {
     const wide = setup();
+    // A new draft needs no rule. Here an Ask covers it, and no wide allow takes that away.
+    if (tool === "gmail_create_draft") askDrafts(wide);
     wide.app.labels.add("email://domain/partner.example", "partners");
     for (const other of EVERY_OPERATION.filter((o) => o !== op)) allowEverywhere(wide, other);
     for (const scope of SCOPES.slice(1)) for (const who of ["claude-code", "*"]) wide.rule(scope, "allow", op, who);
@@ -40,6 +42,8 @@ describe("rules", () => {
 
     for (const who of ["claude-code", "*"]) {
       const exact = setup();
+      // The Ask on all email needs the exact allow to pass. An Ask on a person or on an address of the owner stays (gmail-new-draft.test.ts).
+      if (tool === "gmail_create_draft") exact.rule("email:*", "ask", "create", "*");
       // A rule covers only a draft that the same agent created.
       if (tool === "gmail_update_draft") await savedByWarden(exact);
       exact.rule("email:work:*", "allow", op, who);
@@ -313,6 +317,7 @@ describe("only the owner approves", () => {
   it.each(TOOLS)("%s: approve_request is refused, and the request stays open for the owner", async (tool) => {
     for (const chat of [true, false]) {
       const s = setup({ chat, approvalMode: "client" });
+      if (tool === "gmail_create_draft") askDrafts(s);
       const r = await CALLS[tool](s, new ChatApprover());
       expect(r.pending!.message).not.toContain("approve_request");
       const id = r.pending!.request_id;

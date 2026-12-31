@@ -24,6 +24,8 @@ export interface MessageMeta {
   origin?: OriginHeaders;
   /** A draft of the MCP path: the ID of its message. Google does not list this field for a metadata view, so it can be absent. */
   draftMessageId?: string;
+  /** Only from the check of a draft in Warden Cloud: the metadata of Google lists a file. So a RAW of this draft is not the whole draft. */
+  listsFiles?: true;
 }
 /** Gmail always labels a draft. A message without labels can be one: the label can be missing in the answer. */
 export const mayBeDraft = (m: Pick<MessageMeta, "labelIds">): boolean => !m.labelIds.length || m.labelIds.includes("DRAFT");
@@ -49,6 +51,8 @@ export interface MessageBody {
    * round 4, finding 4). In memory only. It never reaches the agent or storage.
    */
   files?: SnapshotPart[];
+  /** Only from DraftOriginSource.content: the metadata of the draft in the same answer. It never reaches the agent. */
+  draft?: MessageMeta;
 }
 
 /**
@@ -72,12 +76,13 @@ export interface GmailAdapter {
   readonly path: "mcp" | "api";
   /** false: labelIds can miss SPAM, so the source tags spam with spamThreadIds(). */
   readonly marksSpam: boolean;
-  search(q: string, opts: { pageToken?: string; pageSize: number }): Promise<{ threads: ThreadMeta[]; next: string | null }>;
+  /** `draftQuery`: another query for the list of drafts. Only the MCP path has a separate list. Absent: `q`. */
+  search(q: string, opts: { pageToken?: string; pageSize: number; draftQuery?: string }): Promise<{ threads: ThreadMeta[]; next: string | null }>;
   threadOf(messageId: string): Promise<string | null>;
   thread(id: string): Promise<ThreadMeta | null>;
   body(messageId: string): Promise<MessageBody | null>;
   spamThreadIds?(q: string, maxPages: number): Promise<Set<string>>;
-  /** The Gmail API path: the lookups for the original email of a draft. */
+  /** The lookups for the original email of a draft. The ones of the MCP path are for Warden Cloud only (EmailSource.origins). */
   origins?(): DraftOriginSource;
   /** only the Gmail API reads attachment bytes. null: the message or file is gone. */
   attachment?(messageId: string, ref: AttachmentRef, maxBytes: number): Promise<AttachmentBytes | null>;

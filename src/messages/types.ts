@@ -61,7 +61,14 @@ export interface EmailOperation {
   output: "messages" | "clarify";
   /** Hosted only: HOSTED_OPERATION_FORMAT. Self-hosted operations have no such field, as before. */
   format?: typeof HOSTED_OPERATION_FORMAT;
+  /** Warden Cloud only: the request warns the owner about these drafts, and its approval covers them. Absent: the approval releases no unverified draft. */
+  drafts?: UnverifiedDraft[];
 }
+/**
+ * A draft that can be a reply or a forward, and Warden cannot verify it (DraftCheck.unverified). `draft`: its message ID in Warden.
+ * `proof`: a salted hash of the draft at the time of the question, so a changed draft needs a new approval. It has no content of the draft.
+ */
+export interface UnverifiedDraft { account: string; draft: string; proof: string }
 
 /**
  * The format marker of a hosted operation (review round 2, finding 18). A hosted Calendar, Drive or email operation

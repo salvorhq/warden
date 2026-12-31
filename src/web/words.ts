@@ -228,10 +228,12 @@ const SOURCE_VERB: Record<VerbSource, Record<string, [string, string]>> = {
     delete: ["delete drafts or trash messages in", "deletes drafts or trashes messages in"],
   },
   label: {},
+  mail: { create: ["save new drafts in", "saves new drafts in"] },
 };
 /** "label": a rule on a label of self-hosted Warden. Its Deny also stops each change and each send in Gmail (GmailWritePolicy). */
-export type VerbSource = "gcal" | "gdrive" | "gmail" | "label" | "superlist" | "beeper";
-const GMAIL_SOURCES: ReadonlySet<VerbSource | null> = new Set<VerbSource | null>(["gmail", "label"]);
+/** "mail": an email rule of the hosted service. The only Gmail change that a rule there can name is a new draft. A Deny there also stops each change and each send. */
+export type VerbSource = "gcal" | "gdrive" | "gmail" | "label" | "mail" | "superlist" | "beeper";
+const GMAIL_SOURCES: ReadonlySet<VerbSource | null> = new Set<VerbSource | null>(["gmail", "label", "mail"]);
 /** A Gmail Deny for all actions also stops each change and each send. An Allow or an Ask for all actions is about reads only. */
 const GMAIL_DENY_ALL = "read, change or send";
 /** A Gmail Deny for reads stops the same changes and sends (GmailWritePolicy). Its words differ, because searches stay open. */
@@ -239,8 +241,8 @@ const GMAIL_DENY_READ = "open, read, change or send";
 /** A Deny on Gmail or on a label that also stops each change and each send. */
 export const deniesGmailWrites = (rule: Omit<RuleLike, "agent">, hosted = false): boolean =>
   GMAIL_SOURCES.has(verbSourceOf(rule.resource, hosted)) && rule.decision === "deny" && (rule.operation === "*" || rule.operation === "read");
-/** The source whose own verbs a rule on this resource uses, or null. `hosted`: the hosted service only reads Gmail, so it has no Gmail verbs. It has no Beeper rules. */
-export const verbSourceOf = (resource: string, hosted = false): VerbSource | null => isCalendarResource(resource) ? "gcal" : isDriveResource(resource) ? "gdrive" : resource.startsWith("superlist:") ? "superlist" : isBeeperResource(resource) ? "beeper" : hosted ? null : /^email:/.test(resource) ? "gmail" : kindOf(resource) === "label" ? "label" : null;
+/** The source whose own verbs a rule on this resource uses, or null. `hosted`: an email rule of the hosted service has the verbs of "mail", and a label rule has none. It has no Beeper rules. */
+export const verbSourceOf = (resource: string, hosted = false): VerbSource | null => isCalendarResource(resource) ? "gcal" : isDriveResource(resource) ? "gdrive" : resource.startsWith("superlist:") ? "superlist" : isBeeperResource(resource) ? "beeper" : /^email:/.test(resource) ? hosted ? "mail" : "gmail" : !hosted && kindOf(resource) === "label" ? "label" : null;
 
 /** The verb after the agent: "to read" (allow), "read" (deny), "reads" (ask). A vault rule uses "get". */
 export function verbPhrase(decision: Decision, operation: string, vault: boolean, source: VerbSource | null = null): string {
@@ -257,10 +259,11 @@ export function verbTable(hosted = false): Record<string, string> {
   for (const d of Object.keys(DECISION_PHRASE) as Decision[]) {
     for (const op of Object.keys(OPERATION_VERB)) if (!(hosted && (op === "copy" || op === "restore"))) out[`${d}|${op}|0`] = verbPhrase(d, op, false);
     for (const source of Object.keys(SOURCE_VERB) as VerbSource[]) {
-      if (hosted && (source === "gmail" || source === "beeper")) continue;
+      if (source === (hosted ? "gmail" : "mail") || hosted && source === "beeper") continue;
       for (const op of Object.keys(SOURCE_VERB[source])) if (!(hosted && (source === "gcal" ? op !== "create" : op === "delete"))) out[`${d}|${op}|0|${source}`] = verbPhrase(d, op, false, source);
     }
-    if (!hosted) for (const op of ["*", "read"]) out[`${d}|${op}|0|gmail`] = verbPhrase(d, op, false, "gmail");
+    const mail = hosted ? "mail" : "gmail";
+    for (const op of ["*", "read"]) out[`${d}|${op}|0|${mail}`] = verbPhrase(d, op, false, mail);
     // Only the Deny of a label has its own words. The form uses the usual ones for each other choice.
     if (!hosted && d === "deny") for (const op of ["*", "read"]) out[`${d}|${op}|0|label`] = verbPhrase(d, op, false, "label");
     out[`${d}|*|1`] = verbPhrase(d, "*", true);
@@ -373,7 +376,7 @@ export interface RuleLike { agent: string; resource: string; operation: string; 
 const coversOnlyTarget = (rule: Pick<RuleLike, "resource" | "operation" | "decision">): boolean =>
   WRITE_OPS.has(rule.operation as NotionOp) && !(rule.decision === "deny" && rule.resource.startsWith("superlist:"));
 
-/** "Always allow any agent to read emails from x@y.example". No full stop, so it fits in a longer line. `hosted`: Warden there only reads Gmail. */
+/** "Always allow any agent to read emails from x@y.example". No full stop, so it fits in a longer line. `hosted`: a rule there can name only one Gmail change, a new draft. */
 export function ruleSentence(rule: RuleLike, names: ChatNames = NO_NAMES, nameOf: AgentNamer = agentName, hosted = false): string {
   const vault = !takesOperation(rule.resource);
   const source = verbSourceOf(rule.resource, hosted);
@@ -389,7 +392,7 @@ export function ruleTarget(rule: Omit<RuleLike, "agent">, names: ChatNames = NO_
 
 /**
  * The words before the address or the domain in the form for a new email rule, for each "decision|operation". They are the words of
- * the saved rule without its value (gmailTargets). null: the target has one phrase there, and so has each target of the hosted service.
+ * the saved rule without its value (gmailTargets). null: the target has one phrase there.
  */
 export function newGmailPhrases(kind: string, hosted: boolean): Record<string, string> | null {
   const start = kind === "email-address" ? "email://addr/" : kind === "email-domain" ? "email://domain/" : null;
@@ -404,7 +407,7 @@ const targetsOf = (resource: string, names: ChatNames, hosted: boolean): Record<
 
 /** The target of an email rule for each "decision|operation", for the form that changes the rule. null: the target has one phrase there. */
 export function gmailTargets(resource: string, hosted: boolean): Record<string, string> | null {
-  return verbSourceOf(resource, hosted) === "gmail" ? targetsOf(resource, NO_NAMES, hosted) : null;
+  return kindOf(resource).startsWith("email-") ? targetsOf(resource, NO_NAMES, hosted) : null;
 }
 
 /** The same for each source whose rule can also cover the things inside its target, such as a Notion page or a Superlist list. */

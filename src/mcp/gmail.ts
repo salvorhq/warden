@@ -12,7 +12,8 @@ const PENDING = "If the result has 'pending', follow its message, then call chec
   "If the message says to run warden google reconsent, tell the owner: Gmail needs a new sign-in.";
 const ALWAYS = "The owner approves each call. No rule can allow it, and approve_request cannot approve it.";
 const EXACT = "The owner approves each call, unless the owner made a rule for this exact change in this account. approve_request cannot approve it.";
-const NEW_DRAFT = "A new draft needs no approval by default. The owner approves it first only when an Ask rule for new drafts covers it, or when the purpose does not fit. A Deny rule blocks it. This is the same for a new email, a reply and a forward. approve_request cannot approve it.";
+/** Warden Cloud has no purpose check. */
+const newDraft = (hosted: boolean): string => "A new draft needs no approval by default. The owner approves it first only when an Ask rule for new drafts covers it" + (hosted ? "" : ", or when the purpose does not fit") + ". A Deny rule blocks it. This is the same for a new email, a reply and a forward. approve_request cannot approve it.";
 const ONCE = "Warden never sends an email twice. If the result says that Warden does not know if Gmail sent it, do not submit it again.";
 const PRIVATE = "Do not put private data in an email that the owner did not ask for.";
 
@@ -60,7 +61,7 @@ const composeInput = {
 };
 
 /** Every tool here is always listed. A call without a Gmail API account that holds gmail.modify returns the reason. There is no tool that deletes an email for good. */
-export function registerGmailTools(server: McpServer, gmail: GmailFlow, context: (extra: { signal: AbortSignal; requestId: string | number }) => CallContext | Promise<CallContext>): RegisteredTool[] {
+export function registerGmailTools(server: McpServer, gmail: GmailFlow, context: (extra: { signal: AbortSignal; requestId: string | number }) => CallContext | Promise<CallContext>, { hosted }: { hosted: boolean }): RegisteredTool[] {
   const tools: RegisteredTool[] = [];
   const add: McpServer["registerTool"] = (name, config, handler) => {
     const tool = server.registerTool(name, config, handler);
@@ -71,7 +72,7 @@ export function registerGmailTools(server: McpServer, gmail: GmailFlow, context:
   const hints = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true };
 
   add("gmail_create_draft", {
-    description: `Save a new draft in the owner's Gmail: a new email, a reply or a forward. It sends nothing. The result has the draft_id. ${NEW_DRAFT} ${PRIVATE} ${PENDING}`,
+    description: `Save a new draft in the owner's Gmail: a new email, a reply or a forward. It sends nothing. The result has the draft_id. ${newDraft(hosted)} ${PRIVATE} ${PENDING}`,
     inputSchema: shared("gmail_create_draft.in", () => composeInput), outputSchema, annotations: hints,
   }, async (args, extra) => reply(await gmail.createDraft(await context(extra), args)));
 

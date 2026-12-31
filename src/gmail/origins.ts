@@ -4,6 +4,8 @@ import { statement } from "../store/sqlite/statements.js";
 const textOf = (value: unknown): string[] => typeof value === "string" ? [value] : [];
 
 type Args = Record<string, unknown>;
+/** The fields of an audit entry that createdAlone reads. */
+interface Entry { source?: unknown; tool?: unknown; ts?: unknown; request_id?: unknown; args?: Args | null; write?: { phase?: unknown; outcome?: unknown } | null }
 /** Finds the arguments of audit entries for an ID. It can give entries without the ID too, so each caller compares the ID again. */
 type Find = (id: string) => Args[];
 const argsOf = (rows: Array<{ entry: string }>): Args[] => rows.flatMap(({ entry }) => {
@@ -58,6 +60,42 @@ export function ownDraftHash(db: SqlDatabase, agent: DraftAgent, accountId: stri
   return hash;
 }
 
+/**
+ * True only when the audit log proves that Warden created this draft in this account as a new email (HAR-130): no reply, no forward and
+ * not in an existing thread. The first write that names the draft must be its successful creation, and each later one must be a change
+ * of the draft in the same thread. Each entry that is missing, ambiguous or not readable gives false.
+ * `account`: the row of now. An entry from before its creation is about an earlier account with the same ID.
+ * `threadId`: the thread of the draft now. A draft keeps its thread.
+ */
+export function createdAlone(db: SqlDatabase, account: { id: string; created_at: string }, draftId: string, threadId: string): boolean {
+  /** Each entry that has this text, the oldest first. null: one of them is not readable. */
+  const entriesWith = (text: string): Entry[] | null => {
+    const rows = statement(db, "SELECT entry FROM audit WHERE instr(entry, ?) > 0 ORDER BY seq").all(JSON.stringify(text)) as Array<{ entry: string }>;
+    try { return rows.map(({ entry }) => JSON.parse(entry) as Entry); } catch { return null; }
+  };
+  /** The entry of an approved write has the tool check_request or approve_request. The entries of its request name the Gmail tool. */
+  const toolOf = (entry: Entry): unknown => {
+    if (entry.tool !== "check_request" && entry.tool !== "approve_request") return entry.tool;
+    if (typeof entry.request_id !== "string") return null;
+    const tools = new Set(entriesWith(entry.request_id)?.filter((e) => e.source === "gmail" && e.request_id === entry.request_id).map((e) => e.tool)
+      .filter((tool) => typeof tool === "string" && tool.startsWith("gmail_")));
+    return tools.size === 1 ? [...tools][0] : null;
+  };
+  let created = false;
+  for (const entry of entriesWith(draftId) ?? [null]) {
+    if (!entry) return false;
+    const { source, args, write, ts } = entry;
+    if (source !== "gmail" || !args || args.account !== account.id || args.draft_id !== draftId) continue;
+    // gmail_create_draft always records the original of a reply, of a forward and of a draft in an existing thread.
+    if ("reply_to_message_id" in args || "forward_message_id" in args) return false;
+    if (args.written !== true) continue;
+    if (write?.phase !== "result" || write.outcome !== "succeeded" || typeof ts !== "string" || ts < account.created_at || args.thread_id !== threadId) return false;
+    if (toolOf(entry) !== (created ? "gmail_update_draft" : "gmail_create_draft")) return false;
+    created = true;
+  }
+  return created;
+}
+
 /** The messages that one entry names as the original ones. */
 const originalsOf = (args: Args): string[] => [...textOf(args.reply_to_message_id), ...textOf(args.forward_message_id)];
 /** The messages that the audit entries of one draft name as its original messages. */
@@ -94,6 +132,37 @@ export function draftOrigins(db: SqlDatabase, draftId: string): string[] { const
 export function messageOrigins(db: SqlDatabase, messageId: string, threadId: string | null): string[] {
   const find = entriesIn(db);
   return chain(find, [...recordedFor(find, messageId), ...(threadId === null ? [] : recordedIn(find, threadId))]);
+}
+
+/**
+ * The original messages that the audit log records for a draft of Warden Cloud whose origin the draft itself does not show (HAR-130): of the draft,
+ * and of each forward in its thread, with each earlier original. []: the log records none, so the origin is unknown.
+ * null: an entry that names one of them is not readable, so nobody knows if there are more.
+ * An entry of another account does not count, because another mailbox can have the same IDs. But the mailbox of this account can have had another
+ * account ID before. So an entry stays out only when it is from the time of another account that is connected now.
+ */
+export function recordedOriginals(db: SqlDatabase, accountId: string, draftId: string, threadId: string): string[] | null {
+  const others = new Map((statement(db, "SELECT id, created_at FROM email_accounts WHERE id <> ?").all(accountId) as Array<{ id: string; created_at: string }>).map((a) => [a.id, a.created_at]));
+  const elsewhere = (entry: string): boolean => {
+    try {
+      const { ts, args } = JSON.parse(entry) as Entry;
+      const since = typeof args?.account === "string" ? others.get(args.account) : undefined;
+      return since !== undefined && typeof ts === "string" && ts >= since;
+    } catch { return false; }
+  };
+  const rows = (statement(db, "SELECT entry FROM audit WHERE instr(entry, '\"draft_id\"') > 0 OR instr(entry, '\"reply_to_message_id\"') > 0 OR instr(entry, '\"forward_message_id\"') > 0 OR instr(entry, ?) > 0 OR instr(entry, ?) > 0")
+    .all(JSON.stringify(draftId), JSON.stringify(threadId)) as Array<{ entry: string }>).filter(({ entry }) => !elsewhere(entry));
+  const entries = argsOf(rows);
+  const find: Find = () => entries;
+  const origins = chain(find, [...recorded(find, draftId), ...recordedIn(find, threadId)]);
+  // An original that Warden sent from a draft: the entries of that draft count too.
+  const names = new Set([draftId, threadId, ...origins]);
+  for (const args of entries) if (typeof args.message_id === "string" && origins.includes(args.message_id) && typeof args.draft_id === "string") names.add(args.draft_id);
+  const named = (args: Args) => [args.draft_id, args.message_id, args.thread_id].some((id) => typeof id === "string" && names.has(id));
+  const bad = (value: unknown) => typeof value !== "string" || !value;
+  if (entries.some((args) => named(args) && ["reply_to_message_id", "forward_message_id"].some((key) => key in args && bad(args[key])))) return null;
+  const readable = (entry: string) => { try { JSON.parse(entry); return true; } catch { return false; } };
+  return rows.some(({ entry }) => !readable(entry) && [...names].some((id) => entry.includes(JSON.stringify(id)))) ? null : origins;
 }
 
 /** True when Warden saved this draft of this account as a forward. A draft keeps its ID, so an update does not change the answer. */

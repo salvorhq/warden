@@ -83,7 +83,7 @@ function buildTracked(app: App, config: Config, agent: AgentRow, session: McpSes
     // the instructions name the sources that are on when the session starts.
     instructions: buildInstructions(app.enabledSources(), {
       googleListed, calendarWrite: googleListed || app.toolSet.available(CALENDAR_WRITE_TOOLS), calendarEdit: app.calendarEdit !== null, driveEdit: app.driveEdit !== null,
-      gmailWrite: googleListed ? app.gmail !== null : app.toolSet.available(GMAIL_WRITE_TOOLS), superlistWrite: app.superlist !== undefined,
+      gmailWrite: googleListed ? app.gmail !== null : app.toolSet.available(GMAIL_WRITE_TOOLS), superlistWrite: app.superlist !== undefined, hosted: !selfHosted,
     }),
     // Self-hosted: the first registerTool declares the same tools.listChanged. The SDK sets its handler of tools/call then, and sendToolChange can come before it.
     capabilities: selfHosted ? {} : { tools: { listChanged: true } },
@@ -324,7 +324,7 @@ function buildTracked(app: App, config: Config, agent: AgentRow, session: McpSes
   // It follows its connection, for each profile. It is registered here, because the tool list keeps the order of the registration.
   // Without superlistFetch, a hosted context has no Superlist tool at all.
   const superlistTools = app.hostedSuperlist ? registerHostedSuperlistTools(server, app.hostedSuperlist, context) : app.superlist ? registerSuperlistTools(server, app.superlist, context) : null;
-  if (app.gmail) googleTools[GMAIL_WRITE_TOOLS] = registerGmailTools(server, app.gmail, context);
+  if (app.gmail) googleTools[GMAIL_WRITE_TOOLS] = registerGmailTools(server, app.gmail, context, { hosted: !selfHosted });
   const sourceTools: Record<string, RegisteredTool[]> = { granola: granolaTools, ...(superlistTools ? { superlist: superlistTools } : {}), ...(googleListed ? {} : googleTools) };
   for (const [tool, registered] of Object.entries(registerNotionTools(server, app, context))) sourceTools[`notion:${tool}`] = [registered];
   if (app.beeper) sourceTools.beeper = app.beeper.registerTools(server, context);

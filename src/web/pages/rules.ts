@@ -24,7 +24,7 @@ import { addButton, agentIcon, csrfField, detailHeading, dialogHeading, flow, in
 /* ---------- Rules ---------- */
 
 const OPERATIONS = [["*", "Any kind of request"], ["search", "Searching"], ["read", "Opening and reading"], ["digest", "Getting a digest"], ["transcript", "Reading transcripts"], ["private_notes", "Reading private notes"],
-  ["create", "Adding (Notion pages, calendar events or Drive files)"], ["update", "Changing (Notion or Drive files)"], ["move", "Moving (Notion or Drive files)"], ["comment", "Commenting (Notion)"], ["delete", "Deleting (Notion)"],
+  ["create", "Adding (Notion pages, calendar events, Drive files or Gmail drafts)"], ["update", "Changing (Notion or Drive files)"], ["move", "Moving (Notion or Drive files)"], ["comment", "Commenting (Notion)"], ["delete", "Deleting (Notion)"],
   ["copy", "Copying (Drive files into one folder)"], ["restore", "Restoring from the trash (Drive files in one folder)"]] as const;
 /**
  * The labels of self-hosted Warden, which can also change a calendar event, move a Drive file to the trash write to Gmail and
@@ -39,14 +39,14 @@ const SELF_HOSTED_LABEL: Partial<Record<string, string>> = {
 const isChange = (op: string): boolean => WRITE_OPS.has(op as NotionOp) || op === "copy" || op === "restore";
 /**
  * The choices for a rule on `resource`. Without it: the add form, for every source. The hosted service has no opt-in for Drive.
- * It only reads Gmail, so no change of it is a choice there. A saved value stays.
+ * A rule there can name one change of Gmail: a new draft. A saved value stays.
  * It only reads Superlist too, and a rule on another kind of request has no effect there. So the edit form has only the kinds
  * that exist, and the add form marks the others (`mark`): its script takes them away for Superlist (app.js). The server checks it again.
  * `beeper`: the words for drafts (operationName).
  */
 const operationOptions = (value: string, hosted: boolean, resource?: string, mark = false, beeper: "only" | "also" | "none" = "none") => {
   const id = hosted && resource !== undefined ? connectorOf(resource) : null;
-  return OPERATIONS.filter(([o]) => !(hosted && isOptIn(o)) && (id !== "gmail" || o === value || !isChange(o)) && (id !== "superlist" || SUPERLIST_RULE_OPERATIONS.includes(o)))
+  return OPERATIONS.filter(([o]) => !(hosted && isOptIn(o)) && (id !== "gmail" || o === value || o === "create" || !isChange(o)) && (id !== "superlist" || SUPERLIST_RULE_OPERATIONS.includes(o)))
     .map(([o, label]) => html`<option value="${o}"${mark && !SUPERLIST_RULE_OPERATIONS.includes(o) ? raw(" data-not-superlist") : ""}${selected(value === o)}>${operationName(o, (hosted ? undefined : SELF_HOSTED_LABEL[o]) ?? label, beeper)}</option>`);
 };
 /** The words for a saved rule on a calendar, on Google Drive or on Gmail that names a change. */
@@ -1187,7 +1187,7 @@ function defaultRules(rules: RuleRow[], agents: string[], csrf: string, ids: rea
   const rows = connected === null ? [] : ids.filter((id) => connected.has(id)).map((id) => ({ id, cells: columns.map((a) => defaultCell(id, a, defaults, csrf, index, names, opened)) }));
   const warnings = rows.flatMap((row) => row.cells.flatMap((c) => c.warnings));
   return html`<section class="panel" aria-labelledby="defaults-title"><div class="panel-head"><div class="info-title"><h2 id="defaults-title">Default rules</h2>
-${info("defaults-info", "Default rules", html`<p>Choose the default access for each agent and integration. A change to your data still asks you, unless a custom rule allows that exact change. ${hosted ? "" : "A new draft in Gmail or Beeper needs no approval, unless a custom Ask rule with the action “Adding” covers it or the purpose does not fit. “Ask me” here does not ask before a new draft. A Deny rule still blocks it. "}“Inherited” means that the choice comes from the default for any agent. With “No default”, Warden asks you, but a custom rule can open a part without a question. Google Drive stays closed without a rule.</p>`)}</div></div>
+${info("defaults-info", "Default rules", html`<p>Choose the default access for each agent and integration. A change to your data still asks you, unless a custom rule allows that exact change. A new ${hosted ? "Gmail draft" : "draft in Gmail or Beeper"} needs no approval, unless a custom Ask rule with the action “Adding” covers it${hosted ? "" : " or the purpose does not fit"}. “Ask me” here does not ask before a new draft. A Deny rule still blocks it. “Inherited” means that the choice comes from the default for any agent. With “No default”, Warden asks you, but a custom rule can open a part without a question. Google Drive stays closed without a rule.</p>`)}</div></div>
 ${connected === null ? notice("Warden cannot check your integrations now.", [{ href: retry, label: "Retry" }]) : html`${warnings.length ? html`<noscript><div class="card"><h3>Before you save a default rule</h3>${warnings}</div></noscript>` : ""}<div class="scroll-x scroll" tabindex="0" role="group" aria-label="Default rules table"><table class="matrix"><thead><tr><th>Integration</th>${columns.map((a) => html`<th>${who(a, index.nameOf)}</th>`)}</tr></thead>
 <tbody>${rows.map(({ id, cells }) => html`<tr><th scope="row">${serviceChip(id)}</th>${cells.map((c) => c.cell)}</tr>`)}
 ${ids.filter((id) => !connected.has(id)).map((id) => html`<tr><th scope="row">${serviceChip(id)}</th>
@@ -1378,7 +1378,7 @@ function addRuleForm(f: RuleFormValues & { kind: string; target: string }, agent
 <label id="op-field">Action <select name="operation">${operationOptions(f.operation, hosted, undefined, hosted && ids.includes("superlist"), ids.includes("beeper") ? "also" : "none")}</select></label>
 <label>Applies to <select name="kind" id="kind">${services.map((id) => html`<optgroup label="${SERVICE_NAME[id]}" data-service="${id}">${kinds.filter(([k]) => SERVICE_OF_KIND(k) === id).map(([k, v]) => {
     const phrases = newGmailPhrases(k, hosted);
-    return html`<option value="${k}" data-ask="${(hosted ? undefined : GMAIL_TARGET_ASK[k as TargetKind]) ?? v.ask}" data-placeholder="${v.placeholder}"${phrases ? html` data-phrases="${JSON.stringify(phrases)}"` : ""}${selected(f.kind === k)}>${phrases?.[`${f.decision}|${f.operation}`] ?? v.phrase}</option>`;
+    return html`<option value="${k}" data-ask="${GMAIL_TARGET_ASK[k as TargetKind] ?? v.ask}" data-placeholder="${v.placeholder}"${phrases ? html` data-phrases="${JSON.stringify(phrases)}"` : ""}${selected(f.kind === k)}>${phrases?.[`${f.decision}|${f.operation}`] ?? v.phrase}</option>`;
   })}</optgroup>`)}</select></label>
 <label id="target-field">Scope <input${chosen ? raw(' type="hidden" data-chosen') : ""} name="target" value="${f.target}" placeholder="${forms[f.kind as keyof typeof TARGET_FORM]?.placeholder ?? ""}" autocomplete="off">${chosen ? html`<output>${targetPhrase(f.target, names)}</output>` : ""}</label>
 </div>

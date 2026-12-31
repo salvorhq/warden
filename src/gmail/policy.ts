@@ -47,6 +47,8 @@ export interface GmailDecisionInput {
   /** gmail_update_draft only. true: the draft is a plain text without attachments, this agent created it through Warden, and only this agent changed it. */
   ownDraft?: boolean;
   purposeFit: number | null;
+  /** true: `purposeFit` is null because this product has no purpose check (Resolver.noPurposeCheck). Only a new draft reads it: step 7, also with an exact allow rule. */
+  noPurposeCheck?: boolean;
 }
 
 /** `unread`: no rule names a person of the email. Warden refuses it only because it cannot read an address. */
@@ -69,6 +71,8 @@ export type GmailDecision = ResourceDecision & { unread?: true };
  *    message again at each later read of the draft. Only an ask rule for 'create' asks: on the account, all email, or an address, a
  *    domain or a label of any person that a deny counts, also of the owner. An ask rule for '*', such as "Ask me" under Default
  *    rules, does not count here. The purpose check can still ask: a low score, and a check that is unavailable.
+ *    A product without a purpose check has nothing to wait for, so there this default passes, and so does an exact allow rule for
+ *    new drafts. No other tool does that.
  */
 export class GmailWritePolicy {
   constructor(
@@ -131,6 +135,10 @@ export class GmailWritePolicy {
       this.reads.message({ agent: i.agent, operation: "read", account: i.account, purposeFit: 1, participants: others(i.originals), approved: false }).verdict !== "deliver";
     if (unread || unasked) return result("ask", "default", "the original message needs approval");
     if (i.partial && i.tool !== "gmail_create_draft") return result("ask", "default", "Warden cannot show the whole text");
+    /** An allow for a new draft. Without a purpose check in this product, there is no score to wait for. */
+    const allowDraft = (ruleSource: RuleSource, reason: string): ResourceDecision => i.noPurposeCheck === true && i.purposeFit === null
+      ? { resource, kind: "allow", ruleSource, reason: `${reason}; this Warden has no purpose check` }
+      : applyPurpose({ resource, kind: "allow", ruleSource, reason }, i.purposeFit, this.purposeFitMin);
     // Only the exact operation on this exact account. The rule of the agent wins over the rule for all agents.
     for (const [who, source] of [[i.agent, "owner-agent-account"], ["*", "owner-all-account"]] as const) {
       const row = this.rules.find(who, resource, "owner", op);
@@ -139,13 +147,16 @@ export class GmailWritePolicy {
       const own = who === "*" && row.decision === "allow" ? matches("ask", levels.slice(-2), asks) : undefined;
       if (own && own.row.agent === i.agent) return result("ask", own.source, words(own.row, own.source));
       if (row.decision === "allow" && i.tool === "gmail_update_draft" && !i.ownDraft) return result("ask", "default", "a rule covers only an unchanged plain-text draft that the same agent created");
+      if (row.decision === "allow" && i.tool === "gmail_create_draft") return allowDraft(source, `rule: allow (${words(row, source)})`);
       return result(row.decision, source, words(row, source));
     }
-    if (i.tool !== "gmail_create_draft") return result("ask", "default", "default");
-    // The checks above do not see each ask rule: one on all email, or on the account for all agents.
-    const set = matches("ask", everyone, asks);
-    if (set) return result("ask", set.source, words(set.row, set.source));
-    return applyPurpose({ resource, kind: "allow", ruleSource: "default", reason: NEW_DRAFT_REASON }, i.purposeFit, this.purposeFitMin);
+    if (i.tool === "gmail_create_draft") {
+      // The checks above do not see each ask rule: one on all email, or on the account for all agents.
+      const set = matches("ask", everyone, asks);
+      if (set) return result("ask", set.source, words(set.row, set.source));
+      return allowDraft("default", NEW_DRAFT_REASON);
+    }
+    return result("ask", "default", "default");
   }
 
   /** A deny rule on an address, a domain or a label. */

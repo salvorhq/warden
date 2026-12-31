@@ -23,7 +23,7 @@ export interface HostedWebOptions {
   whatsappBridge?: boolean;
   /**
    * true: this hosted service has the Superlist routes below and gives the context a superlistFetch. The pages then offer
-   * Superlist, read only. Absent: no page names it.
+   * Superlist. Absent: no page names it.
    */
   superlist?: boolean;
 }

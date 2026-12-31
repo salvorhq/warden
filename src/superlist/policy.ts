@@ -21,12 +21,13 @@ const isPlaceRule = (r: RuleRow) => r.resource === INBOX || r.resource.startsWit
  *   on the inbox then denies the task, and any "ask" there prevents an allow. A list with unknown lists above it is the same.
  * - A new task: only an allow with the operation `create` on the exact list, or on the inbox, can skip the question.
  *   A rule for any operation, a rule on a list above and `superlist:*` can deny a new task, but never allow it.
+ * - `writes` false: hosted Warden, where the owner has Write off. Each new task is then denied, also with an allow rule.
  */
 export class SuperlistPolicy {
-  constructor(private readonly rules: RuleReader) {}
+  constructor(private readonly rules: RuleReader, private readonly writes: () => boolean = () => true) {}
 
   /** This policy with the rules of now, read once. Use it for one synchronous phase, never across an await. */
-  snapshot(): SuperlistPolicy { return new SuperlistPolicy(new RuleSnapshot(this.rules)); }
+  snapshot(): SuperlistPolicy { return new SuperlistPolicy(new RuleSnapshot(this.rules), this.writes); }
 
   /** The rules on one target. A deny for any operation wins over an exact allow of the same agent. */
   private hits(agent: string, resource: string, op: SuperlistOp): Hit[] {
@@ -82,6 +83,7 @@ export class SuperlistPolicy {
 
   /** A new task in one list or in the inbox. */
   create(agent: string, place: Place): Decision {
+    if (!this.writes()) return { kind: "deny", ruleSource: "default", reason: "Superlist is read-only" };
     const deny = this.denied(agent, "create", place);
     if (deny) return deny;
     const hit = place.own === null ? undefined : this.hits(agent, uriOf(place.own), "create")[0];

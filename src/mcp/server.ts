@@ -78,12 +78,14 @@ function buildTracked(app: App, config: Config, agent: AgentRow, session: McpSes
   // tools/list, so a short sign-in problem must not remove a tool. The flow of each call still checks the account and the scope.
   const selfHosted = !app.profile.hosted;
   const googleListed = selfHosted;
+  // An agent can add a Superlist task: always in self-hosted Warden, and in a hosted context only with app.superlistCreate.
+  const creates = app.superlist !== undefined || app.superlistCreate !== null;
   // tool enable() and disable() each ask for a list_changed. The SDK sends one per tick.
   const server = new McpServer({ name: "warden", version: WARDEN_VERSION }, {
     // the instructions name the sources that are on when the session starts.
     instructions: buildInstructions(app.enabledSources(), {
       googleListed, calendarWrite: googleListed || app.toolSet.available(CALENDAR_WRITE_TOOLS), calendarEdit: app.calendarEdit !== null, driveEdit: app.driveEdit !== null,
-      gmailWrite: googleListed ? app.gmail !== null : app.toolSet.available(GMAIL_WRITE_TOOLS), superlistWrite: app.superlist !== undefined, hosted: !selfHosted,
+      gmailWrite: googleListed ? app.gmail !== null : app.toolSet.available(GMAIL_WRITE_TOOLS), superlistWrite: creates, hosted: !selfHosted,
     }),
     // Self-hosted: the first registerTool declares the same tools.listChanged. The SDK sets its handler of tools/call then, and sendToolChange can come before it.
     capabilities: selfHosted ? {} : { tools: { listChanged: true } },
@@ -94,10 +96,10 @@ function buildTracked(app: App, config: Config, agent: AgentRow, session: McpSes
   // The key names the parts, so contexts with other parts in this process never share one schema.
   const [edits, driveEdits, gmail] = [app.calendarEdit !== null, app.driveEdit !== null, app.gmail !== null];
   const { beeper } = app;
-  // Hosted Superlist has no new task in its answer. A hosted context without Superlist has no Superlist field.
-  const lists = app.superlist ? "+superlist" : app.hostedSuperlist ? "+hostedSuperlist" : "";
+  // Hosted Superlist has a new task in its answer only with app.superlistCreate. A hosted context without Superlist has no Superlist field.
+  const lists = creates ? "+superlist" : app.hostedSuperlist ? "+hostedSuperlist" : "";
   const resumed = () => shared(`resumeOutput${lists}${edits ? "+calendarEdit" : ""}${driveEdits ? "+driveEdit" : ""}${gmail ? "+gmail" : ""}${beeper ? "+beeper" : ""}`,
-    () => ({ ...resumeOutput, ...(app.superlist ? superlistResumeFields : app.hostedSuperlist ? hostedSuperlistResumeFields : {}), ...(edits ? editResumeFields : {}), ...(driveEdits ? driveEditResumeFields : {}), ...(gmail ? gmailResumeFields : {}), ...(beeper ? beeper.resumeFields : {}) }));
+    () => ({ ...resumeOutput, ...(creates ? superlistResumeFields : app.hostedSuperlist ? hostedSuperlistResumeFields : {}), ...(edits ? editResumeFields : {}), ...(driveEdits ? driveEditResumeFields : {}), ...(gmail ? gmailResumeFields : {}), ...(beeper ? beeper.resumeFields : {}) }));
   const reply = (r: CheckResponse) => toolReply(r, app.emailAccounts);
   // Self-hosted: every part is on. The hosted profile only removes parts.
   const can = capabilitiesOf(app.profile);
@@ -323,7 +325,8 @@ function buildTracked(app: App, config: Config, agent: AgentRow, session: McpSes
   };
   // It follows its connection, for each profile. It is registered here, because the tool list keeps the order of the registration.
   // Without superlistFetch, a hosted context has no Superlist tool at all.
-  const superlistTools = app.hostedSuperlist ? registerHostedSuperlistTools(server, app.hostedSuperlist, context) : app.superlist ? registerSuperlistTools(server, app.superlist, context) : null;
+  const superlistTools = app.hostedSuperlist ? [...registerHostedSuperlistTools(server, app.hostedSuperlist, context), ...(app.superlistCreate ? registerSuperlistTools(server, app.superlistCreate, context) : [])]
+    : app.superlist ? registerSuperlistTools(server, app.superlist, context) : null;
   if (app.gmail) googleTools[GMAIL_WRITE_TOOLS] = registerGmailTools(server, app.gmail, context, { hosted: !selfHosted });
   const sourceTools: Record<string, RegisteredTool[]> = { granola: granolaTools, ...(superlistTools ? { superlist: superlistTools } : {}), ...(googleListed ? {} : googleTools) };
   for (const [tool, registered] of Object.entries(registerNotionTools(server, app, context))) sourceTools[`notion:${tool}`] = [registered];

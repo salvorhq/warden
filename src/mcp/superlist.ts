@@ -49,10 +49,12 @@ const listId = uuid.describe("A list uuid from superlist_list_lists.");
 
 type Context = (extra: { signal: AbortSignal; requestId: string | number }) => CallContext | Promise<CallContext>;
 
-/** Every session registers the Superlist tools. The tool set enables them while Superlist is connected and its tools are pinned. */
+/** Every session registers the tools of its flow: hosted Warden has only the new task here. The tool set enables them while Superlist is connected and its tools are pinned. */
 export function registerSuperlistTools(server: McpServer, superlist: SuperlistFlow, context: Context): RegisteredTool[] {
+  const names = new Set(superlist.connector.tools.map((tool) => tool.name));
   const registered: RegisteredTool[] = [];
   const add = <S extends z.ZodRawShape>(name: SuperlistTool, description: string, shape: () => S, toRequest: (args: z.infer<z.ZodObject<S>>) => SuperlistRequest) => {
+    if (!names.has(name)) return;
     // Strict: a field that Warden does not offer, such as an assignee or a reminder, is an error and never disappears silently.
     const inputSchema = sharedStrict(`${name}.in`, () => ({ ...shape(), purpose, task_id: taskId }));
     registered.push(server.registerTool(name, { description, inputSchema, outputSchema: shared("superlistOutput", () => superlistOutput) },

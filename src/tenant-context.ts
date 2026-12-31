@@ -52,7 +52,7 @@ import { SuperlistFlow } from "./superlist/flow.js";
 import { SuperlistFlow as HostedSuperlistFlow } from "./superlist/hosted/flow.js";
 import { SUPERLIST_ALLOWLIST as HOSTED_SUPERLIST_ALLOWLIST } from "./superlist/hosted/mapping.js";
 import { SuperlistSource as HostedSuperlistSource } from "./superlist/hosted/source.js";
-import { SUPERLIST_ALLOWLIST } from "./superlist/mapping.js";
+import { SUPERLIST_ALLOWLIST, SUPERLIST_TOOLS } from "./superlist/mapping.js";
 import { SuperlistPolicy } from "./superlist/policy.js";
 import { SuperlistSource } from "./superlist/source.js";
 import { OwnerQueue } from "./owner-queue.js";
@@ -147,6 +147,8 @@ export interface TenantContext<D extends SqlDatabase = SqlDatabase, G extends Go
   superlist?: SuperlistFlow;
   /** Hosted Superlist: it only reads (superlist/hosted/). Absent: self-hosted, or a hosted context without options.superlistFetch. */
   hostedSuperlist?: HostedSuperlistFlow;
+  /** Hosted: the new task, the same flow as in self-hosted Warden. null without options.superlistWrites, and in self-hosted Warden, where `superlist` has it. */
+  superlistCreate: SuperlistFlow | null;
   superlistPolicy: SuperlistPolicy;
   /** local facts for the Connections page. No Superlist call. */
   superlistStatus: () => SuperlistStatus;
@@ -234,12 +236,22 @@ export interface AppOptions {
   /** buildApp: tests point the Superlist credentials at a temporary folder. */
   superlistHome?: string;
   /**
-   * Hosted: turns Superlist on, read only, and is the one transport for its requests. Absent: this context has no Superlist
+   * Hosted: turns Superlist on, read only without superlistWrites, and is the one transport for its requests. Absent: this context has no Superlist
    * tools and sends no Superlist request. Self-hosted: tests replace the fetch. Superlist is on without it.
    */
   superlistFetch?: typeof fetch;
+  /**
+   * Hosted only: adds the tool for a new task. It is read at each decision: false refuses each new task, also with an allow rule
+   * or an approval. Absent: the context has no tool and no connector for it.
+   */
+  superlistWrites?: () => boolean;
   /** Hosted only: a tool check found a changed Superlist tool and blocked the call. The caller can record it for the owner. No content. */
   onSuperlistToolChange?: () => void;
+  /**
+   * Hosted only: the same for the tool of a new task (add_task). The reads do not use that tool, so the caller must record it
+   * apart from onSuperlistToolChange and keep the reads.
+   */
+  onSuperlistCreateToolChange?: () => void;
   /**
    * buildApp: tests point the Notion credentials at a temporary folder. Then the files decide which tools show.
    * createTenantContext reads no folder: it reads only whether this option is set.
@@ -494,7 +506,8 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   // Hosted Superlist needs its own transport: no fallback to the global fetch (fail closed). Without it, this context connects no Superlist.
   const hostedSuperlistFetch = profile.hosted ? options.superlistFetch : undefined;
   const superlistVault = (profile.hosted && !hostedSuperlistFetch ? undefined : connectors.superlist) ?? notConnectedCredentials().superlist;
-  const superlistPolicy = new SuperlistPolicy(rules);
+  const superlistWrites = hostedSuperlistFetch && options.superlistWrites;
+  const superlistPolicy = new SuperlistPolicy(rules, profile.hosted ? superlistWrites ?? (() => false) : undefined);
   // One client for each operation. Every request asks for the token of the connection that the operation belongs to.
   const superlistUpstream = (allowlist: readonly string[], fetchImpl: typeof fetch | undefined) => (o: Pick<UpstreamOptions, "bearer" | "refresh">) =>
     new UpstreamMcp({ url: config.superlist.mcp_url, allowlist, fetchImpl, ...o });
@@ -504,14 +517,23 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
     vault: superlistVault, now: ms, trusted: () => trust.trusted("superlist"), publisher: trust.publisher("superlist"), audit,
   });
   const superlist = superlistSource && new SuperlistFlow({ ...superlistParts, source: superlistSource });
-  // Hosted: five reads and no write. A changed tool always blocks, and the caller records it for the owner.
+  // Hosted: five reads. A changed tool always blocks, and the caller records it for the owner.
   const hostedSuperlist = hostedSuperlistFetch && new HostedSuperlistFlow({ ...superlistParts, source: new HostedSuperlistSource({
     url: config.superlist.mcp_url, upstream: superlistUpstream(HOSTED_SUPERLIST_ALLOWLIST, hostedSuperlistFetch),
     vault: superlistVault, onToolChange: options.onSuperlistToolChange,
   }) });
+  // A connector of its own, so a changed add_task never stops a read.
+  const superlistCreate = !superlistWrites ? null : new SuperlistFlow({ ...superlistParts, createOnly: true, source: new SuperlistSource({
+    url: config.superlist.mcp_url, upstream: superlistUpstream(SUPERLIST_ALLOWLIST, hostedSuperlistFetch),
+    vault: superlistVault, now: ms, onToolChange: (tools) => {
+      const write = SUPERLIST_TOOLS.superlist_create_task.upstream;
+      if (tools.includes(write)) options.onSuperlistCreateToolChange?.();
+      if (tools.some((tool) => tool !== write)) options.onSuperlistToolChange?.();
+    },
+  }) });
   const superlistStatus = (): SuperlistStatus => {
     const { state } = readGranolaStatus(() => superlistVault.load());
-    return { state: state === "ok" && superlistSource?.blocked ? "blocked" : state };
+    return { state: state === "ok" && superlistSource?.blocked ? "blocked" : state, ...(superlistWrites?.() ? { writes: true } : {}) };
   };
   const superlistLists = async () => {
     const flow = superlist ?? hostedSuperlist;
@@ -605,7 +627,7 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
     messages, whatsappMessages, emailMessages, emailAccounts, emailSource, emailPolicy, emailCheckDependencies, emailEnsureReady, attachments,
     granola, granolaPolicy, granolaVault, granolaFolders: () => granolaSource.folders(), granolaEnabled: () => toolSet.available("granola"), granolaStatus, whatsappSetUp, toolSet, enabledSources,
     notion, notionPolicy, notionVault, notionStatus,
-    ...(superlist ? { superlist } : {}), ...(hostedSuperlist ? { hostedSuperlist } : {}), superlistPolicy, superlistStatus, superlistLists,
+    ...(superlist ? { superlist } : {}), ...(hostedSuperlist ? { hostedSuperlist } : {}), superlistCreate, superlistPolicy, superlistStatus, superlistLists,
     notionTools: () => notionSource.tools(),
     notionTargets: () => notionTargets(rules, notionSource),
     googleTokens: tokens, calendarPolicy, calendar, calendarEdit, drivePolicy, drive, driveEdit, gmail, ...(beeper ? { beeper } : {}),
@@ -617,6 +639,8 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
 /** what the Connections page shows about Superlist. Local facts only. A hosted caller can report "blocked" after onSuperlistToolChange. */
 export interface SuperlistStatus {
   state: "ok" | "not_connected" | "unreadable" | "not_checked" | "blocked";
+  /** Hosted: an agent can add tasks now (AppOptions.superlistWrites). */
+  writes?: boolean;
 }
 
 /** what the Connections page shows about Granola. Local facts only: the vault and its pinned tools. */

@@ -898,36 +898,38 @@ describe("the owner pages with Superlist", () => {
     expect(await p.get("/rules")).toContain('value="superlist-inbox"');
   });
 
-  it("Rules: no name that is not exact, and no rule for a change", async () => {
+  it("Rules: no name that is not exact, and no Allow for new tasks on all of Superlist", async () => {
     const p = open();
     expect((await p.post("/rules", { ...create, target: "Nothing" })).status).toBe(400);
     fake.state.titles[HOME] = "Acme launch";
     expect(await (await p.post("/rules", create)).text()).toContain("Several Superlist lists have this name");
-    expect((await p.post("/rules", { ...create, target: ACME, decision: "allow", operation: "create" })).status).toBe(400);
+    expect((await p.post("/rules", { ...create, kind: "superlist-all", target: "", decision: "allow", operation: "create" })).status).toBe(400);
     expect(p.app.rules.list()).toEqual([]);
   });
 
   it("Rules: only the kinds of request that Superlist has, in both forms and on the server", async () => {
     const p = open();
-    for (const operation of ["private_notes", "transcript", "digest", "create", "update", "move", "comment", "delete"]) {
+    for (const operation of ["private_notes", "transcript", "digest", "update", "move", "comment", "delete"]) {
       for (const decision of ["deny", "ask", "allow"]) {
         const refused = await p.post("/rules", { ...create, target: ACME, decision, operation });
         expect(refused.status, operation).toBe(400);
-        expect(await refused.text()).toContain("Superlist rules can limit only searching, or opening and reading.");
+        expect(await refused.text()).toContain("Superlist rules can limit only searching, opening and reading, or adding tasks.");
       }
     }
     expect(p.app.rules.list()).toEqual([]);
-    for (const operation of ["*", "read", "search"]) expect((await p.post("/rules", { ...create, target: ACME, operation })).status, operation).toBe(303);
+    for (const operation of ["*", "read", "search", "create"]) expect((await p.post("/rules", { ...create, target: ACME, operation })).status, operation).toBe(303);
     const saved = p.app.rules.list();
-    expect(saved.map((r) => r.operation).sort()).toEqual(["*", "read", "search"]);
+    expect(saved.map((r) => r.operation).sort()).toEqual(["*", "create", "read", "search"]);
     const { id } = saved.find((r) => r.operation === "read")!;
     expect((await p.post(`/rules/${id}`, { agent: "agent-one", decision: "deny", operation: "private_notes", note: "" })).status).toBe(400);
     expect(p.app.rules.get(id)!.operation).toBe("read");
     const options = (html: string) => { const at = html.indexOf('<select name="operation">'); return [...html.slice(at, html.indexOf("</select>", at)).matchAll(/<option value="([^"]+)"([^>]*)>/g)].map((m) => [m[1], m[2]!.includes("data-not-superlist")] as const); };
-    expect(options(await p.get(`/rules/${id}/edit`))).toEqual([["*", false], ["search", false], ["read", false]]);
+    expect(options(await p.get(`/rules/${id}/edit`))).toEqual([["*", false], ["search", false], ["read", false], ["create", false]]);
+    expect(await p.get(`/rules/${id}/edit`)).toContain('<option value="create">Adding tasks</option>');
+    expect(await p.get("/rules")).toContain("Adding (Notion pages, calendar events, Drive files, Gmail drafts or Superlist tasks)</option>");
     // The add form has every integration. Its script takes the marked options away for Superlist.
     const add = options(await p.get("/rules"));
-    expect(add.filter(([, not]) => !not).map(([op]) => op)).toEqual(["*", "search", "read"]);
+    expect(add.filter(([, not]) => !not).map(([op]) => op)).toEqual(["*", "search", "read", "create"]);
     expect(add.length).toBeGreaterThan(3);
     const other = p.app.rules.setOwnerRule("agent-one", "granola:*", "deny");
     expect(options(await p.get(`/rules/${other.id}/edit`)).map(([op]) => op)).toContain("private_notes");
@@ -976,10 +978,10 @@ describe("the owner pages with Superlist", () => {
     expect(p.app.rules.list()).toEqual([]);
   });
 
-  it("the rule writes of a hosted AdminApi refuse a change of Superlist", () => {
+  it("the rule writes of a hosted AdminApi refuse each kind of request that Superlist does not have", () => {
     const h = setup();
     const rules = new RuleChanges(h.db, h.app.rules, h.app.audit, () => new Date());
-    for (const operation of ["create", "private_notes"]) expect(() => rules.create(INBOX, { agent: "agent-one", decision: "deny", operation, note: "" })).toThrow();
+    for (const operation of ["update", "delete", "private_notes"]) expect(() => rules.create(INBOX, { agent: "agent-one", decision: "deny", operation, note: "" })).toThrow();
     expect(rules.create(INBOX, { agent: "agent-one", decision: "allow", operation: "read", note: "" }).resource).toBe(INBOX);
   });
 });

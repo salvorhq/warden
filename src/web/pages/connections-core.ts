@@ -396,10 +396,11 @@ const SUPERLIST_PROBLEM: Record<Exclude<SuperlistStatus["state"], "ok" | "not_co
   blocked: "Warden paused Superlist because one of its tools changed.",
 };
 
-/** `hosted`: Warden only reads Superlist there, and the page has no server command. A new sign-in checks and pins the tools again. */
+/** `hosted`: Warden only reads Superlist there, unless the owner turned on the new tasks (`writes`), and the page has no server command. A new sign-in checks and pins the tools again. */
 function superlistService(s: SuperlistStatus, hosted: boolean): ServiceRow {
   if (hosted) {
-    const base = { id: "superlist" as const, iconFile: CONNECTOR_ICON.superlist, about: "Read lists and tasks. Read only.", access: "Read lists and tasks", account: null };
+    const base = { id: "superlist" as const, iconFile: CONNECTOR_ICON.superlist, about: "Read lists and tasks. Read only.", account: null,
+      ...(s.writes ? { write: true, access: "Read lists and tasks, add a task with approval unless a custom rule allows it" } : { access: "Read lists and tasks" }) };
     if (s.state === "not_connected") return { ...base, state: "new", count: null, problems: [] };
     if (s.state === "ok") return { ...base, state: "ok", count: "1 account", problems: [], details: facts([["Tools", "Checked and pinned"]]) };
     return { ...base, state: "error", count: null, problems: [{ name: "Superlist", text: SUPERLIST_PROBLEM[s.state], action: "Reconnect", reauth: true, fix: html`` }] };

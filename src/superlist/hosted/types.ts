@@ -1,13 +1,13 @@
 import type { AuditArgs } from "../../audit.js";
 import type { Place } from "../types.js";
 
-// Hosted Warden only reads Superlist. The stored request is not the one of self-hosted Warden (../types.ts): it has no write,
+// The reads of hosted Warden. A new task has the flow of self-hosted Warden (../flow.ts, `createOnly`). The stored request is not the one of self-hosted Warden (../types.ts): it has no write,
 // and it always names its connection. The IDs, the places and the answers are the same.
 
-/** Warden only reads Superlist here. There is no operation that changes it. */
+/** Warden only reads Superlist in this flow. There is no operation that changes it. */
 export type SuperlistOp = "search" | "read";
 /** What a rule on Superlist can name: any request, or one of the operations that exist. A rule on another one has no effect. */
-export const SUPERLIST_RULE_OPERATIONS: readonly string[] = Object.freeze(["*", "search", "read"] satisfies Array<"*" | SuperlistOp>);
+export const SUPERLIST_RULE_OPERATIONS: readonly string[] = Object.freeze(["*", "search", "read", "create"] satisfies Array<"*" | SuperlistOp | "create">);
 
 /** One agent call, as Warden stores it until the owner answers: identifiers and the words of the agent, never a name or text of Superlist. */
 export type SuperlistCall =

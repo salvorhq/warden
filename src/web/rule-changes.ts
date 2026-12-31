@@ -62,10 +62,11 @@ export const SOURCE_WRITES: Readonly<Record<string, SourceWrites>> = Object.free
     writeAllowOn: (resource: string) => parseBeeperChat(resource) !== null,
     writeAllowError: "An Allow rule for drafts needs one Beeper chat. A new draft needs no approval, unless an Ask rule for drafts covers it.", digest: false,
   },
-  // Hosted Warden only reads Superlist, so no rule there can name a change of it. Self-hosted: SELF_HOSTED_WRITES.
+  // Warden can add a task and nothing else (SuperlistPolicy.create). The hosted service itself refuses an Allow while Write is off.
   superlist: {
-    label: "Superlist", writes: new Set<WriteRuleOperation>(), writeAllowOn: () => false,
-    writeAllowError: "Warden only reads Superlist.", digest: false, only: SUPERLIST_RULE_OPERATIONS,
+    label: "Superlist", writes: new Set<WriteRuleOperation>(["create"]),
+    writeAllowOn: (resource: string) => resource === INBOX || listIdOf(resource) !== null,
+    writeAllowError: "To let an agent add tasks without asking you, choose one Superlist list or the inbox.", digest: false, only: SUPERLIST_RULE_OPERATIONS,
   },
   // A new draft needs no approval by default, so no rule has to allow it. An Ask rule for drafts makes Warden ask before each one, and
   // a Deny blocks it (GmailWritePolicy). Hosted Warden asks for each other change of Gmail, so no rule there can name one.
@@ -128,7 +129,7 @@ export function writeOperationsOf(resource: string): ReadonlySet<Write> {
 
 export function checkWriteRule(resource: string, operation: string, decision: string, sources = SOURCE_WRITES): void {
   const entry = sourceWritesOf(resource, sources);
-  if (entry?.only && !entry.only.includes(operation)) throw new RuleInputError(`${entry.label} rules can limit only searching, or opening and reading.`);
+  if (entry?.only && !entry.only.includes(operation)) throw new RuleInputError(`${entry.label} rules can limit only searching, opening and reading, or adding tasks.`);
   if (operation === "digest" && entry && !entry.digest) throw new RuleInputError(`${entry.label} has no digest. Choose another kind of request.`);
   if (!isWriteOperation(operation)) return;
   if (!entry?.writes.has(operation as Write)) {

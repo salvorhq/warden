@@ -5,7 +5,7 @@ import type { AgentStore } from "../agents.js";
 import { canonicalJson, type AuditArgs, type AuditEntry, type AuditItem, type AuditLog } from "../audit.js";
 import { commandIdFor, isUnsettled, newCommandId, type WriteExecution, type WriteExecutionStore, type WriteOutcome, type WriteResolution } from "../executions.js";
 import { FinalizationQueues } from "../finalization.js";
-import type { PendingPayload, PendingRequest, PendingStore } from "../pending.js";
+import { UNREADABLE, type PendingPayload, type PendingRequest, type PendingStore } from "../pending.js";
 import { changes, ResolverUnavailableError, type ApprovalItem, type ApprovalPrompt, type ApprovalResult, type Approver, type ItemAnswer,
   type Resolver, type ResourceMeta, type ResourceScore, type ToolName, type WardenResponse } from "../types.js";
 import type { AnyConnector, Connector, OwnerReview, OwnerSummary } from "./connector.js";
@@ -531,7 +531,9 @@ export class Call {
         if (step && !this.deps.executions.finish(step.commandId, step.outcome!, seq)) throw new Error("The write command is not open.");
         // The request can be finished now, also after a read. Its content then leaves the store in the same transaction as the result.
         // A failure must not undo the result of a provider call: the next sweep of the store clears the row then.
-        if (this.requestId) try { this.deps.pending.clearFinished(this.requestId); } catch { /* PendingStore.sweep and sweepFinished try again. */ }
+        // A read with clearsWithDelivery has no such result, so its failure takes the delivery back.
+        if (this.requestId) try { this.deps.pending.clearFinished(this.requestId); }
+        catch (error) { if (this.connector.payload.clearsWithDelivery && !step) throw error; /* Else PendingStore.sweep and sweepFinished try again. */ }
         return result;
       });
     } catch (error) {
@@ -894,8 +896,12 @@ export class Lifecycle {
 
   /* ---------- The owner ---------- */
 
-  /** The question of a request for the audit log, after the change. A finished Calendar write has a general one, with no event details. */
+  /**
+   * The question of a request for the audit log, after the change. A finished Calendar write has a general one, with no event details.
+   * null for stored text that is not valid JSON: no connector can say if its question holds content, also while another item is open.
+   */
   private questionNow(request: PendingRequest): string | null {
+    if (request.payload?.connector === UNREADABLE) return null;
     return (this.deps.pending.peek(request.id) ?? request).question;
   }
 

@@ -1,4 +1,4 @@
-/** Superlist of a hosted context: read only, opt-in, and no content of Superlist in the storage. All data is fictional. */
+/** Superlist of a hosted context: read only, opt-in, and temporary list names for the owner. All data is fictional. */
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
@@ -21,7 +21,7 @@ import { WebOriginPolicy } from "../src/transports/origin.js";
 import type { ApprovalPrompt, ApprovalResult } from "../src/types.js";
 import type { Fingerprint } from "../src/upstream/mcp.js";
 import { DiskAssetManifest } from "../src/web/assets.js";
-import { approvalPage, heroCard } from "../src/web/pages/approvals.js";
+import { approvalPage, approvalsPage, heroCard, queuePreview } from "../src/web/pages/approvals.js";
 import { RuleChanges } from "../src/web/rule-changes.js";
 import { calendarAccess } from "../src/calendar/accounts.js";
 import { driveAccess } from "../src/drive/accounts.js";
@@ -228,7 +228,7 @@ describe("hosted Superlist: one connection", () => {
 });
 
 describe("hosted Superlist: what Warden stores", () => {
-  it("no name, no note and no token goes to a table, the audit log or the console", async () => {
+  it("no name, note or token remains after delivery or enters the audit log or the console", async () => {
     const logs = [vi.spyOn(console, "log"), vi.spyOn(console, "error"), vi.spyOn(console, "warn")];
     const h = setup();
     const calls: SuperlistRequest[] = [{ tool: "superlist_list_lists" }, { tool: "superlist_get_list", list_uuid: CLIENTS }, { tool: "superlist_inbox" },
@@ -270,11 +270,447 @@ describe("hosted Superlist: what Warden stores", () => {
   it("the owner sees what the request reads, in plain words", async () => {
     const h = setup();
     const id = await h.ask({ tool: "superlist_get_list", list_uuid: HOME });
-    expect(h.app.owner.show(id)!.question).toBe(`Read the Superlist list ${HOME}: its tasks, due dates and the names of the lists in it`);
+    expect(h.app.owner.show(id)!.question).toBe(`Read the Superlist list “Home” (${HOME}): its tasks, due dates and the names of the lists in it`);
     const g = setup({ approvalMode: "client" });
     const approver = new FakeApprover("elicitation", allow);
     expect((await g.run({ tool: "superlist_search", query: "logo" }, approver)).superlist).not.toBeNull();
     expect(superlistPromptText(approver.prompts[0]!)).toContain("search Superlist for “logo”");
+  });
+});
+
+describe("Superlist list names on owner approvals", () => {
+  const read = { tool: "superlist_get_list", list_uuid: ACME } as const;
+
+  it("uses only the requested name for the owner and keeps the original ID for the agent and rules", async () => {
+    const h = setup({ approvalMode: "client" });
+    const form = new FakeApprover("elicitation");
+    const result = await h.run(read, form);
+    const id = result.pending!.request_id;
+    expect(fake.calls.map((c) => c.tool)).toEqual(["get_list"]);
+    expect(result.pending!.message).toContain(ACME);
+    expect(superlistPromptText(form.prompts[0]!)).toContain(ACME);
+    expect(JSON.stringify([result, form.prompts, h.audit()])).not.toContain("Acme launch");
+    expect(h.app.pending.peek(id)!.items[0]!.description).toContain(ACME);
+    expect(JSON.stringify(dumpAll(h.db))).not.toMatch(/Send the brief|PRIVATE LIST CONTENT|Client work/);
+    fake.state.titles[ACME] = "New name";
+    const view = h.app.owner.show(id);
+    expect(view.items[0]!.resource).toBe(list(ACME));
+    expect(view.items[0]!.description).toContain(`“Acme launch” (${ACME})`);
+    expect(await h.app.owner.display(id)).toBeNull();
+    h.app.owner.decide(id, "allow_once", list(ACME));
+    expect(fake.calls).toHaveLength(1);
+    expect((await h.resume(id)).superlist?.list?.title).toBe("New name");
+    expect(JSON.stringify(dumpAll(h.db))).not.toMatch(/Acme launch|New name/);
+  });
+
+  it("escapes quotes and markup and removes invisible characters from the name", async () => {
+    const h = setup();
+    fake.state.titles[ACME] = 'Plan\n“a”\u202e<b>"b"</b>';
+    const id = await h.ask(read);
+    const view = h.app.owner.show(id);
+    expect(view.question).toContain("“Plan 'a' <b>'b'</b>”");
+    const page = approvalPage(view, "csrf", 0).html;
+    expect(page).toContain("&#60;b&#62;");
+    expect(page).not.toContain("<b>");
+  });
+
+  it("two lists with the same name stay distinct for the owner, and only the owner sees the name", async () => {
+    const h = setup({ approvalMode: "client" });
+    fake.state.titles[ACME] = fake.state.titles[HOME] = "Same name";
+    const text = (page: string) => page.replace(/<[^>]*>/g, "");
+    const views = [];
+    for (const [id, other] of [[ACME, HOME], [HOME, ACME]] as const) {
+      const form = new FakeApprover("elicitation");
+      const result = await h.run({ tool: "superlist_get_list", list_uuid: id }, form);
+      const request = result.pending!.request_id;
+      expect(JSON.stringify([result, form.prompts, await h.resume(request), h.audit()])).not.toContain("Same name");
+      expect(result.pending!.items[0]).toContain(id);
+      expect(h.app.pending.peek(request)!.items[0]!.description).toBe(`Read the Superlist list ${id}: its tasks, due dates and the names of the lists in it`);
+      const view = h.app.owner.show(request);
+      views.push(view);
+      const label = `“Same name” (${id})`;
+      const card = heroCard(view, "csrf", 0, { hosted: true }).html;
+      expect(text(card.split("<h2>")[1]!.split("</h2>")[0]!)).toContain(label);
+      const page = approvalPage(view, "csrf", 0, null, "newest", [], true).html;
+      expect(text(page)).toContain(label);
+      expect(card + page).not.toContain(other);
+    }
+    // One request is the large card, and the other one is a row. Each shows its own ID.
+    const queue = approvalsPage(views, 0, [], "csrf", 20, "newest", [], true).html;
+    const [large, row] = queue.split('<section class="panel queue">');
+    const ids = [large!, row!].map((part) => [ACME, HOME].filter((id) => part.includes(id)));
+    expect(ids.map((found) => found.length)).toEqual([1, 1]);
+    expect(ids.flat().sort()).toEqual([ACME, HOME].sort());
+    for (const view of views) h.app.owner.decide(view.id, "deny");
+    expect(JSON.stringify([dumpAll(h.db), h.audit()])).not.toContain("Same name");
+  });
+
+  it("the hosted item metadata omits the list ID only when the item text shows it", async () => {
+    const h = setup();
+    const view = h.app.owner.show(await h.ask(read));
+    const covers = (request: typeof view, hosted: boolean) => approvalPage(request, "csrf", 0, null, "newest", [], hosted).html.split("What it covers")[1]!.split("</ul>")[0]!;
+    const meta = (part: string) => part.split('<span class="meta">')[1]!;
+    expect(covers(view, true).split(ACME)).toHaveLength(2);
+    expect(meta(covers(view, true))).toMatch(/^Waits for you/);
+    expect(meta(covers(view, false))).toContain(ACME);
+    const nameOnly = { ...view, items: view.items.map((item) => ({ ...item, description: "Read the list “Acme launch”" })) };
+    expect(meta(covers(nameOnly, true))).toContain(ACME);
+  });
+
+  it("uses the ID if the name has no visible text", async () => {
+    const h = setup();
+    fake.state.titles[ACME] = " \n\u200b ";
+    const id = await h.ask(read);
+    expect(h.app.owner.show(id).question).toContain(ACME);
+    expect(h.app.pending.peek(id)!.payload!.payload).not.toHaveProperty("listName");
+  });
+
+  it.each(["deny", "withdraw", "expire", "disconnect"])("clears the name without the connector on %s", async (action) => {
+    let clock = Date.parse("2026-12-15T12:00:00Z");
+    const now = () => new Date(clock);
+    const h = setup({ now });
+    const id = await h.ask(read);
+    const { app } = hostedApp({ db: h.db, setUp: false, now });
+    expect(app.superlist).toBeUndefined();
+    expect(JSON.stringify(dumpAll(h.db))).toContain("Acme launch");
+    if (action === "expire") {
+      clock = Date.parse(h.app.pending.peek(id)!.expires_at);
+      expect(JSON.stringify(h.app.owner.show(id))).not.toContain("Acme launch");
+      expect(JSON.stringify(h.app.pending.peek(id))).toContain("Acme launch");
+      app.pending.sweep();
+    } else if (action === "withdraw") {
+      h.app.owner.decide(id, "allow_once");
+      expect(h.app.owner.show(id).question).toContain("Acme launch");
+      app.owner.withdraw(id);
+    } else if (action === "disconnect") {
+      app.pending.closeAll("superlist:", "superlist");
+    } else {
+      app.owner.decide(id, "deny");
+    }
+    expect(JSON.stringify(dumpAll(h.db))).not.toContain("Acme launch");
+    expect(fake.calls).toHaveLength(1);
+  });
+});
+
+describe("Superlist list names when the cleanup of a finished request fails", () => {
+  const read = { tool: "superlist_get_list", list_uuid: ACME } as const;
+  /** A real database error for each update that removes the content of a request. */
+  const breakCleanup = (h: ReturnType<typeof setup>) => h.db.exec("CREATE TRIGGER cleanup_fails BEFORE UPDATE OF operation ON pending_requests BEGIN SELECT RAISE(ABORT, 'fictional database error'); END");
+  const repair = (h: ReturnType<typeof setup>) => h.db.exec("DROP TRIGGER cleanup_fails");
+  const stored = (h: ReturnType<typeof setup>) => JSON.stringify(dumpAll(h.db));
+
+  it("a delivery rolls back, gives no data, and works after the error", async () => {
+    const h = setup();
+    const id = await h.ask(read);
+    h.app.owner.decide(id, "allow_once");
+    breakCleanup(h);
+    const failed = await h.resume(id);
+    expect(failed).toMatchObject({ status: "upstream_error", superlist: null });
+    expect(JSON.stringify([failed, h.audit()])).not.toContain("Acme launch");
+    // The request is not finished, so the owner still sees the name and can withdraw the approval.
+    expect(h.state(id)).toBe("approved_once");
+    expect(h.app.owner.show(id).question).toContain("Acme launch");
+    expect(h.audit().at(-1)).toMatchObject({ request_id: id, status: "upstream_error", note: "operation_failed", items: [] });
+    repair(h);
+    expect((await h.resume(id)).superlist?.list?.title).toBe("Acme launch");
+    expect(h.state(id)).toBe("delivered");
+    expect(stored(h)).not.toContain("Acme launch");
+    expect((await h.resume(id)).superlist).toBeNull();
+  });
+
+  it("an answer in a form rolls back with the delivery", async () => {
+    const h = setup({ approvalMode: "client" });
+    const failed = await h.run(read, new FakeApprover("elicitation", (p) => { breakCleanup(h); return allow(p); }));
+    expect(failed).toMatchObject({ status: "upstream_error", superlist: null });
+    const [request] = h.app.pending.listOwner();
+    expect(request!.items[0]!.state).toBe("pending");
+    repair(h);
+    h.app.owner.decide(request!.id, "deny");
+    expect(stored(h)).not.toContain("Acme launch");
+  });
+
+  it.each(["deny", "withdraw", "disconnect"])("%s rolls back", async (action) => {
+    const h = setup();
+    const id = await h.ask(read);
+    if (action === "withdraw") h.app.owner.decide(id, "allow_once");
+    const before = h.state(id);
+    const act = () => action === "deny" ? h.app.owner.decide(id, "deny") : action === "withdraw" ? h.app.owner.withdraw(id) : h.app.pending.closeAll("superlist:", "superlist");
+    breakCleanup(h);
+    expect(act).toThrow();
+    expect(h.state(id)).toBe(before);
+    repair(h);
+    act();
+    expect(h.state(id)).toBe("denied");
+    expect(stored(h)).not.toContain("Acme launch");
+  });
+});
+
+describe("Superlist list names and the stored JSON of the host", () => {
+  const read = { tool: "superlist_get_list", list_uuid: ACME } as const;
+  const START = Date.parse("2026-12-15T12:00:00Z");
+  let clock = START;
+  beforeEach(() => { clock = START; });
+  const make = () => setup({ now: () => new Date(clock) });
+  type Setup = ReturnType<typeof make>;
+  const ENDS = ["delivery", "deny", "withdraw", "expiry", "disconnect"] as const;
+  type End = (typeof ENDS)[number];
+  const operation = (h: Setup, id: string) => (h.db.prepare("SELECT operation FROM pending_requests WHERE id = ?").get(id) as { operation: string }).operation;
+  const open = async (h: Setup, end: End) => {
+    const id = await h.ask(read);
+    if (end === "delivery" || end === "withdraw") h.app.owner.decide(id, "allow_once");
+    return id;
+  };
+  const finish = async (h: Setup, id: string, end: End) => {
+    if (end === "delivery") return h.resume(id);
+    if (end === "deny") h.app.owner.decide(id, "deny");
+    else if (end === "withdraw") h.app.owner.withdraw(id);
+    else if (end === "disconnect") h.app.pending.closeAll("superlist:", "superlist");
+    else { clock += 1000 * 3_600_000; h.app.pending.sweep(); }
+    return null;
+  };
+  const STATE = { delivery: "delivered", deny: "denied", withdraw: "denied", expiry: "expired", disconnect: "denied" } as const;
+  const expectGone = (h: Setup, id: string, end: End) => {
+    const row = h.app.pending.peek(id)!;
+    expect(row).toMatchObject({ purpose: "", task_id: null, items: [{ state: STATE[end] }] });
+    expect(row.payload!.temporary).toBeUndefined();
+    const kept = JSON.stringify(dumpAll(h.db));
+    expect(kept).not.toContain("Acme launch");
+    expect(kept).not.toContain(PURPOSE);
+  };
+
+  describe.each([
+    ["before the fields of Warden", (stored: Record<string, unknown>) => ({ host: "h1", ...stored })],
+    ["between them, in the opposite order", (stored: Record<string, unknown>) => Object.fromEntries([...Object.entries(stored), ["host", "h1"]].reverse())],
+  ])("a host field %s", (_label, change) => {
+    it.each(ENDS)("%s removes the name and the purpose", async (end) => {
+      const h = make();
+      const id = await open(h, end);
+      h.db.prepare("UPDATE pending_requests SET operation = ? WHERE id = ?").run(JSON.stringify(change(JSON.parse(operation(h, id)) as Record<string, unknown>)), id);
+      expect(h.app.owner.show(id).question).toContain("Acme launch");
+      const result = await finish(h, id, end);
+      if (end === "delivery") expect(result!.superlist?.list?.title).toBe("Acme launch");
+      expectGone(h, id, end);
+      expect(JSON.parse(operation(h, id))).toMatchObject({ host: "h1" });
+    });
+  });
+
+  it("a sweep and a disconnect find a closed request that an earlier version left with its content", async () => {
+    for (const clear of [(h: Setup) => h.app.pending.sweep(), (h: Setup) => { h.app.pending.closeAll("superlist:", "superlist"); }]) {
+      const h = make();
+      const id = await h.ask(read);
+      h.db.prepare("UPDATE pending_requests SET operation = ? WHERE id = ?").run(JSON.stringify({ host: "h1", ...JSON.parse(operation(h, id)) as object }), id);
+      h.db.prepare("UPDATE pending_items SET state = 'denied' WHERE request_id = ?").run(id);
+      clear(h);
+      expectGone(h, id, "deny");
+    }
+  });
+
+  it.each(ENDS)("%s rolls back when the database ignores the cleanup without an error", async (end) => {
+    const h = make();
+    const id = await open(h, end);
+    const before = h.state(id);
+    const entries = h.audit().length;
+    h.db.exec("CREATE TRIGGER cleanup_ignored BEFORE UPDATE OF operation ON pending_requests BEGIN SELECT RAISE(IGNORE); END");
+    if (end === "delivery") {
+      expect(await finish(h, id, end)).toMatchObject({ status: "upstream_error", superlist: null });
+      expect(h.audit().at(-1)).toMatchObject({ request_id: id, status: "upstream_error", items: [] });
+    } else {
+      await expect(finish(h, id, end)).rejects.toThrow("could not remove the content");
+      expect(h.audit()).toHaveLength(entries);
+    }
+    expect(h.app.pending.peek(id)!.items[0]!.state).toBe(before);
+    expect(JSON.stringify(h.audit())).not.toContain("Acme launch");
+    expect(JSON.stringify(h.audit())).not.toContain(PURPOSE);
+    h.db.exec("DROP TRIGGER cleanup_ignored");
+    await finish(h, id, end);
+    expectGone(h, id, end);
+  });
+
+  it.each(ENDS)("%s rolls back when the database puts the old payload back, and the next sweep removes it", async (end) => {
+    const h = make();
+    const id = await open(h, end);
+    const [before, stored, entries] = [h.state(id), operation(h, id), h.audit().length];
+    // Only the payload comes back. The mark of the temporary content stays away, so the mark alone does not show the failure.
+    h.db.exec(`CREATE TRIGGER payload_restored AFTER UPDATE OF operation ON pending_requests WHEN json_type(NEW.operation, '$.done') IS NULL
+      BEGIN UPDATE pending_requests SET operation = json_set(NEW.operation, '$.payload', json_extract(OLD.operation, '$.payload')) WHERE id = NEW.id; END`);
+    if (end === "delivery") expect(await finish(h, id, end)).toMatchObject({ status: "upstream_error", superlist: null });
+    else {
+      await expect(finish(h, id, end)).rejects.toThrow("could not remove the content");
+      expect(h.audit()).toHaveLength(entries);
+    }
+    const expectOpen = () => {
+      expect(h.app.pending.peek(id)).toMatchObject({ purpose: PURPOSE, items: [{ state: before }] });
+      expect(operation(h, id)).toBe(stored);
+      expect(JSON.stringify(h.audit())).not.toContain("Acme launch");
+      expect(JSON.stringify(h.audit())).not.toContain(PURPOSE);
+    };
+    expectOpen();
+    clock = START + 1000 * 3_600_000;
+    expect(() => h.app.pending.sweep()).toThrow("could not remove the content");
+    expectOpen();
+    h.db.exec("DROP TRIGGER payload_restored");
+    h.app.pending.sweep();
+    expectGone(h, id, "expiry");
+  });
+
+  it.each(ENDS)("%s removes the content of a request that says it is cleared already", async (end) => {
+    const h = make();
+    const id = await open(h, end);
+    h.db.prepare("UPDATE pending_requests SET operation = json_set(operation, '$.payload.cleared', json('true')) WHERE id = ?").run(id);
+    expect(h.app.pending.peek(id)!.payload).toMatchObject({ temporary: true, payload: { cleared: true } });
+    await finish(h, id, end);
+    expectGone(h, id, end);
+  });
+
+  describe("a request that lost the mark of its temporary content", () => {
+    const TASK = "ticket merger-7";
+    const unmarked = async (h: Setup, end: End) => {
+      const id = (await h.app.hostedSuperlist!.run(h.ctx(), { purpose: PURPOSE, task_id: TASK }, read)).pending!.request_id;
+      if (end === "delivery" || end === "withdraw") h.app.owner.decide(id, "allow_once");
+      h.db.prepare("UPDATE pending_requests SET operation = json_remove(operation, '$.done') WHERE id = ?").run(id);
+      expect(operation(h, id)).toContain("Acme launch");
+      expect(JSON.parse(operation(h, id))).not.toHaveProperty("done");
+      return id;
+    };
+    const expectNothing = (h: Setup, id: string, end: End) => {
+      expectGone(h, id, end);
+      expect(JSON.stringify(dumpAll(h.db))).not.toContain(TASK);
+      expect(JSON.parse(operation(h, id))).toMatchObject({ connector: "superlist", payload: { item: list(ACME), connection: "g1", places: [], call: null } });
+      // A finished request does not change again.
+      const before = dumpAll(h.db);
+      h.app.pending.sweep();
+      h.app.pending.closeAll("superlist:", "superlist");
+      expect(dumpAll(h.db)).toEqual(before);
+    };
+
+    it.each(ENDS)("%s removes the name, the purpose and the task ID", async (end) => {
+      const h = make();
+      const id = await unmarked(h, end);
+      const result = await finish(h, id, end);
+      if (end === "delivery") expect(result!.superlist?.list?.title).toBe("Acme launch");
+      expectNothing(h, id, end);
+    });
+
+    it.each(["sweep", "disconnect"])("the %s clears one that is closed already", async (how) => {
+      const h = make();
+      const id = await unmarked(h, "deny");
+      h.db.prepare("UPDATE pending_items SET state = 'denied' WHERE request_id = ?").run(id);
+      if (how === "sweep") h.app.pending.sweep(); else expect(h.app.pending.closeAll("superlist:", "superlist")).toBe(0);
+      expectNothing(h, id, "deny");
+    });
+
+    it("a sweep keeps an open one, and a failed cleanup takes the delivery back", async () => {
+      const h = make();
+      const id = await unmarked(h, "delivery");
+      const stored = operation(h, id);
+      h.app.pending.sweep();
+      expect(operation(h, id)).toBe(stored);
+      h.db.exec("CREATE TRIGGER cleanup_ignored BEFORE UPDATE OF operation ON pending_requests BEGIN SELECT RAISE(IGNORE); END");
+      expect(await h.resume(id)).toMatchObject({ status: "upstream_error", superlist: null });
+      expect(h.state(id)).toBe("approved_once");
+    });
+  });
+
+  it.each([["purpose", "purpose = OLD.purpose"], ["task ID", "task_id = 'ticket merger-7'"]])("a delivery rolls back when only the %s comes back", async (_label, change) => {
+    const h = make();
+    const id = await open(h, "delivery");
+    h.db.exec(`CREATE TRIGGER text_restored AFTER UPDATE OF operation ON pending_requests BEGIN UPDATE pending_requests SET ${change} WHERE id = NEW.id; END`);
+    expect(await h.resume(id)).toMatchObject({ status: "upstream_error", superlist: null });
+    expect(h.state(id)).toBe("approved_once");
+    h.db.exec("DROP TRIGGER text_restored");
+    await h.resume(id);
+    expectGone(h, id, "delivery");
+  });
+
+  describe("stored JSON that is not valid", () => {
+    const broken = async () => {
+      const h = make();
+      const id = await h.ask(read);
+      h.db.prepare("UPDATE pending_requests SET operation = substr(operation, 1, length(operation) - 1) WHERE id = ?").run(id);
+      expect(operation(h, id)).toContain("Acme launch");
+      return { h, id };
+    };
+
+    it.each(["sweep", "read"] as const)("the expiry stays and the content goes: %s", async (how) => {
+      const { h, id } = await broken();
+      // One damaged row must not stop the sweep for the others.
+      const other = how === "sweep" ? await h.ask({ tool: "superlist_get_list", list_uuid: HOME }) : undefined;
+      clock += 1000 * 3_600_000;
+      if (how === "sweep") h.app.pending.sweep(); else h.app.pending.get(id);
+      expectGone(h, id, "expiry");
+      expect(h.audit().filter((entry) => entry.request_id === id && entry.status === "expired")).toMatchObject([{ purpose: null, task_id: null }]);
+      if (other) expect(h.app.pending.peek(other)!.items[0]!.state).toBe("expired");
+      // It names no connector, and it is no vault request, which has no payload.
+      expect(h.app.pending.peek(id)!.payload).toEqual({ connector: "unreadable", version: null, payload: null });
+      const stored = operation(h, id);
+      h.app.pending.sweep();
+      expect(operation(h, id)).toBe(stored);
+    });
+
+    it("before the expiry, a sweep changes nothing, and the owner can only deny the request", async () => {
+      const { h, id } = await broken();
+      const stored = operation(h, id);
+      h.app.pending.sweep();
+      expect(operation(h, id)).toBe(stored);
+      expect(h.app.owner.show(id)).toMatchObject({ unreadable: true });
+      expect(() => h.app.owner.decide(id, "allow_once")).toThrow("can only deny");
+      h.app.owner.decide(id, "deny");
+      expectGone(h, id, "deny");
+    });
+  });
+
+  it("one request that cannot be cleared does not keep the content of the others", async () => {
+    const h = make();
+    const [stuck, other] = [await h.ask(read), await h.ask({ tool: "superlist_get_list", list_uuid: HOME })];
+    h.db.exec(`CREATE TRIGGER cleanup_ignored BEFORE UPDATE OF operation ON pending_requests WHEN OLD.id = '${stuck}' BEGIN SELECT RAISE(IGNORE); END`);
+    clock += 1000 * 3_600_000;
+    expect(() => h.app.pending.sweep()).toThrow("could not remove the content");
+    expect(h.app.pending.peek(stuck)!.items[0]!.state).toBe("pending");
+    expect(h.app.pending.peek(other)).toMatchObject({ purpose: "", items: [{ state: "expired" }] });
+  });
+});
+
+describe("Superlist list names in the approval queue", () => {
+  const view = async (name: string, purpose = PURPOSE) => {
+    const h = setup();
+    fake.state.titles[ACME] = name;
+    const id = (await h.app.hostedSuperlist!.run(h.ctx(), { purpose }, { tool: "superlist_get_list", list_uuid: ACME })).pending!.request_id;
+    return h.app.owner.show(id);
+  };
+  const row = (request: Awaited<ReturnType<typeof view>>) => {
+    const first = { ...request, id: "req_first", created_at: "2099-01-01T00:00:00.000Z" };
+    return approvalsPage([first, request], 0, [], "csrf", 20, "newest", [], true).html.split('<section class="panel queue">')[1]!;
+  };
+
+  it.each([["a normal name", "Acme launch"], ["a longer name", "Product launch planning for the first quarter of 2027"], ["the longest name", "Long name ".repeat(50).trim()]])("a row with %s keeps Allow once and shows the full ID", async (_label, name) => {
+    const request = await view(name);
+    expect(queuePreview(request).review).toBe(false);
+    const html = row(request);
+    expect(html).toContain('data-choice="once"');
+    expect(html).not.toContain("data-deny-only");
+    expect(html).toContain(`<bdi class="list-id">${ACME}</bdi>`);
+    expect(html).toContain(`Read “${name.slice(0, 50)}`);
+    expect(html).toContain(PURPOSE);
+    // The details page has the whole name and the whole ID.
+    expect(approvalPage(request, "csrf", 0, null, "newest", [], true).html.replace(/<[^>]*>/g, "")).toContain(`“${name}” (${ACME})`);
+  });
+
+  it.each([["an emoji", "\u{1f680}"], ["a joined emoji", "\u{1f469}\u200d\u{1f4bb}"], ["a flag", "\u{1f1e7}\u{1f1ea}"], ["a letter with an accent", "e\u0301"]])("a cut never splits %s", async (_label, character) => {
+    // Warden replaces the joiner in a name, so the first half of a joined emoji is a whole emoji.
+    const inRow = await view(`${"a".repeat(78)}${character} and more text`);
+    const html = row(inRow);
+    expect(html).toContain(`“${"a".repeat(78)}…”`);
+    expect(html).toContain('data-choice="once"');
+    expect(html).toContain(`<bdi class="list-id">${ACME}</bdi>`);
+    const stored = await view(`${"a".repeat(498)}${character} and more text`);
+    expect(stored.question).toContain(`“${"a".repeat(498)}…” (${ACME})`);
+    for (const text of [html, stored.question!]) { expect(text.isWellFormed()).toBe(true); expect(text).not.toContain("\ufffd"); }
+  });
+
+  it("a purpose that the row cannot show whole still needs Details", async () => {
+    const request = await view("Acme launch", "Long purpose ".repeat(20));
+    expect(queuePreview(request).review).toBe(true);
+    expect(row(request)).not.toContain('data-choice="once"');
   });
 });
 

@@ -239,6 +239,69 @@ describe.each(KINDS)("%s: a finished request keeps no event details", (kind) => 
     s.app.owner.decide(id, "deny");
     expect(detailIn(everything(s.app))).toBeNull();
   });
+  describe("a request whose stored JSON is not valid", () => {
+    /** Free text in each other column too, as an older version or another connector can store it. */
+    const damage = (s: Case, id: string) => {
+      s.app.db.prepare("UPDATE pending_requests SET question = 'Add Dinner with Sam', operation = substr(operation, 1, length(operation) - 1) WHERE id = ?").run(id);
+      s.app.db.prepare("UPDATE pending_items SET description = 'Dinner with Sam', reason = 'Bring the cake' WHERE request_id = ?").run(id);
+      expectKept(s.app, id);
+    };
+    const expectNothing = (s: Case, id: string, state: string) => {
+      expect(detailIn(everything(s.app))).toBeNull();
+      expect(s.app.pending.peek(id)).toMatchObject({ question: null, purpose: "", task_id: null, payload: { connector: "unreadable", payload: null }, items: [{ state, description: "", reason: "" }] });
+      expect(s.app.audit.verify().ok).toBe(true);
+      expect(s.writes()).toBe(0);
+    };
+    const END = {
+      deny: (s: Case, id: string) => { s.app.owner.decide(id, "deny"); },
+      withdraw: (s: Case, id: string) => { s.app.owner.withdraw(id); },
+      "expiry by a read": (s: Case, id: string) => { expire(s); s.app.pending.get(id); },
+      "expiry by the sweep": (s: Case, id: string) => { expire(s); s.app.pending.sweep(); },
+      disconnect: (s: Case) => { expect(s.app.pending.closeAll("warden:", "gcal")).toBe(1); },
+    };
+    it.each(Object.keys(END) as Array<keyof typeof END>)("%s", async (end) => {
+      const s = open(kind);
+      const id = await start(s);
+      if (end === "withdraw") s.app.owner.decide(id, "allow_once");
+      damage(s, id);
+      END[end](s, id);
+      expectNothing(s, id, end.startsWith("expiry") ? "expired" : "denied");
+      const { entry } = s.app.audit.tail(1)[0]!;
+      expect(entry).toMatchObject({ request_id: id, question: null, purpose: null, task_id: null,
+        status: end === "withdraw" ? "approval_withdrawn" : end.startsWith("expiry") ? "expired" : "decision_recorded" });
+    });
+    it("a delivery, and a request that an earlier version closed", async () => {
+      for (const how of ["delivery", "sweep"]) {
+        const s = open(kind);
+        const id = await start(s);
+        s.app.owner.decide(id, "allow_once");
+        s.app.pending.claimDelivery(id, [CALENDAR_REQUEST_ITEM]);
+        damage(s, id);
+        if (how === "delivery") expect(s.app.pending.clearFinished(id)).toBe(true); else s.app.pending.sweep();
+        expectNothing(s, id, "delivered");
+      }
+    });
+    it("a failed cleanup of the question or of an item takes the denial back", async () => {
+      for (const [table, column] of [["pending_requests", "question"], ["pending_items", "description"]]) {
+        const s = open(kind);
+        const id = await start(s);
+        damage(s, id);
+        const before = everything(s.app);
+        s.app.db.exec(`CREATE TRIGGER text_stays BEFORE UPDATE OF ${column} ON ${table} BEGIN SELECT RAISE(IGNORE); END`);
+        expect(() => s.app.owner.decide(id, "deny")).toThrow("could not remove the content");
+        expect(everything(s.app)).toBe(before);
+      }
+    });
+    it("a denial of one item copies no question while another item is open", async () => {
+      const s = open(kind);
+      const id = await start(s);
+      damage(s, id);
+      s.app.db.prepare("INSERT INTO pending_items (request_id, resource, description, reason, state) VALUES (?, 'gcal:other', 'd', 'r', 'pending')").run(id);
+      s.app.owner.decide(id, "deny", "gcal:other");
+      expect(s.app.pending.peek(id)!.items.map((item) => item.state)).toEqual(["pending", "denied"]);
+      expect(detailIn(JSON.stringify(s.app.audit.tail(50)))).toBeNull();
+    });
+  });
   it("the pages, the CLI and the logs show it with no details and no JSON", async () => {
     const logs = (["log", "warn", "error"] as const).map((name) => vi.spyOn(console, name).mockImplementation(() => undefined));
     const s = open(kind);

@@ -243,7 +243,10 @@ describe("the Drive default without a rule for any kind of request (m1)", () => 
   });
   it("other rules keep the text", () => {
     for (const rules of [[["codex", FINANCE, "allow", "read"]], [["claude-code", ALL, "allow", "read"]]] as Rule[][]) expect(drive(rules)).toContain("Folders only</option>");
-    expect(drive([["codex", ALL, "ask"], ["codex", ALL, "allow", "read"]])).not.toMatch(/selected[^>]*>No default|Folders only/);
+    const saved = drive([["codex", ALL, "ask"], ["codex", ALL, "allow", "read"]]);
+    expect(saved).toContain('<option value="ask" selected>Ask me</option>');
+    expect(saved).toContain('<option value="remove">No default</option>');
+    expect(saved).not.toMatch(/selected[^>]*>No default|Folders only/);
   });
 });
 

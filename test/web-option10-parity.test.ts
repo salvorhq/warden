@@ -367,8 +367,8 @@ describe("two agents with the same name show their agent ID on each page (round 
     expect(between(page, '<section class="panel feature"', "</section>")).toContain("Work Bot (work-bot)</span>");
     const recent = between(page, '<ul class="recent-list">', "</ul>");
     for (const id of ["work-bot", "work_bot"]) {
-      expect(recent).toContain(`Work Bot (${id}) · Personal Vault`);
-      expect(recent).toContain("Asked for");
+      const row = recent.split("</li>").find(part => part.includes(`Work Bot (${id}) · Personal Vault`));
+      expect(row).toContain("Asked for");
     }
     expect(page).not.toMatch(BARE);
   });
@@ -528,7 +528,7 @@ describe("the Agents page", () => {
     expect(rows([row({ id: HOST_ID, label: "ChatGPT" })])).not.toContain("Ag 515fb3d9");
   });
 
-  it("a row has the badge, the rule count, Copy MCP URL, Manage and Revoke, in plain words", () => {
+  it("an agent row shows the status, rule count and actions", () => {
     const rule = (agent: string) => ({ agent }) as RuleRow;
     const page = rows([row({})], [rule("codex"), rule("*")]);
     const line = between(page, '<tr>\n<td><div class="agent-id">', "</tr>");
@@ -649,7 +649,7 @@ describe("the Activity page", () => {
 });
 
 describe("the Settings page", () => {
-  it("has the account, preferences, export and shortcut cards", async () => {
+  it("shows the account, tool changes, audit export and keyboard shortcuts", async () => {
     const page = await open().text("/settings");
     for (const title of ["Account", "Audit log", "Account data"]) expect(page).toContain(`<h2>${title}</h2>`);
     expect(page).toContain('<h2 id="trust-title">Tool changes</h2>');

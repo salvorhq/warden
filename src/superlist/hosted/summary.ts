@@ -1,4 +1,5 @@
 import { neutralizeQuoteLookalikes, oneLine } from "../../text.js";
+import { readWords as sharedWords } from "../summary.js";
 import { INBOX, LISTS_ITEM, listIdOf, SEARCH_ITEM } from "../types.js";
 import type { SuperlistOperation } from "./types.js";
 
@@ -25,4 +26,9 @@ export function itemWords(item: string): string {
 export function readWords({ item, call }: Pick<SuperlistOperation, "item" | "call">): string {
   if (call?.tool === "superlist_search") return `Search Superlist for ${quoted(call.query)}: names of tasks and lists only`;
   return !call && item === SEARCH_ITEM ? `${itemWords(item)} (Warden removed the search text when the request finished)` : itemWords(item);
+}
+
+/** Only the owner view uses the temporary name, always with the full ID: two lists can have the same name. Stored items and agent responses use only the ID. */
+export function ownerWords(op: SuperlistOperation): string {
+  return op.call?.tool === "superlist_get_list" && typeof op.listName === "string" ? sharedWords.list(op.listName, op.call.list) : readWords(op);
 }

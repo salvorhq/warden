@@ -279,7 +279,7 @@ describe("the route table", () => {
       "agents": async () => { expect((await get("/agents")).status).toBe(200); },
       "agents.create": async () => { expect((await post("/agents", { id: "new-agent" })).status).toBe(200); },
       "agents.rotate": async () => { expect((await post("/agents/rotate", { agent: "new-agent", confirmed: "1" })).body).toContain("Token for"); },
-      "agents.settings": async () => { expect((await post("/agents/settings", { agent: "new-agent", approval_hold: "5" })).headers.location).toBe("/agents?ok=settings-saved"); },
+      "agents.settings": async () => { expect((await post("/agents/settings", { agent: "new-agent", revision: app.webhooks!.settings("new-agent")!.revision, approval_hold: "5" })).headers.location).toBe("/agents?ok=settings-saved"); },
       "agents.webhook.remove": async () => { expect((await post("/agents/webhook/remove", { agent: "new-agent", confirmed: "1" })).status).toBe(404); },
       "agents.remove": async () => { expect((await post("/agents/remove", { agent: "new-agent", confirmed: "1" })).headers.location).toBe("/agents?ok=agent-removed"); },
       "devices": async () => { expect((await get("/devices")).body).toContain("No paired iPhones"); },

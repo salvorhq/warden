@@ -1,5 +1,5 @@
 import type { AuditLog, WebhookDelivery } from "../audit.js";
-import type { ClaimedOutcome, OutcomeEvent, RequestOutcomes } from "../request-outcomes.js";
+import { MAX_OPEN, type ClaimedOutcome, type OutcomeEvent, type RequestOutcomes } from "../request-outcomes.js";
 import { addressesOf, permitted, postOnce, type PostResult, type ResolveHost } from "./webhook-target.js";
 import { signatureOf, type WebhookStore } from "./webhooks.js";
 
@@ -27,7 +27,6 @@ export interface DispatcherDeps {
   expire: () => void;
 }
 
-const MAX_OPEN = 4;
 const PRUNE_MS = 60 * 60 * 1000;
 /** A fixed line. An error text can hold a URL. */
 const report = (what: string): void => { try { console.error(`[warden] request outcome: ${what}`); } catch { /* Diagnostics must not stop the server. */ } };
@@ -79,22 +78,27 @@ export class OutcomeDispatcher {
   }
 
   private async attempt(seq: number): Promise<void> {
-    const event = this.deps.outcomes.claim(seq);
+    // The entry of a lost attempt and the claim of the next one are one transaction.
+    const event = this.deps.transaction(() => this.deps.outcomes.claim(seq, (lost) => this.log(lost, { outcome: "interrupted", retry: true })));
     if (!event) return;
     const result = await this.deliver(event);
-    // The owner changed or removed the webhook before the request left. There was no attempt.
-    if (!result) return;
-    const delivery: WebhookDelivery = { event_id: event.event_id, attempt: event.attempts, outcome: result.outcome, ...(result.http_status !== undefined ? { http_status: result.http_status } : {}) };
+    // Nothing left: the owner changed or removed the webhook, or the server stops. There was no attempt.
+    if (!result) return this.deps.outcomes.release(event);
     this.deps.transaction(() => {
       this.deps.outcomes.finish(event, result.outcome === "delivered" ? "delivered" : result.retry ? "retry" : "failed", { soon: result.outcome === "interrupted" });
-      this.deps.audit.append({ ts: this.now().toISOString(), agent: event.agent, tool: "webhook_delivery", question: null, purpose: null, task_id: null, jev: null, items: [],
-        approval_path: "none", weak: false, status: result.outcome === "delivered" ? "ok" : "failed", request_id: event.request_id, webhook: delivery });
+      this.log(event, result);
     });
+  }
+
+  private log(event: OutcomeEvent, result: PostResult): void {
+    const webhook: WebhookDelivery = { event_id: event.event_id, attempt: event.attempts, outcome: result.outcome, ...(result.http_status !== undefined ? { http_status: result.http_status } : {}) };
+    this.deps.audit.append({ ts: this.now().toISOString(), agent: this.deps.outcomes.agentOf(event.seq) ?? event.agent, tool: "webhook_delivery", question: null, purpose: null, task_id: null, jev: null, items: [],
+      approval_path: "none", weak: false, status: result.outcome === "delivered" ? "ok" : "failed", request_id: event.request_id, webhook });
   }
 
   private now(): Date { return this.options.now?.() ?? new Date(); }
 
-  /** undefined: nothing was sent, because the webhook is not the one of the event any more. */
+  /** undefined: nothing was sent, because the webhook of the event is gone or the server stops. A rename of the agent keeps the webhook. */
   private async deliver(event: ClaimedOutcome): Promise<PostResult | undefined> {
     const limit = new AbortController();
     const timer = setTimeout(() => limit.abort(), this.options.attemptMs ?? 5_000);
@@ -103,15 +107,15 @@ export class OutcomeDispatcher {
     ended.catch(() => undefined);
     const unreadable: PostResult = { outcome: "config_unreadable", retry: false };
     try {
-      const first = this.deps.webhooks.target(event.agent, event.webhook_id);
+      const first = this.deps.webhooks.target(event.webhook_id);
       if (first === undefined) return undefined;
       if (first === null) return unreadable;
       let addresses: string[];
       try { addresses = await Promise.race([addressesOf(first.url, this.options.resolve), ended]); }
-      catch { return this.stop.signal.aborted ? { outcome: "interrupted", retry: true } : { outcome: limit.signal.aborted ? "timeout" : "network_error", retry: true }; }
+      catch { return this.stop.signal.aborted ? undefined : { outcome: limit.signal.aborted ? "timeout" : "network_error", retry: true }; }
       // The settings of now, after the lookup. From here to the connection there is no wait.
       if (!this.deps.outcomes.live(event)) return undefined;
-      const target = this.deps.webhooks.target(event.agent, event.webhook_id);
+      const target = this.deps.webhooks.target(event.webhook_id);
       if (target === undefined) return undefined;
       if (target === null) return unreadable;
       if (!permitted(addresses, target.allowPrivate)) return { outcome: "blocked_address", retry: false };
@@ -121,7 +125,8 @@ export class OutcomeDispatcher {
         "Content-Type": "application/json", "User-Agent": "Warden-Webhook/1", "X-Warden-Event-Id": event.event_id,
         "X-Warden-Timestamp": timestamp, "X-Warden-Signature": signatureOf(target.secret, timestamp, body),
       }, { signal, ca: this.options.ca });
-      return this.stop.signal.aborted && result.outcome === "timeout" ? { outcome: "interrupted", retry: true } : result;
+      if (!this.stop.signal.aborted || result.outcome !== "timeout") return result;
+      return result.unsent ? undefined : { outcome: "interrupted", retry: true };
     } finally { clearTimeout(timer); }
   }
 

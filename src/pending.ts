@@ -316,11 +316,11 @@ export class PendingStore {
       .filter((request) => request.payload?.connector === connector && request.items.every((item) => item.state === "pending"));
   }
 
-  /** The oldest request with this read key that nobody answered yet, not older than `since`. Read only: it leaves out a due request. */
-  waitingRead(agent: string, readKey: string, since: string): PendingRequest | undefined {
+  /** The requests with this read key that nobody answered yet, the oldest first, not older than `since`. Read only: it leaves out a due request. */
+  waitingReads(agent: string, readKey: string, since: string): PendingRequest[] {
     const rows = statement(this.db, "SELECT * FROM pending_requests WHERE agent = ? AND read_key = ? AND expires_at > ? AND created_at >= ? ORDER BY created_at, rowid")
       .all(agent, readKey, this.now().toISOString(), since) as StoredRequest[];
-    return rows.map((row) => this.readRequest(row, false)).find((request) => request.items.length > 0 && request.items.every((item) => item.state === "pending"));
+    return rows.map((row) => this.readRequest(row, false)).filter((request) => request.items.length > 0 && request.items.every((item) => item.state === "pending"));
   }
 
   /** Applies each due expiry now. Expiry is lazy, so without this call the agent of a forgotten request never hears that it is over. */

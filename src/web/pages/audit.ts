@@ -12,9 +12,9 @@ export const AUDIT_KINDS = { all: "Everything", requests: "Requests", approvals:
 export type AuditKind = keyof typeof AUDIT_KINDS;
 export { auditKind };
 
-/** The "Kind" filter. An answer that approved one item and denied another is an approval and a denial. A partial delivery stays one while another item waits. */
+/** The "Kind" filter. An attempt of a webhook is no request of an agent, so only "Everything" has it. An answer that approved one item and denied another is an approval and a denial. A partial delivery stays one while another item waits. */
 export const matchesKind = (entry: AuditEntry, kind: AuditKind, wait?: WaitLookup): boolean =>
-  kind === "all" || auditKind(entry, wait) === kind || ((kind === "approvals" || kind === "denials") && partlyApproved(entry)) || (kind === "partial" && partlyAllowed(entry));
+  kind === "all" || entry.tool !== "webhook_delivery" && (auditKind(entry, wait) === kind || ((kind === "approvals" || kind === "denials") && partlyApproved(entry)) || (kind === "partial" && partlyAllowed(entry)));
 
 /** The "Decision or status" filter. Each key is an ActivityDecision, the value behind the label of an entry. "ask" is wider: every entry that asked the owner. An entry with more than one result also matches the decisions of its items. */
 export const AUDIT_DECISIONS = { allow: "Allowed by a rule", no_approval: "No approval needed", ask: "Asked you", deny: "Denied by a rule", approved: "Approved by you", refused: "Denied by you", chat: "Approved in chat", chat_denied: "Denied in chat", partial: "Partially allowed", waiting: "Waiting", expired: "Expired", denied: "Denied", mixed: "Partially approved", withdrawn: "Withdrawn", rule: "Rule changes" } as const;

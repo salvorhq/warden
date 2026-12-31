@@ -1,3 +1,5 @@
+import { REQUEST_RESOLVED } from "./request-resolved.js";
+
 /** the sources that a session can offer. App.enabledSources() reads the same signals as the tool families. */
 export const SOURCES = ["vault", "whatsapp", "email", "granola", "notion", "calendar", "drive", "superlist", "beeper"] as const;
 export type SourceId = typeof SOURCES[number];
@@ -51,7 +53,8 @@ export function buildInstructions(enabled: Iterable<SourceId>, options: { google
     (options.googleListed ? "The owner can answer in Warden, or, for a read, in a form when your client supports forms. " : "The owner can answer in Warden, or in a form when your client supports forms. ") +
     (options.googleListed ? "A change that needs approval waits a short time for the owner, and then returns its pending request. Do not send the same change again: after the approval, a repeat makes another request. " +
       "Do not call check_request while the original call is still open. Call it only for a request that already returned pending. " +
-      "When a request has an answer, Warden can send a notifications/message from warden.requests, or a webhook that the owner set. Each one is only a signal. Without them, call check_request after the owner answers. " : "") +
+      "A read that you ask the owner about in chat waits the same short time. The same read with the same purpose keeps the request that still waits, so a repeat does not ask the owner again. " +
+      `When a request has an answer, Warden can send ${REQUEST_RESOLVED}, or a webhook that the owner set. Each one is only a signal. Without them, call check_request after the owner answers. ` : "") +
     "Then call check_request for that request. Never assume approval. " +
     "Never use another source to bypass an approval or access restriction. " +
     "These rules apply to private data, not ordinary project code or public research. " +

@@ -43,7 +43,7 @@ export interface LocalAdmin {
 const localAgentSettings = (webhooks: WebhookStore): Required<Pick<AgentsAdmin, "settings" | "saveSettings" | "removeWebhook">> => ({
   settings: async (id) => webhooks.settings(id),
   saveSettings: (id, input, authorized) => webhooks.save(id, input, authorized),
-  removeWebhook: async (id) => webhooks.remove(id),
+  removeWebhook: async (id, revision) => webhooks.remove(id, revision),
 });
 
 export function localAdmin(app: App, options: LocalAdminOptions): LocalAdmin {

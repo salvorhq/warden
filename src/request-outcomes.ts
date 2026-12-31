@@ -24,12 +24,15 @@ export interface OutcomeEvent { seq: number; event_id: string; request_id: strin
 /** The claim of one attempt. `lease` identifies it, so a late result of an older attempt changes nothing. */
 export interface ClaimedOutcome extends OutcomeEvent { webhook_id: string; lease: string }
 
-interface BacklogEvent { event_id: string; status: OutcomeStatus; body: string; recorded_at: string }
+/** `webhook_id`: the webhook of the agent at the time of the event. null: it had none. */
+interface BacklogEvent { event_id: string; status: OutcomeStatus; body: string; recorded_at: string; webhook_id: string | null }
 
 const EVENT = "seq, event_id, request_id, agent, status, body, webhook_id, attempts";
 /** The number of attempts for one event, and the wait after each failed one. */
 export const MAX_ATTEMPTS = 5;
 export const RETRY_AFTER_MS: readonly number[] = Object.freeze([5_000, 30_000, 120_000, 600_000]);
+/** The attempts that can be open at the same time, in all processes together. One agent has at most one. */
+export const MAX_OPEN = 4;
 const LEASE_MS = 30_000;
 
 export class RequestOutcomes implements OutcomeSink {
@@ -43,9 +46,9 @@ export class RequestOutcomes implements OutcomeSink {
     if (!agent || request.created_at < agent.created_at) return;
     const event_id = `evt_${randomBytes(18).toString("base64url")}`;
     const body: OutcomeBody = { event_id, request_id: request.id, agent_id: request.agent, status, resolved_at: resolvedAt };
-    const event: BacklogEvent = { event_id, status, body: JSON.stringify(body), recorded_at: this.now().toISOString() };
+    const event: BacklogEvent = { event_id, status, body: JSON.stringify(body), recorded_at: this.now().toISOString(), webhook_id: this.webhookOf(request.agent) };
     // A nested transaction: a failure of the outbox takes back its own write only, and the decision still commits.
-    try { this.db.transaction(() => this.insert(request.id, request.agent, event, false))(); }
+    try { this.db.transaction(() => this.insert(request.id, request.agent, event))(); }
     catch {
       const row = statement(this.db, "SELECT outcome_backlog FROM pending_requests WHERE id = ?").get(request.id) as { outcome_backlog: string | null } | undefined;
       const kept = [...readBacklog(row?.outcome_backlog ?? null), event];
@@ -54,10 +57,13 @@ export class RequestOutcomes implements OutcomeSink {
     }
   }
 
-  /** `late`: the event comes from the backlog. It goes only to a webhook that the agent had at the time of the event. */
-  private insert(requestId: string, agent: string, event: BacklogEvent, late: boolean): void {
-    const webhook = statement(this.db, "SELECT id, created_at FROM agent_webhooks WHERE agent = ?").get(agent) as { id: string; created_at: string } | undefined;
-    const target = webhook && (!late || webhook.created_at <= event.recorded_at) ? webhook.id : null;
+  private webhookOf(agent: string): string | null {
+    return (statement(this.db, "SELECT id FROM agent_webhooks WHERE agent = ?").get(agent) as { id: string } | undefined)?.id ?? null;
+  }
+
+  /** The event goes only to the webhook that the agent had at the time of the event. An event from the backlog can find another one, or none. */
+  private insert(requestId: string, agent: string, event: BacklogEvent): void {
+    const target = event.webhook_id !== null && event.webhook_id === this.webhookOf(agent) ? event.webhook_id : null;
     statement(this.db, "INSERT INTO request_outcomes (event_id, request_id, agent, status, body, recorded_at, webhook_id, webhook_state) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
       .run(event.event_id, requestId, agent, event.status, event.body, event.recorded_at, target, target === null ? "none" : "waiting");
   }
@@ -74,7 +80,7 @@ export class RequestOutcomes implements OutcomeSink {
           const events = readBacklog(row.outcome_backlog);
           const agent = statement(this.db, "SELECT created_at FROM agents WHERE id = ?").get(row.agent) as { created_at: string } | undefined;
           const known = agent !== undefined && row.created_at >= agent.created_at;
-          if (known) for (const event of events) this.insert(id, row.agent, event, true);
+          if (known) for (const event of events) this.insert(id, row.agent, event);
           statement(this.db, "UPDATE pending_requests SET outcome_backlog = NULL WHERE id = ?").run(id);
           return known ? events.length : 0;
         }).immediate();
@@ -101,15 +107,22 @@ export class RequestOutcomes implements OutcomeSink {
 
   /**
    * Takes one attempt. The guarded update lets one process win. undefined: another process has it, it is over, or its webhook is not the
-   * webhook of the agent any more. A last attempt with no result, such as after a crash, ends the event as failed.
+   * webhook of the agent any more. It also gives undefined while the agent has an open attempt, or while MAX_OPEN attempts are open.
+   * `lost` gets the event, in this transaction, when its attempt before this one ended with no result, such as after a crash. That attempt
+   * counts, because its message can have left. After the last one, the event ends as failed.
    */
-  claim(seq: number): ClaimedOutcome | undefined {
+  claim(seq: number, lost: (event: OutcomeEvent) => void = () => undefined): ClaimedOutcome | undefined {
     return this.db.transaction(() => {
       const time = this.now().getTime();
       const now = new Date(time).toISOString();
       const event = statement(this.db, `SELECT ${EVENT} FROM request_outcomes WHERE seq = ? AND webhook_state = 'waiting' AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
         AND (lease_until IS NULL OR lease_until <= ?)`).get(seq, now, now) as OutcomeEvent | undefined;
       if (!event) return undefined;
+      const open = statement(this.db, "SELECT count(*) AS total, count(CASE WHEN agent = ? THEN 1 END) AS own FROM request_outcomes WHERE webhook_state = 'waiting' AND lease_until > ?")
+        .get(event.agent, now) as { total: number; own: number };
+      if (open.own > 0 || open.total >= MAX_OPEN) return undefined;
+      // finish() and release() clear the lease, so a lease that is still here has no result.
+      if (statement(this.db, "SELECT 1 FROM request_outcomes WHERE seq = ? AND lease_until IS NOT NULL").get(seq)) lost(event);
       const end = (state: "cancelled" | "failed") => { statement(this.db, "UPDATE request_outcomes SET webhook_state = ?, lease_until = NULL, next_attempt_at = NULL WHERE seq = ?").run(state, seq); return undefined; };
       if (event.webhook_id === null || !this.current(event.agent, event.webhook_id)) return end("cancelled");
       if (event.attempts >= MAX_ATTEMPTS) return end("failed");
@@ -127,6 +140,17 @@ export class RequestOutcomes implements OutcomeSink {
   live(claimed: ClaimedOutcome): boolean {
     return statement(this.db, `SELECT 1 FROM request_outcomes o JOIN agent_webhooks w ON w.agent = o.agent AND w.id = o.webhook_id
       WHERE o.seq = ? AND o.webhook_state = 'waiting' AND o.attempts = ? AND o.lease_until = ?`).get(claimed.seq, claimed.attempts, claimed.lease) !== undefined;
+  }
+
+  /** Gives back a claim that sent nothing. It does not count as an attempt. */
+  release(claimed: ClaimedOutcome): void {
+    statement(this.db, `UPDATE request_outcomes SET attempts = attempts - 1, lease_until = NULL
+      WHERE seq = ? AND webhook_state = 'waiting' AND attempts = ? AND lease_until = ?`).run(claimed.seq, claimed.attempts, claimed.lease);
+  }
+
+  /** The ID of the agent now. A rename can come during an attempt. undefined: the event is gone with its agent. */
+  agentOf(seq: number): string | undefined {
+    return (statement(this.db, "SELECT agent FROM request_outcomes WHERE seq = ?").get(seq) as { agent: string } | undefined)?.agent;
   }
 
   /** Stores the result of an attempt. `retry`: another attempt can help. It changes nothing when the event is over or another attempt has it. */

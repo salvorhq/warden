@@ -85,12 +85,17 @@ function listed(name: string, tool: RegisteredTool): Tool {
  * Call it before the first registerTool of a session server. It records each tool of the session in registration order.
  * The returned function replaces the tools/list handler of the SDK with one that reads the kept JSON Schemas.
  * A disabled tool is not in the list, as before.
+ * `onCall` runs right before the handler of a tool, with the arguments that its schema checked and completed.
  */
-export function trackTools(server: McpServer): { install(onList?: () => void): void; list(): Tool[]; warm(): Tool[] } {
+export function trackTools(server: McpServer, onCall?: (name: string, args: Record<string, unknown>, extra: object) => void): { install(onList?: () => void): void; list(): Tool[]; warm(): Tool[] } {
   const tools: Array<[string, RegisteredTool]> = [];
   const register = server.registerTool.bind(server) as (...args: unknown[]) => RegisteredTool;
-  (server as { registerTool: unknown }).registerTool = (name: string, ...rest: unknown[]) => {
-    const tool = register(name, ...rest);
+  (server as { registerTool: unknown }).registerTool = (name: string, config: unknown, handler: (...given: unknown[]) => unknown) => {
+    // The SDK calls the handler with (args, extra), or with (extra) for a tool with no input schema.
+    const tool = register(name, config, !onCall ? handler : (...given: unknown[]) => {
+      onCall(name, given.length > 1 ? given[0] as Record<string, unknown> : {}, given.at(-1) as object);
+      return handler(...given);
+    });
     tools.push([name, tool]);
     return tool;
   };

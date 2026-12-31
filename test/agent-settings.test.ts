@@ -11,6 +11,7 @@ import { ensureWebToken } from "../src/web/auth.js";
 import { startWeb, type WebServer } from "../src/web/server.js";
 import { headline, statusText } from "../src/web/activity.js";
 import { agentUsage } from "../src/web/pages/agents.js";
+import { AUDIT_KINDS, matchesKind, type AuditKind } from "../src/web/pages/audit.js";
 import { makeApp } from "./helpers.js";
 
 /** HAR-144: only the owner can see and change the approval settings of an agent, in the web app and with the local command. */
@@ -34,7 +35,8 @@ describe("the web app", () => {
     req.on("error", reject).end(body);
   });
   const token = (html: string) => /name="csrf" value="([^"]+)"/.exec(html)![1]!;
-  const settings = (more: Record<string, string>) => send("POST", "/agents/settings", { csrf, agent: "bot", approval_hold: "10", webhook_url: "", webhook_secret: "", ...more });
+  const revision = () => app.webhooks!.settings("bot")!.revision;
+  const settings = (more: Record<string, string>) => send("POST", "/agents/settings", { csrf, agent: "bot", revision: revision(), approval_hold: "10", webhook_url: "", webhook_secret: "", ...more });
 
   beforeEach(async () => {
     app = makeApp();
@@ -112,7 +114,7 @@ describe("the web app", () => {
 
   it("removes the webhook after a question", async () => {
     await app.webhooks!.save("bot", { webhookUrl: URL_1, webhookSecret: SECRET, allowPrivate: true });
-    const ask = await send("POST", "/agents/webhook/remove", { csrf, agent: "bot" });
+    const ask = await send("POST", "/agents/webhook/remove", { csrf, agent: "bot", revision: revision() });
     expect(ask.body).toContain("Remove the webhook of Bot?");
     expect(app.webhooks!.settings("bot")!.webhook).not.toBeNull();
     const fields = Object.fromEntries([...ask.body.matchAll(/<input type="hidden" name="([^"]+)" value="([^"]*)"/g)].map((m) => [m[1]!, m[2]!]));
@@ -122,7 +124,7 @@ describe("the web app", () => {
   });
 
   it("refuses a request without the session, without the CSRF token, and with the token of an agent", async () => {
-    const form = { csrf, agent: "bot", approval_hold: "0", webhook_url: "" };
+    const form = { csrf, agent: "bot", revision: revision(), approval_hold: "0", webhook_url: "" };
     const agentToken = app.agents.rotate("bot");
     for (const path of ["/agents/settings", "/agents/webhook/remove"]) {
       expect((await send("POST", path, form, "")).status).not.toBe(200);
@@ -131,6 +133,50 @@ describe("the web app", () => {
     }
     expect(app.webhooks!.settings("bot")!.hold).toBeNull();
     expect((await settings({ agent: "nobody" })).status).toBe(404);
+  });
+
+  it("a form that is older than the webhook or the agent changes nothing, and the page shows the settings of now", async () => {
+    await app.webhooks!.save("bot", { webhookUrl: URL_1, webhookSecret: SECRET, allowPrivate: true });
+    const page = (await send("GET", "/agents")).body;
+    const dialog = /<dialog id="settings-bot"[\s\S]*?<\/dialog>/.exec(page)![0];
+    const old = /name="revision" value="([^"]+)"/.exec(dialog)![1]!;
+    expect(old).toBe(revision());
+    // A form that failed keeps the revision that the owner saw.
+    const failed = await settings({ approval_hold: "56", revision: old });
+    expect(/<dialog id="settings-bot"[\s\S]*?<\/dialog>/.exec(failed.body)![0]).toContain(`name="revision" value="${old}"`);
+    app.webhooks!.remove("bot", old);
+    const stale = { revision: old, approval_hold: "3", webhook_url: URL_1, webhook_secret: SECRET, webhook_allow_private: "1" };
+    const reply = await settings(stale);
+    expect(reply.status).toBe(409);
+    expect(reply.body).toContain("The settings changed at the same time.");
+    expect(reply.body).not.toContain("data-retry");
+    expect(app.webhooks!.settings("bot")).toMatchObject({ hold: null, webhook: null });
+    app.agents.remove("bot");
+    app.agents.add("bot");
+    expect((await settings({ ...stale, webhook_url: "" })).status).toBe(409);
+    expect((await settings({ revision: "" })).status).toBe(409);
+    await app.webhooks!.save("bot", { webhookUrl: URL_1, webhookSecret: SECRET, allowPrivate: true });
+    expect((await send("POST", "/agents/webhook/remove", { csrf, agent: "bot", revision: old, confirmed: "1" })).status).toBe(409);
+    expect(app.webhooks!.settings("bot")).toMatchObject({ hold: null, webhook: { url: URL_1 } });
+  });
+
+  it("the page with a made secret has its explanation behind the info button, and says in view that it shows only once", async () => {
+    const made = await settings({ webhook_url: URL_1, webhook_allow_private: "1" });
+    const card = /<section class="card" id="new-webhook-secret">[\s\S]*?<\/section>/.exec(made.body)![0];
+    expect(card).toContain("Shown only once");
+    expect(card).toMatch(/id="new-webhook-secret-info" hidden><p>Copy the secret now/);
+    expect(card.match(/<p>/g)).toHaveLength(1);
+  });
+
+  it("Activity shows the attempts of a webhook in Everything only", async () => {
+    const entry = { ts: new Date().toISOString(), agent: "bot", tool: "webhook_delivery" as const, question: null, purpose: null, task_id: null, jev: null, items: [], approval_path: "none" as const, weak: false, request_id: "req_a" };
+    app.audit.append({ ...entry, status: "ok", webhook: { event_id: "evt_a", attempt: 2, outcome: "delivered" } });
+    app.audit.append({ ...entry, status: "failed", webhook: { event_id: "evt_a", attempt: 1, outcome: "timeout" } });
+    for (const { entry } of app.audit.tail(2)) for (const kind of Object.keys(AUDIT_KINDS) as AuditKind[]) expect(matchesKind(entry, kind)).toBe(kind === "all");
+    for (const [kind, count] of [["all", 2], ["requests", 0]] as const) {
+      const { body } = await send("GET", `/audit?view=flat&kind=${kind}`);
+      expect(body.match(/<li class="entry">/g) ?? []).toHaveLength(count);
+    }
   });
 
   it("a session that ends during the lookup of the host changes nothing", async () => {

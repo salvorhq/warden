@@ -12,7 +12,7 @@ import type { AuditEntry } from "../audit.js";
 import type { DeviceStore } from "../device-pairing.js";
 import type { ChainStatus } from "../application/audit-chain.js";
 import { OwnerDecisionError, withdrawableItems, withdrawalVersion } from "../application/lifecycle.js";
-import { AgentSettingsError, SettingRefusedError, type AdminApi, type AgentSettings, type AgentSettingsSaved } from "../ports/admin.js";
+import { AgentSettingsChangedError, AgentSettingsError, SettingRefusedError, type AdminApi, type AgentSettings, type AgentSettingsSaved } from "../ports/admin.js";
 import type { AssetManifest } from "../ports/assets.js";
 import type { OwnerAuth, OwnerRequest, OwnerSession } from "../ports/auth.js";
 import { isRuleOf, RuleChangedError, RuleConflictError, type RuleRow } from "../rules.js";
@@ -1176,19 +1176,23 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
       const hold = (c.form!.get("approval_hold") ?? "").trim();
       const url = c.form!.get("webhook_url") ?? "";
       const allowPrivate = c.form!.get("webhook_allow_private") === "1";
+      // The settings that the owner saw. A form without it is stale too.
+      const revision = c.form!.get("revision") ?? "";
       const wrong = async (field: AgentSettingsError["field"], message: string) => {
         await c.current();
-        return agentsList(c, 400, null, { settingsForm: { agent: id, hold, url, allowPrivate, error: { field, message } } });
+        return agentsList(c, 400, null, { settingsForm: { agent: id, revision, hold, url, allowPrivate, error: { field, message } } });
       };
       if (hold && !/^\d{1,4}$/.test(hold)) return wrong("approval_hold", "Use a whole number for the wait.");
       let lost: { error: unknown } | undefined;
       let saved: AgentSettingsSaved;
       try {
-        saved = await admin.agents.saveSettings(id, { hold: hold ? Number(hold) : null, webhookUrl: url, webhookSecret: c.form!.get("webhook_secret") ?? "", allowPrivate },
+        saved = await admin.agents.saveSettings(id, { revision, hold: hold ? Number(hold) : null, webhookUrl: url, webhookSecret: c.form!.get("webhook_secret") ?? "", allowPrivate },
           // The lookup of the webhook host takes time. A session that ended during it changes nothing.
           async () => { try { await c.current(); } catch (error) { lost = { error }; throw error; } });
       } catch (error) {
         if (lost) throw lost.error;
+        // The page then shows the settings of now, not the typed values.
+        if (error instanceof AgentSettingsChangedError) return agentRefusal(c, 409, error.message);
         if (error instanceof AgentSettingsError) return wrong(error.field, error.message);
         return agentFailure(c, error);
       }
@@ -1211,11 +1215,12 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
       if (!agent) return agentRefusal(c, 404, "This agent does not exist.");
       const name = isConfirmed(c) ? "" : await nameInQuestion(agent);
       await c.current();
-      if (!isConfirmed(c)) return askFirst(c, "agents", { question: removeWebhookQuestion(name), label: "Remove webhook", fields: keep(c, "agent") });
+      if (!isConfirmed(c)) return askFirst(c, "agents", { question: removeWebhookQuestion(name), label: "Remove webhook", fields: keep(c, "agent", "revision") });
       let removed: boolean;
       try {
-        removed = await admin.agents.removeWebhook(id);
+        removed = await admin.agents.removeWebhook(id, c.form!.get("revision") ?? "");
       } catch (error) {
+        if (error instanceof AgentSettingsChangedError) return agentRefusal(c, 409, error.message);
         return agentFailure(c, error);
       }
       return removed ? redirect(c.res, "/agents?ok=webhook-removed") : agentRefusal(c, 404, "This agent has no webhook.");

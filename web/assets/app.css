@@ -302,6 +302,8 @@ dialog > .between:first-child { margin-bottom: 15px }
 .setting { display: grid; gap: 7px; min-width: 0 }
 .setting.check { display: flex; align-items: center; gap: 10px }
 .setting [aria-invalid] { border-color: var(--red) }
+#new-webhook-secret .info-title { flex-wrap: wrap }
+#new-webhook-secret .info-title > :not(h2) { flex: none }
 form:not(.inline,.actions,.inline-form) { display: grid; gap: 16px }
 form .actions { margin-top: 10px }
 

@@ -1,13 +1,14 @@
 import { spawn } from "node:child_process";
 import { createHmac } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AgentStore } from "../src/agents.js";
 import { SqliteAuditLog } from "../src/audit.js";
 import { openDb } from "../src/db.js";
-import { AgentSettingsError } from "../src/ports/admin.js";
+import { PendingStore } from "../src/pending.js";
+import { AgentSettingsChangedError, AgentSettingsError } from "../src/ports/admin.js";
 import { RequestOutcomes, RETRY_AFTER_MS } from "../src/request-outcomes.js";
 import { OutcomeDispatcher, type DispatcherOptions } from "../src/runtime/outcome-dispatcher.js";
 import { classifyAddress, parseWebhookUrl, permitted, resultOf, WebhookUrlError } from "../src/runtime/webhook-target.js";
@@ -29,7 +30,7 @@ function setup(resolve: (host: string) => Promise<string[]> = async () => ["127.
   const clock = { now: new Date("2026-12-31T21:00:00.000Z") };
   const now = () => clock.now;
   const agents = new AgentStore(db, { now });
-  agents.add("bot");
+  if (!agents.get("bot")) agents.add("bot");
   const outcomes = new RequestOutcomes(db, now, () => undefined);
   const lookup = { resolve };
   const webhooks = new WebhookStore({ db, dir: join(dir, "webhooks"), agents, outcomes, now, resolve: (host) => lookup.resolve(host) });
@@ -260,6 +261,102 @@ describe("the attempts", () => {
     expect(s.hook.got).toHaveLength(1);
   });
 
+  it("two dispatchers never have two open attempts for one agent, or more than four in total", async () => {
+    const s = await delivery(() => "hang", { attemptMs: 60_000 });
+    const other = s.dispatcher({ ca: s.hook.ca, attemptMs: 60_000 });
+    s.record("req_a1"); s.record("req_a2");
+    s.d.tick(); other.tick();
+    await vi.waitFor(() => expect(s.hook.got).toHaveLength(1));
+    expect(s.rows().map((row) => row.attempts)).toEqual([1, 0]);
+    for (const id of ["b", "c", "d", "e"]) {
+      s.agents.add(id);
+      await s.webhooks.save(id, { webhookUrl: s.hook.url, webhookSecret: SECRET, allowPrivate: true });
+      s.later(10);
+      s.record(`req_${id}`, "approved", id);
+    }
+    s.d.tick(); other.tick(); s.d.tick(); other.tick();
+    await vi.waitFor(() => expect(s.hook.got).toHaveLength(4));
+    expect(s.rows().map((row) => row.attempts)).toEqual([1, 0, 1, 1, 1, 0]);
+    // The claim itself refuses, also with no dispatcher in between.
+    expect([s.outcomes.claim(2), s.outcomes.claim(6)]).toEqual([undefined, undefined]);
+  });
+
+  /** One event that failed four times, so the next attempt is the last one. */
+  async function lastAttempt() {
+    let answer: Answer = 503;
+    const s = await delivery(() => answer);
+    s.record();
+    for (const wait of [0, ...RETRY_AFTER_MS.slice(0, 3)]) { s.later(wait); await s.round(); }
+    s.later(RETRY_AFTER_MS[3]!);
+    expect(s.rows()).toMatchObject([{ state: "waiting", attempts: 4 }]);
+    answer = 200;
+    return s;
+  }
+  /** Holds the lookup of the next attempt until `go`. */
+  async function duringLookup(s: Awaited<ReturnType<typeof delivery>>) {
+    let go: (() => void) | undefined;
+    s.lookup.resolve = () => new Promise((resolve) => { go = () => resolve(["127.0.0.1"]); });
+    s.d.tick();
+    await vi.waitFor(() => expect(go).toBeDefined());
+    s.lookup.resolve = async () => ["127.0.0.1"];
+    return go!;
+  }
+
+  it("a rename during the lookup of the last attempt: the message still goes out, with the stored body, and the entry names the agent of now", async () => {
+    const s = await lastAttempt();
+    const go = await duringLookup(s);
+    s.agents.rename("bot", "renamed");
+    go();
+    await s.d.idle();
+    expect(s.hook.got).toHaveLength(5);
+    expect(s.hook.got[4]!.body.equals(s.hook.got[0]!.body)).toBe(true);
+    expect(s.rows()).toMatchObject([{ agent: "renamed", state: "delivered", attempts: 5 }]);
+    expect(s.entries().at(-1)).toMatchObject({ agent: "renamed", status: "ok", webhook: { attempt: 5, outcome: "delivered" } });
+  });
+
+  it("a stop before the last message leaves gives the claim back, and the next server sends it", async () => {
+    const s = await lastAttempt();
+    await duringLookup(s);
+    await s.d.close();
+    expect(s.rows()).toMatchObject([{ state: "waiting", attempts: 4 }]);
+    expect(s.entries()).toHaveLength(4);
+    const next = s.dispatcher({ ca: s.hook.ca });
+    next.tick();
+    await next.idle();
+    expect(s.rows()).toMatchObject([{ state: "delivered", attempts: 5 }]);
+  });
+
+  it("a crash in the last attempt has an entry, and the event ends", async () => {
+    const s = await lastAttempt();
+    expect(s.outcomes.claim(1)).toMatchObject({ attempts: 5 });
+    s.later(30_000);
+    await s.round();
+    expect(s.hook.got).toHaveLength(4);
+    expect(s.rows()).toMatchObject([{ state: "failed", attempts: 5 }]);
+    expect(s.entries()).toHaveLength(5);
+    expect(s.entries().at(-1)).toMatchObject({ status: "failed", webhook: { attempt: 5, outcome: "interrupted" } });
+    await s.round();
+    expect(s.entries()).toHaveLength(5);
+  });
+
+  it("an event in the backlog survives a restart of the database, and goes out one time with its first bytes", async () => {
+    const s = await delivery();
+    const pending = new PendingStore(s.db, () => s.clock.now, s.audit, s.outcomes);
+    s.db.exec("CREATE TRIGGER broken BEFORE INSERT ON request_outcomes BEGIN SELECT RAISE(ABORT, 'disk'); END");
+    const { id } = pending.create({ agent: "bot", question: null, purpose: "A fictional purpose", taskId: null, items: [{ uri: "vault://person/dob", description: "x", reason: "rule: ask" }] }, 24);
+    pending.answer(id, { "vault://person/dob": "allow_once" });
+    s.db.exec("DROP TRIGGER broken");
+    const kept = JSON.parse((s.db.prepare("SELECT outcome_backlog AS b FROM pending_requests WHERE id = ?").get(id) as { b: string }).b) as Array<{ body: string }>;
+    await s.d.close();
+    s.db.close();
+    const next = setup();
+    const d = next.dispatcher({ ca: s.hook.ca });
+    d.tick(); await d.idle(); d.tick(); await d.idle();
+    expect(s.hook.got.map((sent) => sent.body.toString())).toEqual([kept[0]!.body]);
+    // An open session of the new server hears of it too.
+    expect(next.told).toEqual([["bot", id, "approved"]]);
+  });
+
   it("an error of the notifications does not stop the webhook", async () => {
     const s = await delivery();
     vi.spyOn(console, "error").mockImplementation(() => undefined);
@@ -296,7 +393,7 @@ describe("the settings", () => {
     s.lookup.resolve = () => new Promise((resolve) => { go = () => resolve(["127.0.0.1"]); });
     s.d.tick();
     await vi.waitFor(() => expect(go).toBeDefined());
-    s.webhooks.remove("bot");
+    s.webhooks.remove("bot", s.webhooks.settings("bot")!.revision);
     go();
     await s.d.idle();
     expect(s.hook.got).toEqual([]);
@@ -354,11 +451,56 @@ describe("the settings", () => {
     expect(s.webhooks.settings("bot")!.webhook).toMatchObject({ url: s.hook.url, readable: true });
   });
 
-  it("a damaged key is not replaced", async () => {
+  it("a damaged key is not replaced, and the owner reads how to restore it", async () => {
     const s = await delivery();
     writeFileSync(join(dir, "webhooks", "key"), "damaged\n", { mode: 0o600 });
-    await expect(s.webhooks.save("bot", { webhookUrl: s.hook.url })).rejects.toThrow(/webhooks\/key/);
+    for (const input of [{ webhookUrl: s.hook.url }, { newSecret: true }]) {
+      const error = await s.webhooks.save("bot", input).catch((e: Error) => e) as Error;
+      expect(error).toBeInstanceOf(AgentSettingsError);
+      expect(error.message).toMatch(/damaged.*Keep the file webhooks\/key.*restore it from a backup/);
+      expect(error.message).not.toMatch(/delete|remove/i);
+    }
     expect(readFileSync(join(dir, "webhooks", "key"), "utf8")).toBe("damaged\n");
+  });
+
+  it.each([["the mode of the file", "key", 0o644, 0o600], ["no access to the file", "key", 0o000, 0o600], ["no access to the folder", "", 0o000, 0o700]] as const)(
+    "a problem with %s keeps the good key, and the webhook works again after the repair", async (_name, part, wrong, right) => {
+      const s = await delivery();
+      const [path, key] = [join(dir, "webhooks", part), join(dir, "webhooks", "key")];
+      const bytes = readFileSync(key);
+      chmodSync(path, wrong);
+      try {
+        for (const input of [{ webhookUrl: s.hook.url }, { newSecret: true }]) {
+          const error = await s.webhooks.save("bot", input).catch((e: Error) => e) as Error;
+          expect(error).toBeInstanceOf(AgentSettingsError);
+          expect(error.message).toMatch(/can still be good, so do not delete it.*mode 700.*mode 600/);
+        }
+      } finally { chmodSync(path, right); }
+      expect(readFileSync(key).equals(bytes)).toBe(true);
+      s.record();
+      await s.round();
+      const [sent] = s.hook.got;
+      expect(sent!.headers["x-warden-signature"]).toBe(signatureOf(SECRET, String(sent!.headers["x-warden-timestamp"]), sent!.body));
+    });
+
+  it.each(["another agent with the same ID", "a removed webhook", "a new webhook", "a new secret"] as const)("a save that is older than %s changes nothing, before and during its lookup", async (change) => {
+    const s = await delivery();
+    const revision = s.webhooks.settings("bot")!.revision;
+    const apply = async () => {
+      if (change === "another agent with the same ID") { s.agents.remove("bot"); s.agents.add("bot"); }
+      else if (change === "a removed webhook") s.webhooks.remove("bot", s.webhooks.settings("bot")!.revision);
+      else await s.webhooks.save("bot", change === "a new secret" ? { newSecret: true } : { webhookUrl: `${s.hook.url}/new` });
+    };
+    let after: unknown;
+    const state = () => [s.webhooks.settings("bot"), s.db.prepare("SELECT * FROM agent_webhooks").all()];
+    const stale = { hold: 3, webhookUrl: s.hook.url, webhookSecret: SECRET, allowPrivate: true };
+    // The clock stands still, so a time cannot tell the two states apart.
+    await expect(s.webhooks.save("bot", stale, async () => { await apply(); after = state(); })).rejects.toThrow(AgentSettingsChangedError);
+    expect(state()).toEqual(after);
+    await expect(s.webhooks.save("bot", { ...stale, revision })).rejects.toThrow(AgentSettingsChangedError);
+    if (s.webhooks.settings("bot")!.webhook) expect(() => s.webhooks.remove("bot", revision)).toThrow(AgentSettingsChangedError);
+    else expect(s.webhooks.remove("bot", revision)).toBe(false);
+    expect(state()).toEqual(after);
   });
 
   it.each(["short", "x".repeat(257), `${"x".repeat(32)} y`, `${"x".repeat(32)}\n`, `${"x".repeat(32)}é`])("refuses the secret %#", async (webhookSecret) => {
@@ -370,7 +512,7 @@ describe("the settings", () => {
     const s = setup();
     await expect(s.webhooks.save("bot", { hold: 56, webhookUrl: "https://hooks.example.test/", allowPrivate: true })).rejects.toMatchObject({ field: "approval_hold" });
     await expect(s.webhooks.save("bot", { hold: 5, webhookUrl: "https://hooks.example.test/", allowPrivate: true }, () => { throw new Error("ended"); })).rejects.toThrow("ended");
-    expect(s.webhooks.settings("bot")).toEqual({ hold: null, holdInUse: 10, maxHold: 55, webhook: null });
+    expect(s.webhooks.settings("bot")).toEqual({ hold: null, holdInUse: 10, maxHold: 55, webhook: null, revision: expect.any(String) });
     expect(existsSync(join(dir, "webhooks"))).toBe(false);
   });
 

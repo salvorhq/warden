@@ -43,19 +43,25 @@ export interface AgentsAdmin {
   settings?(id: string): Promise<AgentSettings | undefined>;
   /** Stores all fields or none. A wrong value throws an AgentSettingsError. `authorized` runs after the last wait and right before the change. It can throw. */
   saveSettings?(id: string, input: AgentSettingsInput, authorized?: () => void | Promise<void>): Promise<AgentSettingsSaved>;
-  /** false: the agent has no webhook. */
-  removeWebhook?(id: string): Promise<boolean>;
+  /** false: the agent has no webhook. `revision`: from the settings that the owner saw. Another one throws an AgentSettingsChangedError. */
+  removeWebhook?(id: string, revision: string): Promise<boolean>;
 }
 
-/** `hold`: null is the default. `holdInUse`: with the limit of the client. `webhook.url`: null when Warden cannot read the stored webhook. The secret is never here. */
+/** `hold`: null is the default. `holdInUse`: with the limit of the client. `webhook.url`: null when Warden cannot read the stored webhook. The secret is never here.
+ * `revision`: names this agent and this state of its webhook. A new agent with the same ID, and each change of the webhook, gives another one. */
 export interface AgentSettings {
   hold: number | null; holdInUse: number; maxHold: number;
   webhook: { url: string | null; allowPrivate: boolean; readable: boolean } | null;
+  revision: string;
 }
-/** An absent field keeps its value. An empty URL or an empty secret counts as absent. */
-export interface AgentSettingsInput { hold?: number | null; webhookUrl?: string; webhookSecret?: string; newSecret?: boolean; allowPrivate?: boolean }
+/** An absent field keeps its value. An empty URL or an empty secret counts as absent. `revision`: of the settings that the owner saw. Absent: of the settings at the start of the save. */
+export interface AgentSettingsInput { revision?: string; hold?: number | null; webhookUrl?: string; webhookSecret?: string; newSecret?: boolean; allowPrivate?: boolean }
 /** `generatedSecret`: Warden made the secret. Show it one time. `warning`: the settings are stored, but the host has no address now. */
 export interface AgentSettingsSaved { generatedSecret?: string; warning?: "host_not_found" }
+/** The agent or its webhook changed after the owner saw the settings. Nothing is stored. The message is for the owner. */
+export class AgentSettingsChangedError extends Error {
+  constructor() { super("The settings changed at the same time. Nothing is saved. Check the settings and try again."); }
+}
 /** The message is for the owner. `field`: the name of the form field. */
 export class AgentSettingsError extends Error {
   constructor(readonly field: "approval_hold" | "webhook_url" | "webhook_secret", message: string) { super(message); }

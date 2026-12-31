@@ -1,9 +1,9 @@
-import { createCipheriv, createDecipheriv, createHmac, randomBytes } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes } from "node:crypto";
 import { chmodSync, closeSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, rmSync, writeSync } from "node:fs";
 import { join } from "node:path";
-import type { AgentStore } from "../agents.js";
+import type { AgentRow, AgentStore } from "../agents.js";
 import type { AgentSettings, AgentSettingsInput, AgentSettingsSaved } from "../ports/admin.js";
-import { AgentSettingsError } from "../ports/admin.js";
+import { AgentSettingsChangedError, AgentSettingsError } from "../ports/admin.js";
 import { ApprovalHoldError, approvalHoldSeconds, maxApprovalHold } from "../approval-hold.js";
 import { checkSecretFile, filePresent } from "../ports/secret-files.js";
 import type { SqlDatabase } from "../ports/sql.js";
@@ -14,6 +14,11 @@ import { addressesOf, parseWebhookUrl, permitted, WebhookUrlError, type ResolveH
 const KEY = "key";
 /** The key file and what an interrupted creation can leave. Warden owns no other file in the folder. */
 export const isWebhookFile = (name: string): boolean => /^key(\.[a-f0-9]{16}\.tmp)?$/.test(name);
+
+/** The file is there and readable, but it holds no key. Each other error of keyIn is a problem of the access, and the key can be good. */
+class DamagedKeyError extends Error {}
+const KEY_DAMAGED = "The webhook key is damaged. Keep the file webhooks/key in the Warden data folder, and restore it from a backup. Without a backup, move the file to another folder, and then set each webhook again.";
+const KEY_ACCESS = "Warden cannot open its webhook key. The key can still be good, so do not delete it. In the Warden data folder, the account that runs Warden must own webhooks and webhooks/key. Set mode 700 on the folder and mode 600 on the file. Then try again.";
 
 /**
  * The key of the sealed webhooks: 32 bytes in a 0600 file. It is apart from the database, so a copy of the database alone opens no webhook.
@@ -37,9 +42,12 @@ function keyIn(dir: string, create: boolean): Buffer {
   }
   checkSecretFile(path, { kind: "webhook_key", onBad: "refuse", message: "The webhook key file must use mode 0600." });
   const key = Buffer.from(readFileSync(path, "utf8").trim(), "base64");
-  if (key.length !== 32) throw new Error("The webhook key is damaged.");
+  if (key.length !== 32) throw new DamagedKeyError("The webhook key is damaged.");
   return key;
 }
+
+/** false only when the file is absent. */
+const filePresentOrUnknown = (path: string): boolean => { try { return filePresent(path); } catch { return true; } };
 
 interface Opened { url: string; secret: string }
 const aad = (id: string) => Buffer.from(`warden-webhook:${id}`);
@@ -55,6 +63,10 @@ function open(key: Buffer, id: string, sealed: string): Opened {
   const decipher = createDecipheriv("aes-256-gcm", key, data.subarray(0, 12), { authTagLength: 16 }).setAAD(aad(id)).setAuthTag(data.subarray(12, 28));
   return JSON.parse(Buffer.concat([decipher.update(data.subarray(28)), decipher.final()]).toString("utf8")) as Opened;
 }
+
+/** The state of the settings that a save or a removal belongs to. Each seal has its own random part, so each change gives another value, also when the clock stands still. */
+const revisionOf = (agent: AgentRow, row: WebhookRow | undefined): string =>
+  createHash("sha256").update(JSON.stringify([agent.created_at, row?.id ?? null, row?.sealed ?? null, row?.allow_private ?? null])).digest("base64url").slice(0, 22);
 
 interface WebhookRow { agent: string; id: string; sealed: string; allow_private: number }
 
@@ -80,10 +92,16 @@ export class WebhookStore {
     try { return open(keyIn(this.deps.dir, false), row.id, row.sealed); } catch { return null; }
   }
 
-  /** For one attempt. undefined: the agent has another webhook now, or none. null: Warden cannot read it. */
-  target(agent: string, id: string): WebhookTarget | null | undefined {
-    const row = this.row(agent);
-    if (!row || row.id !== id) return undefined;
+  /** The key, or an error that tells the owner how to repair it. No text tells the owner to delete a key. */
+  private key(create: boolean): Buffer {
+    try { return keyIn(this.deps.dir, create); }
+    catch (error) { throw new AgentSettingsError("webhook_url", error instanceof DamagedKeyError ? KEY_DAMAGED : KEY_ACCESS); }
+  }
+
+  /** For one attempt. The ID of a webhook stays when its agent gets another ID. undefined: the webhook is gone. null: Warden cannot read it. */
+  target(id: string): WebhookTarget | null | undefined {
+    const row = statement(this.deps.db, "SELECT agent, id, sealed, allow_private FROM agent_webhooks WHERE id = ?").get(id) as WebhookRow | undefined;
+    if (!row) return undefined;
     const value = this.opened(row);
     try { return value && { url: parseWebhookUrl(value.url), secret: value.secret, allowPrivate: row.allow_private === 1 }; } catch { return null; }
   }
@@ -95,16 +113,19 @@ export class WebhookStore {
     const row = this.row(agent);
     const value = row ? this.opened(row) : null;
     return { hold: found.approval_hold_s ?? null, holdInUse: approvalHoldSeconds(found), maxHold: maxApprovalHold(found),
-      webhook: row ? { url: value?.url ?? null, allowPrivate: row.allow_private === 1, readable: value !== null } : null };
+      webhook: row ? { url: value?.url ?? null, allowPrivate: row.allow_private === 1, readable: value !== null } : null, revision: revisionOf(found, row) };
   }
 
   /**
    * Checks everything, and then stores everything in one transaction. An absent field keeps its value. The lookup of the host comes before the
-   * transaction. `authorized` runs after it: a session that ended during the lookup changes nothing.
+   * transaction. `authorized` runs after it: a session that ended during the lookup changes nothing. The save is only for the agent and the
+   * webhook of its revision: it never changes a new agent with the same ID, and it never brings back a removed webhook.
    */
   async save(agent: string, input: AgentSettingsInput, authorized: () => void | Promise<void> = () => undefined): Promise<AgentSettingsSaved> {
     const before = this.settings(agent);
     if (!before) throw new Error(`Agent "${agent}" does not exist`);
+    const revision = input.revision ?? before.revision;
+    if (before.revision !== revision) throw new AgentSettingsChangedError();
     const secret = input.webhookSecret === undefined || input.webhookSecret === "" ? undefined : input.webhookSecret;
     if (secret !== undefined && !SECRET.test(secret)) throw new AgentSettingsError("webhook_secret", "Use a secret with 32 to 256 letters, digits or symbols, and no spaces.");
     if (secret !== undefined && input.newSecret) throw new AgentSettingsError("webhook_secret", "Give a secret, or let Warden make one. Do not do both.");
@@ -119,6 +140,8 @@ export class WebhookStore {
         if (secret !== undefined || input.newSecret || input.allowPrivate) throw new AgentSettingsError("webhook_url", "Give a webhook URL first.");
       } else {
         const text = address ?? before.webhook!.url;
+        // The key can be the reason. Then a new URL does not help.
+        if (text === null && filePresentOrUnknown(join(this.deps.dir, KEY))) this.key(false);
         if (text === null) throw new AgentSettingsError("webhook_url", "Warden cannot read the stored webhook. Give the webhook URL again.");
         try { url = parseWebhookUrl(text); }
         catch (error) { if (error instanceof WebhookUrlError) throw new AgentSettingsError("webhook_url", error.message); throw error; }
@@ -132,21 +155,15 @@ export class WebhookStore {
     }
     await authorized();
     return this.deps.db.transaction((): AgentSettingsSaved => {
+      this.assertRevision(agent, revision);
       if (input.hold !== undefined) {
         try { this.deps.agents.setApprovalHold(agent, input.hold); }
         catch (error) { if (error instanceof ApprovalHoldError) throw new AgentSettingsError("approval_hold", error.message); throw error; }
       }
       if (!url) return {};
-      if (!this.deps.agents.get(agent)) throw new Error(`Agent "${agent}" does not exist`);
-      let key: Buffer;
-      try { key = keyIn(this.deps.dir, true); }
-      catch { throw new AgentSettingsError("webhook_url", "Warden cannot use its webhook key. Remove the file webhooks/key in the Warden data folder. Then set each webhook again."); }
+      const key = this.key(true);
       const row = this.row(agent);
       const old = row ? this.opened(row) : null;
-      // Another change came during the lookup. The checks above were for the older state.
-      if ((address === undefined || input.allowPrivate === undefined) && row && ((old?.url ?? null) !== (before.webhook?.url ?? null) || (row.allow_private === 1) !== before.webhook?.allowPrivate)) {
-        throw new AgentSettingsError("webhook_url", "The webhook changed at the same time. Open the settings again.");
-      }
       const generated = input.newSecret || secret === undefined && !old ? newSecret() : undefined;
       const value: Opened = { url: url.href, secret: secret ?? generated ?? old!.secret };
       const now = (this.deps.now?.() ?? new Date()).toISOString();
@@ -162,17 +179,25 @@ export class WebhookStore {
     }).immediate();
   }
 
+  /** Call it in the transaction of the change. */
+  private assertRevision(agent: string, revision: string): void {
+    const found = this.deps.agents.get(agent);
+    if (!found || revisionOf(found, this.row(agent)) !== revision) throw new AgentSettingsChangedError();
+  }
+
   private drop(row: WebhookRow): void {
     this.deps.outcomes.cancel(row.id);
     statement(this.deps.db, "DELETE FROM agent_webhooks WHERE id = ?").run(row.id);
   }
 
-  /** false: the agent has no webhook. */
-  remove(agent: string): boolean {
+  /** false: the agent has no webhook. `revision`: of the settings that the owner saw. */
+  remove(agent: string, revision: string): boolean {
     return this.deps.db.transaction(() => {
       const row = this.row(agent);
-      if (row) this.drop(row);
-      return row !== undefined;
+      if (!row) return false;
+      this.assertRevision(agent, revision);
+      this.drop(row);
+      return true;
     }).immediate();
   }
 }

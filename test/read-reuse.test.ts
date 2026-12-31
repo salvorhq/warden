@@ -71,11 +71,10 @@ describe("an identical read", () => {
   });
 });
 
-it("the identity has the tool and the raw arguments, without the purpose, the task and the empty values", () => {
-  const of = (args: object, name = "message_digest") => readIdentityOf({ name, arguments: args });
+it("the identity has the tool and the checked arguments, without the purpose, the task and the empty values", () => {
+  const of = (args: object, name = "message_digest") => readIdentityOf(name, args as Record<string, unknown>);
   expect(of({ window: "7d", purpose: "a", task_id: "t" })).toBe(of({ window: " 7d ", purpose: "b", chat: null }));
   expect(of({ window: "7d" })).not.toBe(of({ window: "8d" }));
   expect(of({ window: "7d" })).not.toBe(of({ window: "7d" }, "search_messages"));
   expect(of({ a: 1, b: 2 })).toBe(of({ b: 2, a: 1 }));
-  for (const bad of [undefined, {}, { name: "x", arguments: [] }, { name: "x", arguments: "y" }]) expect(readIdentityOf(bad)).toBeUndefined();
 });

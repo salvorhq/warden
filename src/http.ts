@@ -1,6 +1,6 @@
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { isInitializeRequest, LATEST_PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS } from "@modelcontextprotocol/sdk/types.js";
+import { isInitializeRequest, LATEST_PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS, type ServerNotification } from "@modelcontextprotocol/sdk/types.js";
 import { randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -10,6 +10,7 @@ import type { App } from "./app.js";
 import { expandHome, type Config } from "./config.js";
 import { handleOAuthCallback } from "./google/callback.js";
 import { MAX_FEEDBACK_BODY } from "./feedback.js";
+import { REQUEST_RESOLVED } from "./mcp/request-resolved.js";
 import { buildMcpServer, warmToolSchemas } from "./mcp/server.js";
 import { SessionRegistry, type CloseReason, type SessionLimits } from "./mcp/sessions.js";
 import type { Authenticator, Principal } from "./ports/auth.js";
@@ -318,7 +319,8 @@ export async function startHttp(
         try {
           // Without the stream, the SDK drops the message. The client then asks with check_request, as before.
           if (!session.standaloneStream() || !session.isAuthorized()) continue;
-          void session.server.sendLoggingMessage({ level: "info", logger: "warden.requests", data: { request_id, status } }, session.transport.sessionId).catch(() => undefined);
+          // The types of the SDK know only the methods of MCP itself.
+          void session.server.server.notification({ method: REQUEST_RESOLVED, params: { request_id, status } } as unknown as ServerNotification).catch(() => undefined);
         } catch { /* One broken session must not stop the others. */ }
       }
     } }, opts.outcomes).start();

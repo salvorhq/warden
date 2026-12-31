@@ -103,7 +103,8 @@ const sameAddress = (a: string, b: string): boolean => {
   return bytes(a) === bytes(b);
 };
 
-export interface PostResult { outcome: WebhookOutcome; http_status?: number; retry: boolean }
+/** `unsent`: the attempt ended before the message left. */
+export interface PostResult { outcome: WebhookOutcome; http_status?: number; retry: boolean; unsent?: true }
 const TLS_ERROR = /^(ERR_TLS_|ERR_SSL_|CERT_|DEPTH_ZERO_|SELF_SIGNED_|UNABLE_TO_|HOSTNAME_MISMATCH|INVALID_CA|EPROTO)/;
 /** The result of an HTTP status. A redirect never leads to another request. */
 export function resultOf(status: number): PostResult {
@@ -122,6 +123,7 @@ export function postOnce(url: URL, address: string, body: Buffer, headers: Recor
     const host = hostOf(url);
     const family = isIP(address);
     let done = false;
+    let sent = false;
     const end = (result: PostResult) => { if (done) return; done = true; resolve(result); req.destroy(); };
     const req = request({
       protocol: "https:", host, port: url.port || 443, path: `${url.pathname}${url.search}`, method: "POST", agent: false, signal: options.signal,
@@ -136,12 +138,13 @@ export function postOnce(url: URL, address: string, body: Buffer, headers: Recor
     });
     req.on("error", (error) => {
       const code = String((error as NodeJS.ErrnoException).code ?? "");
-      end({ outcome: options.signal.aborted ? "timeout" : TLS_ERROR.test(code) ? "tls_error" : "network_error", retry: true });
+      end({ outcome: options.signal.aborted ? "timeout" : TLS_ERROR.test(code) ? "tls_error" : "network_error", retry: true, ...(sent ? {} : { unsent: true as const }) });
     });
     req.on("response", (response) => { const result = resultOf(response.statusCode ?? 0); response.destroy(); end(result); });
     // Nothing leaves before the TLS check and the comparison of the address.
     req.on("socket", (socket) => (socket as TLSSocket).once("secureConnect", () => {
       if (!sameAddress(socket.remoteAddress ?? "", address)) return end({ outcome: "blocked_address", retry: false });
+      sent = true;
       req.end(body);
     }));
   });

@@ -413,7 +413,7 @@ WARDEN_MCP_TOKEN=<agent-token> warden mcp stdio --url http://<tailscale-ip>:7410
 
 - The relay reads the token only from `WARDEN_MCP_TOKEN`. It never prints the token, and it opens no port.
 - It accepts HTTPS. It accepts HTTP only for this computer or a Tailscale address.
-- It passes each message on, with `notifications/tools/list_changed` and `notifications/message` from the standalone GET stream.
+- It passes each message on, with `notifications/tools/list_changed` and `notifications/warden/request_resolved` from the standalone GET stream.
 - It gives each request of Warden, such as a form, its own ID. An answer goes only to the session that asked. When that session ends, the relay cancels the form, and a later answer goes nowhere.
 - After a restart of Warden, it opens a new session and sends `notifications/tools/list_changed` to the client.
 - If Warden stops during a call, or the answer of the call is lost, the client gets an error for that call. The call can have run. Check for a pending request before you send a change again.
@@ -453,6 +453,7 @@ After your answer, the client calls `check_request`. Warden then makes the chang
 If the client stops such a call, the audit log shows the request as pending.
 
 If the same agent repeats the same read, with the same purpose, while its request still waits for you, it gets the same request. One approval gives one answer.
+An absent argument counts as its default. If the result of the read asks about other items now, such as after a new search hit, Warden makes a new request.
 A different argument or a different purpose makes a new request.
 
 If the same agent repeats the same change while its request still waits for you, it gets the same request, with the purpose of the first call.
@@ -564,7 +565,7 @@ If the client stops the call, the request stays open with the same ID.
 | Client | What it gets |
 |---|---|
 | Its call is still open | The result, in the same call |
-| It has an open MCP stream | An MCP notification |
+| It has an open MCP stream | The MCP notification `notifications/warden/request_resolved` |
 | It has a webhook | A signed message |
 | It has none of these | Nothing. It calls `check_request`, as before |
 
@@ -577,16 +578,17 @@ Warden sends a signal for each decision that changes what the client can get:
 |---|---|
 | `approved` | You approved one item or more |
 | `denied` | You or a rule denied the request, or you withdrew an approval |
-| `expired` | The request expired with no answer |
+| `expired` | The request expired with no answer, or it expired after your approval and before the client collected the result |
 
 One request can have more than one signal, such as when you answer its items one at a time.
 
 **MCP notification**
 
 Warden sends it only to the sessions of the agent that made the request. It does not send old signals after a restart.
+The method is `notifications/warden/request_resolved`. It is not a log message, so the log level of the client does not stop it. A client that does not know the method ignores it.
 
 ```json
-{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info","logger":"warden.requests","data":{"request_id":"req_...","status":"approved"}}}
+{"jsonrpc":"2.0","method":"notifications/warden/request_resolved","params":{"request_id":"req_...","status":"approved"}}
 ```
 
 **Webhook**
@@ -624,7 +626,8 @@ export function verify(secret, headers, rawBody) {
 - Each other status and each redirect ends the attempts.
 - Each attempt has the same `event_id` and the same body. Ignore an `event_id` that you already processed.
 - If you rename the agent, a message that already waits keeps the old `agent_id`.
-- Each attempt has an entry in **Activity**, without the URL and the secret.
+- Each attempt has an entry in **Activity**, without the URL and the secret. An attempt that ended with Warden, such as in a crash, shows as failed.
+- Warden sends at most one message to an agent at the same time, and at most four messages in total.
 
 The URL must use `https`, with a certificate that this computer trusts. It cannot have a user name, a password or a part after `#`.
 By default, Warden refuses each address of this computer, a private network or Tailscale. To use one, turn on **Allow private network addresses**.
@@ -633,6 +636,16 @@ Warden always refuses link-local, cloud metadata and reserved addresses. It chec
 The secret has 32 to 256 characters with no spaces. If you enter none for a new webhook, Warden makes one and shows it once.
 Warden stores the URL and the secret encrypted. The key is in `webhooks/key` in the data folder, so include that file in a backup.
 A new URL cancels the messages that wait for the old URL. Only the MCP server of Warden sends messages.
+
+**Repair the webhook key**
+
+All webhooks use the same key. Without it, Warden cannot read any stored webhook. Do not delete `webhooks/key`.
+
+| Problem | Repair |
+|---|---|
+| Warden cannot open the key | The account that runs Warden must own `webhooks/` and `webhooks/key`. Set mode 700 on the folder and mode 600 on the file. The webhooks then work again. |
+| The key is damaged | Restore `webhooks/key` from a backup. Without a backup, move the file to another folder, and set each webhook again. |
+| The key is missing | Restore `webhooks/key` from a backup before you change a webhook. Without a backup, set each webhook again. |
 
 These settings need schema version 8 of the database. Warden upgrades the database at its first start. An older Warden then refuses to open it, so make a backup before you upgrade.
 

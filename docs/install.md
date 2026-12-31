@@ -262,10 +262,14 @@ Another MCP client that reads a JSON config with `mcpServers`:
 
 Give each client its own agent and token. The audit log then shows which client asked.
 
-A request that needs your approval stays open for a short time, 10 seconds by default. If you answer in that time, the client gets the result in the same call.
-After that time, the client gets a pending request ID. Warden can then tell the client about your answer in two ways:
+A call that needs your approval can wait for your answer. If you answer in that time, the client gets the result in the same call. The time depends on the call:
 
-- An MCP notification, when the client keeps its stream open. This needs no setup.
+- The long wait is 120 seconds by default (`sync_wait_seconds`). It is for a read that Warden asks you about directly, such as in a form of the client.
+- The short wait is 10 seconds by default. It is for a change, and for a read that the agent asks you about in its chat. You set it for each agent.
+
+A call that a rule allows does not wait. After the wait, the client gets a pending request ID. Warden can then tell the client about your answer in two ways:
+
+- The MCP notification `notifications/warden/request_resolved`, when the client keeps its stream open. This needs no setup.
 - A signed webhook. Open **Agents**, select **Settings** in the `...` menu of the agent, and enter the webhook URL.
 
 A client with neither way calls `check_request` after your answer. See [Approval settings of an agent](reference.md#approval-settings-of-an-agent) for the settings and the webhook format.

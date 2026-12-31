@@ -334,15 +334,16 @@ export class Call {
     return createHash("sha256").update(canonicalJson([this.connector.id, readIdentity, this.entry.purpose?.trim() ?? null, this.ctx.agent.approval_mode, this.connections ?? null])).digest("hex");
   }
 
-  /** The waiting request of an identical read. It must ask for the same items, and this connector must still read it. */
+  /** The first waiting request of an identical read. It must ask for the same items, and this connector must still read it. */
   private waitingRead(readKey: string, input: AskInput): PendingRequest | undefined {
-    const found = this.deps.pending.waitingRead(this.agent, readKey, this.ctx.agent.created_at);
-    const stored = found ? this.life.payloadFor(this.connector, found) : null;
-    if (!found || stored === null) return undefined;
     const part = typeof input.sameRead === "function" ? input.sameRead : () => null;
-    if (canonicalJson(part(stored)) !== canonicalJson(part(input.payload))) return undefined;
     const uris = (all: string[]) => JSON.stringify([...all].sort());
-    return uris(found.items.map((item) => item.resource)) === uris(input.items.map((item) => item.uri)) ? found : undefined;
+    const [scope, items] = [canonicalJson(part(input.payload)), uris(input.items.map((item) => item.uri))];
+    // The same arguments can give other items later, such as another search result. So more than one request can wait for one key.
+    return this.deps.pending.waitingReads(this.agent, readKey, this.ctx.agent.created_at).find((found) => {
+      const stored = this.life.payloadFor(this.connector, found);
+      return stored !== null && canonicalJson(part(stored)) === scope && uris(found.items.map((item) => item.resource)) === items;
+    });
   }
 
   private create(input: AskInput, readKey?: string): PendingRequest {

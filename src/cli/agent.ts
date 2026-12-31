@@ -61,8 +61,8 @@ async function pipedSecret(io: IO): Promise<string> {
 const settingsLines = (settings: AgentSettings): string[] => [
   `Wait for approval: ${settings.holdInUse} seconds${settings.hold === null ? " (default)" : ""}`,
   ...settings.webhook ? [
-    `Webhook URL: ${settings.webhook.url ?? "Warden cannot read it. Set the URL again."}`,
-    `Webhook secret: ${settings.webhook.readable ? "Set" : "Warden cannot read it. Set the URL again."}`,
+    `Webhook URL: ${settings.webhook.url ?? "Warden cannot read it. See \"Repair the webhook key\" in the reference."}`,
+    `Webhook secret: ${settings.webhook.readable ? "Set" : "Warden cannot read it."}`,
     `Private network addresses: ${settings.webhook.allowPrivate ? "Allowed" : "Not allowed"}`,
   ] : ["Webhook URL: Not set"],
 ];
@@ -74,7 +74,8 @@ async function agentSettings(io: IO, webhooks: WebhookStore, rest: string[]): Pr
   } });
   const id = positionals[0];
   if (!id || positionals.length !== 1) throw new Error("agent settings needs one <id>");
-  if (!webhooks.settings(id)) throw new Error(`No agent "${id}"`);
+  const seen = webhooks.settings(id);
+  if (!seen) throw new Error(`No agent "${id}"`);
   const { "approval-hold": hold, "webhook-url": url, "webhook-allow-private": allowPrivate } = values;
   if (hold !== undefined && hold !== "default" && !/^\d{1,4}$/.test(hold)) throw new Error("Use a whole number of seconds or default for --approval-hold.");
   if (allowPrivate !== undefined && allowPrivate !== "yes" && allowPrivate !== "no") throw new Error("Use yes or no for --webhook-allow-private.");
@@ -82,12 +83,13 @@ async function agentSettings(io: IO, webhooks: WebhookStore, rest: string[]): Pr
   if (values["webhook-secret-stdin"] && values["new-webhook-secret"]) throw new Error("Use --webhook-secret-stdin or --new-webhook-secret, not both.");
   if (values["remove-webhook"]) {
     if (Object.keys(values).length > 1) throw new Error("Use --remove-webhook without other options.");
-    if (!webhooks.remove(id)) throw new Error(`Agent "${id}" has no webhook.`);
+    if (!webhooks.remove(id, seen.revision)) throw new Error(`Agent "${id}" has no webhook.`);
     io.out(`The webhook of "${id}" is removed.`);
     return 0;
   }
   if (Object.keys(values).length) {
     const input: AgentSettingsInput = {
+      revision: seen.revision,
       ...(hold !== undefined ? { hold: hold === "default" ? null : Number(hold) } : {}),
       ...(url !== undefined ? { webhookUrl: url } : {}),
       ...(values["webhook-secret-stdin"] ? { webhookSecret: await pipedSecret(io) } : {}),

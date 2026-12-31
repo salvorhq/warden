@@ -8,13 +8,11 @@ const normalized = (value: unknown): unknown => {
 };
 
 /**
- * The tool and the arguments of one call as the agent gave them, for the reuse of a waiting read (Call.ask). The raw words count: "7d" is the
- * same as an earlier "7d", also when its time is another one now. The purpose counts apart (Call.ask), and the task ID does not count.
- * undefined: the call has no valid form. It goes into a hash only, never into a log.
+ * The tool and the arguments of one call, for the reuse of a waiting read (Call.ask). `args` is what the schema of the tool gave, so an absent
+ * limit is the same as its default. The words of a time still count: "7d" is the same as an earlier "7d", also when its time is another one now.
+ * The purpose counts apart (Call.ask), and the task ID does not count. It goes into a hash only, never into a log.
  */
-export function readIdentityOf(params: unknown): string | undefined {
-  const { name, arguments: args = {} } = (params ?? {}) as { name?: unknown; arguments?: unknown };
-  if (typeof name !== "string" || args === null || typeof args !== "object" || Array.isArray(args)) return undefined;
-  const { purpose: _purpose, task_id: _task, ...rest } = args as Record<string, unknown>;
+export function readIdentityOf(name: string, args: Record<string, unknown>): string {
+  const { purpose: _purpose, task_id: _task, ...rest } = args;
   return canonicalJson([name, normalized(rest)]);
 }

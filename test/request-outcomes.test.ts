@@ -149,16 +149,22 @@ describe("a problem of the outbox", () => {
     expect(log.mock.calls.join()).not.toMatch(/MARKER|vault:/);
   });
 
-  it("a recovered event does not go to a webhook that came after it", async () => {
+  // The clock stands still, so a time cannot tell the webhooks apart.
+  it.each([["added", "none"], ["replaced", "none"], ["removed", "none"], ["kept", "waiting"], ["renamed", "waiting"]] as const)("a recovered event goes only to the webhook of its time: %s", async (change, state) => {
     const s = setup();
     vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const save = (path: string) => s.app.webhooks!.save("bot", { webhookUrl: `https://127.0.0.1/${path}`, allowPrivate: true });
+    const hook = () => (s.app.db.prepare("SELECT id FROM agent_webhooks").get() as { id: string } | undefined)?.id ?? null;
+    if (change !== "added") await save("first");
+    const first = hook();
     broken(s);
     s.app.owner.decide(s.ask(A), "allow_once");
     s.app.db.exec("DROP TRIGGER broken");
-    s.later(1000);
-    await s.app.webhooks!.save("bot", { webhookUrl: "https://127.0.0.1/hook", allowPrivate: true });
-    s.app.outcomes!.recover();
-    expect(s.app.db.prepare("SELECT webhook_state AS state FROM request_outcomes").all()).toEqual([{ state: "none" }]);
+    if (change === "added" || change === "replaced") await save("second");
+    if (change === "removed") s.app.webhooks!.remove("bot", s.app.webhooks!.settings("bot")!.revision);
+    if (change === "renamed") s.app.agents.rename("bot", "renamed");
+    expect(s.app.outcomes!.recover()).toBe(1);
+    expect(s.app.db.prepare("SELECT webhook_state AS state, webhook_id AS id FROM request_outcomes").all()).toEqual([{ state, id: state === "waiting" ? first : null }]);
   });
 });
 

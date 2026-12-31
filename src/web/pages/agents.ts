@@ -26,8 +26,8 @@ export interface CreatedAgent { id: string; label?: string; token: string; harne
 /** The client of an agent chooses the setup text after a rotation. An agent of no known client: the rotate form asks for it. */
 export const harnessOfAgent = (agent: AgentIdentity): Harness => clientOf(agent) ?? "custom";
 export interface AgentForm { id: string; name: string; harness: Harness }
-/** A settings form that failed. It keeps the typed values, but never the secret. */
-export interface AgentSettingsForm { agent: string; hold: string; url: string; allowPrivate: boolean; error: { field: AgentSettingsError["field"]; message: string } }
+/** A settings form that failed. It keeps the typed values and the revision that the owner saw, but never the secret. */
+export interface AgentSettingsForm { agent: string; revision: string; hold: string; url: string; allowPrivate: boolean; error: { field: AgentSettingsError["field"]; message: string } }
 /** Only self-hosted Warden gives this. `secret`: Warden made it now, and only this answer has it. */
 export interface AgentSettingsView { settings?: ReadonlyMap<string, AgentSettings>; form?: AgentSettingsForm; secret?: { agent: string; value: string } }
 
@@ -122,8 +122,8 @@ ${addressHint(url)}
 </section>`;
 
 const secretCard = (secret: { agent: string; value: string }, nameOf: AgentNamer) => html`<section class="card" id="new-webhook-secret">
-<h2>${glyph("key")}Webhook secret for ${nameOf(secret.agent)}</h2>
-<p>Copy the secret now. Warden shows it only once.</p>
+<div class="info-title"><h2>${glyph("key")}Webhook secret for ${nameOf(secret.agent)}</h2>${pill("ask", "Shown only once")}
+${info("new-webhook-secret-info", "the webhook secret", html`<p>Copy the secret now and store it in the receiver. Warden does not show it again. If you lose it, set another secret in the settings of the agent.</p>`)}</div>
 ${copyBox("Webhook secret", secret.value, "Copy secret")}
 </section>`;
 
@@ -171,7 +171,7 @@ function settingsDialog(a: AgentRow, settings: AgentSettings, csrf: string, name
 <div class="between"><h2 id="${id}-title">${agentIcon(a.id, nameOf.client?.(a.id))}Settings for ${name}</h2>
 <button class="plain" type="button" data-dismiss aria-label="Close">${glyph("close")}</button></div>
 ${failed ? html`<p class="flash error" id="${id}-error" role="alert">${failed.error.message}</p>` : ""}
-<form method="post" action="/agents/settings">${csrfField(csrf)}<input type="hidden" name="agent" value="${a.id}">
+<form method="post" action="/agents/settings">${csrfField(csrf)}<input type="hidden" name="agent" value="${a.id}"><input type="hidden" name="revision" value="${failed?.revision ?? settings.revision}">
 <div class="setting">${title("approval_hold", "Wait for approval (seconds)", html`<p>Warden keeps the call open for this time, so your answer can go back in the same call. Use 0 to ${settings.maxHold}. With 0, the call returns at once. Keep this below the tool timeout of the client.</p>`)}
 <input type="number" ${field("approval_hold")} value="${hold}" min="0" max="${settings.maxHold}" step="1" inputmode="numeric"></div>
 <div class="setting">${title("webhook_url", "Webhook URL", html`<p>Warden sends a signed message to this address when a request has an answer. The message has no private data. Use an https address.</p>`)}
@@ -198,7 +198,7 @@ function agentRow(a: AgentRow, rules: number, csrf: string, now: number, url: st
 <div class="agent-manage"><span class="mono">${a.id}</span><div class="copy-box"><code>${url}</code></div>${addressHint(url)}</div></details>
 ${settings ? html`<button type="button" data-open="settings-${a.id}" aria-label="Settings for ${name}">Settings</button>` : ""}
 ${action("rotate", html`${!clientOf(a) ? html`<select name="harness" aria-label="Client of ${name}">${HARNESSES.map((key) => html`<option value="${key}"${selected(key === "custom")}>${HARNESS_LABEL[key]}</option>`)}</select>` : ""}<button>Rotate token</button>`, rotateQuestion(name))}
-${settings?.webhook ? action("webhook/remove", html`<button class="danger" aria-label="Remove the webhook of ${name}">Remove webhook</button>`, removeWebhookQuestion(name)) : ""}
+${settings?.webhook ? action("webhook/remove", html`<input type="hidden" name="revision" value="${settings.revision}"><button class="danger" aria-label="Remove the webhook of ${name}">Remove webhook</button>`, removeWebhookQuestion(name)) : ""}
 ${action("remove", html`<button class="danger" aria-label="Revoke ${name}">Remove agent</button>`, revokeQuestion(name))}`)}</td></tr>`;
 }
 

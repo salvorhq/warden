@@ -17,7 +17,7 @@ import { SuperlistFormatError } from "../parse.js";
 import type { SuperlistPolicy } from "../policy.js";
 import { SuperlistConnectionError } from "../provider.js";
 import { reasonOf, SuperlistBlockedError, type SuperlistReader, type SuperlistSource } from "./source.js";
-import { itemWords, MAX_QUERY, readWords } from "./summary.js";
+import { itemWords, MAX_QUERY, ownerWords, readWords } from "./summary.js";
 import {
   INBOX, INBOX_PLACE, LISTS_ITEM, listUri, normalizeUuid, SEARCH_ITEM, taskUri, UNKNOWN_PLACE,
   type Place, type SuperlistData, type SuperlistResponse,
@@ -93,14 +93,21 @@ export class SuperlistFlow {
         name, handler: (ctx: CallContext, input: { input: SuperlistInput; request: SuperlistRequest }) => this.run(ctx, input.input, input.request) })),
       available: d.available,
       payload: { version: PAYLOAD_VERSION, adopt: () => null, read: readPayload, check: (op, items) => assertWholeRequestItem(items, op.item),
-        finished: (op): SuperlistOperation => ({ ...op, places: [], call: null }) },
+        clearsWithDelivery: true, finished: ({ listName: _listName, ...op }): SuperlistOperation => ({ ...op, places: [], call: null }) },
       resume: async (ctx, requestId, answer) => checkShape(await this.resume(ctx, requestId, answer)),
       owner: {
-        summary: (request, op) => ({
-          ...ownerBase(request), question: readWords(op), operation: { op: op.op, args: op.args }, items: request.items,
-          // Superlist does not say in which list a task is. No rule on a list can then answer the request.
-          [NO_EXACT_RULE]: op.tool === "superlist_get_task",
-        }),
+        summary: (request, op) => {
+          const state = request.items[0]?.state;
+          const open = state === "pending" || approved(state ?? "");
+          const named = op.call?.tool === "superlist_get_list" && open && now().toISOString() < request.expires_at;
+          const question = named ? ownerWords(op) : readWords(op);
+          return {
+            ...ownerBase(request), question, operation: { op: op.op, args: op.args },
+            items: named ? request.items.map((item) => ({ ...item, description: question })) : request.items,
+            // Superlist does not say in which list a task is. No rule on a list can then answer the request.
+            [NO_EXACT_RULE]: op.tool === "superlist_get_task",
+          };
+        },
         review: (request, op, answer, resource) => {
           const selected = pendingItems(request, resource);
           const rules = d.policy.snapshot();
@@ -346,11 +353,16 @@ export class SuperlistFlow {
     const rows = new Rows();
     let seen = await this.look(agent, op, rows);
     handle.assertAuthorized();
-    let { decision } = seen.judge(this.d.policy.snapshot());
+    const initial = seen.judge(this.d.policy.snapshot());
+    let { decision } = initial;
     if (!request && decision.kind === "ask") {
       // No await comes between this check and the stored request.
       if (!this.connected(op)) throw new SuperlistConnectionError();
       op.places = seen.places;
+      if (initial.data.list) {
+        const name = oneLine(initial.data.list.title, 500);
+        if (name) op.listName = name;
+      }
       request = handle.ask({ question: null, items: [{ uri: item, description: itemWords(item), reason: decision.reason }], payload: op });
     }
     // No form opens for a request that the delivery closes below.

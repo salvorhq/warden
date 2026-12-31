@@ -52,20 +52,23 @@ export interface PendingPayload {
 const ENVELOPE = "warden_payload";
 /**
  * The payload that replaces the stored one when the request is finished: no content, only what the audit log and the
- * protection against a second execution need. The connector writes it with the request (PayloadCodec.finished). It comes right after the
- * envelope mark, so a query can find the requests that still hold content.
+ * protection against a second execution need. The connector writes it with the request (PayloadCodec.finished). A row that has this
+ * field still holds content. The order of the fields has no meaning: a host can store the JSON again, with a field of its own.
  */
 const DONE = "done";
-const HELD = `{"${ENVELOPE}":1,"${DONE}":`;
-const HOLDS_CONTENT = `${HELD}%`;
-const holdsContent = (json: string | null): boolean => json?.startsWith(HELD) ?? false;
+/** SQL: the rows that holdsContent accepts. */
+const HOLDS_CONTENT = `CASE WHEN json_valid(operation) THEN json_extract(operation, '$.${ENVELOPE}') = 1 AND json_type(operation, '$.${DONE}') IS NOT NULL END`;
+const marksContent = (value: Record<string, unknown> | null): boolean => value?.[ENVELOPE] === 1 && Object.hasOwn(value, DONE);
+const holdsContent = (json: string | null): boolean => json !== null && marksContent(JSON.parse(json) as Record<string, unknown> | null);
+/** The caller is in the transaction that closes the request, so this error also takes the change of the state back. */
+const contentStays = () => new Error("Warden could not remove the content of a finished request.");
 
 function readPayload(json: string | null): PendingPayload | null {
   if (!json) return null;
   const value = JSON.parse(json) as Record<string, unknown> | null;
   if (value && typeof value === "object" && value[ENVELOPE] === 1 && typeof value.connector === "string") {
     return { connector: value.connector, version: typeof value.version === "number" ? value.version : null, payload: value.payload ?? null,
-      ...(holdsContent(json) ? { temporary: true as const } : {}),
+      ...(marksContent(value) ? { temporary: true as const } : {}),
       ...(typeof value.approved_minutes === "number" ? { approvedMinutes: value.approved_minutes } : {}) };
   }
   return { connector: null, version: null, payload: value };
@@ -107,7 +110,7 @@ export type RequestWaitState = "waiting" | "expired" | "settled";
 
 const OPEN_STATES = ["pending", "approved_once", "approved_always"] as const;
 
-/** `finished` comes right after the envelope mark, so HELD finds it. `connections` is no content, so it stays when the content goes. */
+/** `connections` is no content, so it stays when the content goes. */
 const envelopeOf = (p: { connector: string; version: number | null; payload: unknown; finished?: unknown; approvedMinutes?: number | undefined }, connections?: string): string =>
   JSON.stringify({ [ENVELOPE]: 1, ...(p.finished === undefined ? {} : { [DONE]: p.finished }), connector: p.connector, version: p.version, payload: p.payload,
     ...(connections !== undefined ? { connections } : {}), ...(p.approvedMinutes !== undefined ? { approved_minutes: p.approvedMinutes } : {}) });
@@ -153,14 +156,15 @@ export class PendingStore {
    * as in progress for 10 minutes, as for the reconcile command.
    * With PayloadCodec.clear, a claimed item with no record of its call, such as one from an older version, keeps its payload until
    * the request expires. With PayloadCodec.finished it does not: a read has no such record, and its content goes with the delivery.
-   * Every change of a state calls it in the same transaction. Returns true when it changed the row.
+   * Every change of a state calls it in the same transaction. Returns true when it changed the row, and false when the content may
+   * stay for now or is gone already. It throws when the content must go and is still there, also when the database reports no error.
    */
   clearFinished(id: string): boolean {
     return this.db.transaction(() => {
       const row = statement(this.db, "SELECT operation, expires_at FROM pending_requests WHERE id = ?").get(id) as { operation: string | null; expires_at: string } | undefined;
       const stored = readPayload(row?.operation ?? null);
       if (!row || !stored || isCleared(stored)) return false;
-      const held = row.operation!.startsWith(HELD);
+      const held = holdsContent(row.operation);
       const found = held ? undefined : this.clearRuleOf(stored);
       if (!held && !found) return false;
       const states = (statement(this.db, "SELECT state FROM pending_items WHERE request_id = ?").all(id) as Array<{ state: ItemState }>).map((item) => item.state);
@@ -172,7 +176,7 @@ export class PendingStore {
         !statement(this.db, "SELECT 1 FROM write_executions WHERE request_id = ? AND state <> 'failed_before_send'").get(id)) return false;
       const { rule } = found;
       const operation = envelopeOf({ connector: found.connector, version: stored.version ?? found.version, payload: rule.clear(stored.payload) }, readConnections(row.operation));
-      statement(this.db, "UPDATE pending_requests SET operation = ? WHERE id = ?").run(operation, id);
+      if (statement(this.db, "UPDATE pending_requests SET operation = ? WHERE id = ?").run(operation, id).changes !== 1) throw contentStays();
       if (rule.question) statement(this.db, "UPDATE pending_requests SET question = ? WHERE id = ?").run(rule.question(stored.payload), id);
       if (rule.agentText === "clear") statement(this.db, "UPDATE pending_requests SET purpose = '', task_id = NULL WHERE id = ?").run(id);
       return true;
@@ -189,16 +193,23 @@ export class PendingStore {
     const rows = statement(this.db, `SELECT id FROM pending_requests WHERE CASE WHEN json_valid(operation) THEN json_extract(operation, '$.payload.cleared') IS NULL END
       AND (expires_at <= ? OR id NOT IN (SELECT request_id FROM pending_items WHERE state IN ('pending','approved_once','approved_always')))`)
       .all(this.now().toISOString()) as Array<{ id: string }>;
-    for (const { id } of rows) {
+    this.each(rows, (id) => {
       const row = statement(this.db, "SELECT operation, expires_at FROM pending_requests WHERE id = ?").get(id) as { operation: string; expires_at: string };
       // A request whose content stays, such as one of another connector, needs no write lock.
-      if (!this.clearRuleOf(readPayload(row.operation))) continue;
+      if (!this.clearRuleOf(readPayload(row.operation))) return;
       // The expiry clears the row too. A finished row from before this rule, or after a crash, has no open item.
       if (this.now().toISOString() >= row.expires_at) this.get(id);
       this.clearFinished(id);
       if (isCleared(this.peek(id)?.payload ?? null)) cleared++;
-    }
+    });
     return cleared;
+  }
+
+  /** One request that fails must not keep the content of the others. The first error goes up after the last request. */
+  private each(rows: ReadonlyArray<{ id: string }>, work: (id: string) => void): void {
+    const errors: unknown[] = [];
+    for (const { id } of rows) try { work(id); } catch (error) { errors.push(error); }
+    if (errors.length) throw errors[0];
   }
 
   create(
@@ -243,7 +254,8 @@ export class PendingStore {
     const cleaner = stored?.connector ? this.cleaners.get(stored.connector) : undefined;
     if (!cleaner || statement(this.db, "SELECT 1 FROM pending_items WHERE request_id = ? AND state IN ('pending','approved_once','approved_always')").get(id)) return;
     const payload = cleaner(stored!.version, stored!.payload);
-    statement(this.db, "UPDATE pending_requests SET operation = ? WHERE id = ?").run(envelopeOf({ connector: stored!.connector!, version: stored!.version, payload }, readConnections(row!.operation)), id);
+    const operation = envelopeOf({ connector: stored!.connector!, version: stored!.version, payload }, readConnections(row!.operation));
+    if (statement(this.db, "UPDATE pending_requests SET operation = ? WHERE id = ?").run(operation, id).changes !== 1) throw contentStays();
   }
 
   /** Applies each due expiry of one connector now. Expiry is lazy, so without this call the content of a forgotten request stays. */
@@ -358,13 +370,16 @@ export class PendingStore {
     }).immediate();
   }
 
-  /** Replaces the content of a request with its metadata (PayloadCodec.finished), whatever its state. The items and the write commands do not change. */
+  /** Replaces the content of a request with its metadata (PayloadCodec.finished), whatever its state. The items and the write commands do not change. It throws when the content is still there after it. */
   private clearContent(id: string): boolean {
-    const row = statement(this.db, "SELECT operation FROM pending_requests WHERE id = ? AND operation LIKE ?").get(id, HOLDS_CONTENT) as { operation: string } | undefined;
-    if (!row) return false;
-    const { [DONE]: done, ...envelope } = JSON.parse(row.operation) as Record<string, unknown>;
+    const read = () => (statement(this.db, "SELECT operation FROM pending_requests WHERE id = ?").get(id) as { operation: string | null } | undefined)?.operation ?? null;
+    const operation = read();
+    if (!holdsContent(operation)) return false;
+    const { [DONE]: done, ...envelope } = JSON.parse(operation!) as Record<string, unknown>;
     // The agent writes the purpose and the task ID, so they can repeat the content and go with it.
-    return statement(this.db, "UPDATE pending_requests SET operation = ?, purpose = '', task_id = NULL WHERE id = ?").run(JSON.stringify({ ...envelope, payload: done }), id).changes === 1;
+    const { changes } = statement(this.db, "UPDATE pending_requests SET operation = ?, purpose = '', task_id = NULL WHERE id = ?").run(JSON.stringify({ ...envelope, payload: done }), id);
+    if (changes !== 1 || holdsContent(read())) throw contentStays();
+    return true;
   }
 
   /**
@@ -372,8 +387,8 @@ export class PendingStore {
    * clears the finished ones. No later call may come for such a request, so the self-hosted service runs this at the start and on a timer. A crash during a provider call is cleared here too.
    */
   sweep(): void {
-    const rows = statement(this.db, "SELECT id FROM pending_requests WHERE operation LIKE ?").all(HOLDS_CONTENT) as Array<{ id: string }>;
-    for (const { id } of rows) if (this.get(id)) this.clearFinished(id);
+    const rows = statement(this.db, `SELECT id FROM pending_requests WHERE ${HOLDS_CONTENT}`).all() as Array<{ id: string }>;
+    this.each(rows, (id) => { if (this.get(id)) this.clearFinished(id); });
   }
 
   /**
@@ -484,8 +499,8 @@ export class PendingStore {
         });
         closed += 1;
       }
-      const held = statement(this.db, "SELECT id FROM pending_requests WHERE operation LIKE ? AND EXISTS (SELECT 1 FROM pending_items WHERE request_id = pending_requests.id AND substr(resource, 1, ?) = ?)")
-        .all(HOLDS_CONTENT, prefix.length, prefix) as Array<{ id: string }>;
+      const held = statement(this.db, `SELECT id FROM pending_requests WHERE ${HOLDS_CONTENT} AND EXISTS (SELECT 1 FROM pending_items WHERE request_id = pending_requests.id AND substr(resource, 1, ?) = ?)`)
+        .all(prefix.length, prefix) as Array<{ id: string }>;
       for (const { id } of held) this.clearContent(id);
       return closed;
     }).immediate();

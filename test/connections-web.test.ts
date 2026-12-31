@@ -274,6 +274,7 @@ describe("Connections page connectors", () => {
     for (const id of ["google-calendar", "google-drive", "notion"]) {
       expect(rowOf(page, id), id).toContain('<div class="access"></div>');
       expect(rowOf(page, id)).toContain(`aria-controls="connect-info-${id}"`);
+      expect(rowOf(page, id)).toContain("Check the permissions before you connect. Choose read-only access if you do not want changes.");
       expect(dialogOf(page, `connect-${id}`), id).not.toMatch(/read[- ]only/i);
     }
   });

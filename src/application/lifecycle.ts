@@ -531,7 +531,9 @@ export class Call {
         if (step && !this.deps.executions.finish(step.commandId, step.outcome!, seq)) throw new Error("The write command is not open.");
         // The request can be finished now, also after a read. Its content then leaves the store in the same transaction as the result.
         // A failure must not undo the result of a provider call: the next sweep of the store clears the row then.
-        if (this.requestId) try { this.deps.pending.clearFinished(this.requestId); } catch { /* PendingStore.sweep and sweepFinished try again. */ }
+        // A read with clearsWithDelivery has no such result, so its failure takes the delivery back.
+        if (this.requestId) try { this.deps.pending.clearFinished(this.requestId); }
+        catch (error) { if (this.connector.payload.clearsWithDelivery && !step) throw error; /* Else PendingStore.sweep and sweepFinished try again. */ }
         return result;
       });
     } catch (error) {

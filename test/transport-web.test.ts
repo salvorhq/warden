@@ -84,7 +84,7 @@ async function login(): Promise<{ cookie: string; csrf: string }> {
 }
 
 const entriesOf = (app: App): AuditEntry[] => app.audit.tail(1000).map((row) => row.entry);
-const samplePath = (route: RouteInfo) => route.path.replace(":id", "1").replace(":request", "req_AAAAAAAAAAAA").replace("*", "app.css");
+const samplePath = (route: RouteInfo) => route.path.replace(":id", "1").replace(":request", "req_AAAAAAAAAAAA").replace(":session", "pair_AAAA").replace(":device", "dev_AAAA").replace("*", "app.css");
 
 /** The route table of the local web app. A new route must come here, with its access. */
 const TABLE: Array<[name: string, method: string, path: string, access: string]> = [
@@ -112,6 +112,19 @@ const TABLE: Array<[name: string, method: string, path: string, access: string]>
   ["agents.create", "POST", "/agents", "owner"],
   ["agents.rotate", "POST", "/agents/rotate", "owner"],
   ["agents.remove", "POST", "/agents/remove", "owner"],
+  ["devices", "GET", "/devices", "owner"],
+  ["devices.pair.start", "POST", "/devices/pair/start", "owner"],
+  ["devices.pair.show", "GET", "/devices/pair/:session", "owner"],
+  ["devices.pair.confirm", "POST", "/devices/pair/:session/confirm", "owner"],
+  ["devices.pair.reject", "POST", "/devices/pair/:session/reject", "owner"],
+  ["devices.revoke", "POST", "/devices/:device/revoke", "owner"],
+  ["device.pair.register", "POST", "/api/device/pair/register", "device"],
+  ["device.pair.status", "POST", "/api/device/pair/status", "device"],
+  ["device.me", "GET", "/api/device/me", "device"],
+  ["device.approvals", "GET", "/api/device/approvals", "device"],
+  ["device.approvals.show", "GET", "/api/device/approvals/:request", "device"],
+  ["device.nonce", "POST", "/api/device/nonce", "device"],
+  ["device.decide", "POST", "/api/device/approvals/:request/decision", "device"],
   ["settings", "GET", "/settings", "owner"],
   ["settings.verify-audit", "POST", "/settings/verify-audit", "owner"],
   ["settings.audit-export", "GET", "/settings/audit-export", "owner"],
@@ -264,6 +277,17 @@ describe("the route table", () => {
       "agents.create": async () => { expect((await post("/agents", { id: "new-agent" })).status).toBe(200); },
       "agents.rotate": async () => { expect((await post("/agents/rotate", { agent: "new-agent", confirmed: "1" })).body).toContain("Token for"); },
       "agents.remove": async () => { expect((await post("/agents/remove", { agent: "new-agent", confirmed: "1" })).headers.location).toBe("/agents?ok=agent-removed"); },
+      "devices": async () => { expect((await get("/devices")).body).toContain("No paired iPhones"); },
+      "devices.pair.start": async () => { expect((await post("/devices/pair/start")).body).toContain("warden://pair?v=1"); },
+      "devices.pair.show": async () => { expect((await get("/devices/pair/pair_AAAA")).body).toContain('data-pairing-state="expired"'); },
+      "devices.pair.confirm": async () => { expect((await post("/devices/pair/pair_AAAA/confirm")).status).toBe(409); },
+      "devices.pair.reject": async () => { expect((await post("/devices/pair/pair_AAAA/reject")).status).toBe(409); },
+      "devices.revoke": async () => { expect((await post("/devices/dev_AAAA/revoke")).status).toBe(409); },
+      // The owner session gives nothing on the device routes. test/device-api.test.ts checks their answers.
+      ...Object.fromEntries(server.routes.filter((r) => r.access === "device").map((r) => [r.name, async () => {
+        const reply = await send(r.method, samplePath(r), { cookie: s.cookie, headers: { "Content-Type": "application/json" } });
+        expect(reply.status).toBe(r.name.startsWith("device.pair.") ? 400 : 401);
+      }])),
       "settings": async () => { expect((await get("/settings")).status).toBe(200); },
       "settings.verify-audit": async () => { expect((await post("/settings/verify-audit")).status).toBe(200); },
       "settings.audit-export": async () => { expect((await get("/settings/audit-export")).headers["content-disposition"]).toContain("warden-audit.json"); },

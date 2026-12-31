@@ -1005,7 +1005,7 @@ See [Connect WhatsApp and Beeper to Hosted Warden](bridge.md).
 |---|---|
 | `token rotate <agent-id>` | Replace the client token without a change to its identity or rules. |
 | `token rotate funnel` | Replace the legacy shared token and restart the proxy. Prefer per-agent tokens. |
-| `token rotate web` | Replace the web access token. This ends every web session. |
+| `token rotate web` | Replace the web access token. This ends every web session and revokes every [paired iPhone](devices.md). |
 | `token show <agent-id>` | Copy the saved token without terminal output. Stops in an SSH session. |
 | `token show <agent-id> --print` | Print the saved token. Use it over SSH. Clear the scrollback after use. |
 | `token show web` | Show the web access token. |
@@ -1163,7 +1163,7 @@ For HTTPS on the tailnet, run `tailscale serve --bg --https=7443 http://127.0.0.
 
 The first start saves an access token in `~/.config/warden/web-token` with mode 0600.
 Show the token with `warden token show web`. Paste it on the login page.
-Run `warden token rotate web` to replace the token. This ends every web session.
+Run `warden token rotate web` to replace the token. This ends every web session and revokes every [paired iPhone](devices.md).
 
 Security:
 

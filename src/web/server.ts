@@ -1,9 +1,11 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import { hostname } from "node:os";
 import { dirname, join } from "node:path";
 import type { TLSSocket } from "node:tls";
 import { LocalConfigProvider, type ConfigProvider } from "../ports/config.js";
 import type { App } from "../app.js";
+import { DeviceStore } from "../device-pairing.js";
 import { requireHostedAdapter } from "../adapters/auth/hosted.js";
 import { createWebFetchHandler, type WebInput } from "../handlers/web.js";
 import type { AdminApi } from "../ports/admin.js";
@@ -13,6 +15,8 @@ import { purposeCheckFile, readPurposeCheck } from "../runtime/purpose-check-fil
 import { isTailnetIPv4, listenUnix } from "../transports/listen.js";
 import { WebOriginPolicy } from "../transports/origin.js";
 import { DiskAssetManifest } from "./assets.js";
+import { readWebToken } from "./auth.js";
+import { deviceApi } from "./device-api.js";
 import { LocalOwnerAuth } from "./owner-auth.js";
 import type { RouteInfo } from "./routes.js";
 
@@ -87,6 +91,10 @@ export interface WebOptions {
   socketHosts?: string[];
   /** The address of the MCP server, for the Agents page. Absent: the page shows a placeholder. */
   mcpUrl?: string;
+  /** The address of the web app for a paired iPhone (web.approval_origin). Default: the first of publicOrigins, else the address of the request. */
+  deviceOrigin?: string;
+  /** The name of this Warden on a paired iPhone. Default: the host name of this computer. */
+  instanceName?: string;
 }
 
 /** The most bytes of a refused form that the bridge reads and drops, so that the 413 can reach the client. More closes the connection. */
@@ -211,9 +219,15 @@ export async function startWeb(app: App, opts: WebOptions): Promise<WebServer> {
     return typeof state === "string" ? null : state;
   };
 
+  // The paired iPhones belong to the local owner token: a new token ends them.
+  const deviceStore = local ? new DeviceStore(app.db, () => readWebToken(tokenPath), now) : null;
+  const deviceOrigin = opts.deviceOrigin ?? opts.publicOrigins?.[0];
+  const devices = deviceStore && { store: deviceStore, api: deviceApi(app, deviceStore, opts.instanceName ?? hostname().replace(/\.local$/i, ""), now),
+    ...(deviceOrigin ? { origin: new URL(deviceOrigin).origin } : {}) };
+
   // One process serves one customer: the local tenant. Every owner session of the local sign-in has it.
   const core = createWebFetchHandler(app, {
-    tenant: LOCAL_TENANT, ownerAuth, admin, assets, originPolicy, httpsHosts, now, cacheNames: true, whatsappAvailable: process.platform === "darwin", ...(opts.mcpUrl ? { mcpUrl: opts.mcpUrl } : {}), ...(app.profile.hosted ? {} : { purposeCheck }), ...(local ? { signIn: local } : {}),
+    tenant: LOCAL_TENANT, ownerAuth, admin, assets, originPolicy, httpsHosts, now, cacheNames: true, whatsappAvailable: process.platform === "darwin", ...(opts.mcpUrl ? { mcpUrl: opts.mcpUrl } : {}), ...(app.profile.hosted ? {} : { purposeCheck }), ...(local ? { signIn: local } : {}), ...(devices ? { devices } : {}),
   });
 
   /** The Node bridge: the same status, the same headers (also each Set-Cookie) and the same body as the core gives. */

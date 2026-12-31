@@ -21,6 +21,12 @@ function snapshot(db: Database.Database) {
   return Object.fromEntries(tables.map(({ name }) => [name, db.prepare(`SELECT * FROM "${name}" ${order(name)}`).all()]));
 }
 
+/** Version 7 adds four new, empty tables for the paired iPhones. The other tables stay as they were. */
+function withoutDevices({ device_instance_meta: meta, device_pairing_sessions: sessions, paired_devices: devices, device_nonces: nonces, ...kept }: ReturnType<typeof snapshot>) {
+  expect([meta, sessions, devices, nonces]).toEqual([[], [], [], []]);
+  return kept;
+}
+
 describe("numbered SQLite migrations", () => {
   it("adopts the 2c5b855 DDL without changing any stored row or audit byte", () => {
     const { dir, path } = fixture();
@@ -55,7 +61,7 @@ describe("numbered SQLite migrations", () => {
       const db = openDb(path);
       try {
         // Version 3 adds one new, empty table, and version 4 two empty columns. Every table of the old file keeps its rows.
-        const { write_executions: added, ...kept } = snapshot(db);
+        const { write_executions: added, ...kept } = withoutDevices(snapshot(db));
         expect(added).toEqual([]);
         expect(kept).toEqual({ ...before, agents: before.agents!.map((row) => ({ ...row as object, label: null, client: null })) });
         expect(db.prepare("SELECT version FROM schema_version").get()).toEqual({ version: SCHEMA_VERSION });
@@ -108,7 +114,7 @@ describe("numbered SQLite migrations", () => {
     for (let pass = 0; pass < 2; pass++) {
       const db = openDb(path);
       try {
-        const { write_executions: added, ...kept } = snapshot(db);
+        const { write_executions: added, ...kept } = withoutDevices(snapshot(db));
         expect(added).toEqual([]);
         expect(kept).toEqual(before);
         expect(db.prepare("SELECT version FROM schema_version").get()).toEqual({ version: SCHEMA_VERSION });

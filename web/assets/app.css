@@ -1206,3 +1206,10 @@ h2 { font-size: 17px; gap: 6px }
   .chat-facts dl > div { display: block }
   .chat-facts dt { margin-bottom: 3px }
 }
+.pair { display: grid; justify-items: start }
+.pair > .field { width: 100% }
+.pair code { overflow-wrap: anywhere; white-space: pre-wrap }
+.qr { display: block; width: min(100%,300px); height: auto; border-radius: 12px }
+.pair-code { font-family: "JetBrains Mono",monospace; font-size: 34px; letter-spacing: .08em; color: var(--text) }
+.devices .agent-id small { padding-left: 0 }
+.devices :is(th,td):last-child { width: 1%; padding-right: var(--pad) }

@@ -1,0 +1,75 @@
+# Paired iPhones
+
+The Warden iPhone app can approve and deny the requests of a self-hosted Warden. The iPhone calls the web app over Tailscale. It uses no Funnel and no new port. Hosted Warden does not have this page or this API.
+
+## Pair an iPhone
+
+Before you start, set `web.public_origins` or `web.approval_origin` in `config.yaml` to the Tailscale address of the web app. Without one, the QR code has the address of the page that you opened.
+
+1. In the web app, open **Settings**, then **Manage devices**.
+2. Select **Pair iPhone**.
+3. Scan the QR code with the Warden app. The code works one time, for 5 minutes.
+4. Compare the code on the iPhone with the code on the page.
+5. If the codes are the same, select **Confirm**. If they are not, select **Reject**.
+
+To stop an iPhone, open its `...` menu on the Devices page and select **Revoke**. It stops at once.
+
+If you replace the web access token, every iPhone stops at once. Pair them again.
+
+## Database
+
+Schema version 7 adds four tables: `device_instance_meta`, `device_pairing_sessions`, `paired_devices` and `device_nonces`. It changes no other table. An older Warden refuses to open a database with version 7, so make a backup before you upgrade.
+
+Warden keeps only hashes of the pairing code, the poll secret and the device token. The one exception is a new device token. Warden keeps it from **Confirm** until the iPhone collects it. If the iPhone does not collect it in time, Warden deletes the token and revokes the device.
+
+## Device API
+
+Every path starts with `/api/device/`. Every body is JSON. The API never reads an owner cookie and never accepts an agent token. A refusal is `{ "error": "<word>" }`.
+
+| Route | Authentication |
+| --- | --- |
+| `POST pair/register` | The pairing code |
+| `POST pair/status` | The session ID and the poll secret |
+| `GET me` | `Authorization: Bearer warden_dev_...` |
+| `GET approvals`, `GET approvals/:id` | The same |
+| `POST nonce` | The same |
+| `POST approvals/:id/decision` | The same, and a signature |
+
+### Confirm code
+
+1. Make the SHA-256 hash of `warden-pair-confirm-v1:<code>:<public_key_x963_b64>:<instance_fingerprint>`.
+2. Take the first 30 bits, from the highest bit of the first byte.
+3. Change each 5 bits to one character of `ABCDEFGHJKLMNPQRSTUVWXYZ23456789`.
+4. Write the 6 characters as `XXX-XXX`.
+
+### Approval content
+
+`content_hash` is the SHA-256 hash of JSON with sorted keys and no spaces. JavaScript string order (UTF-16 code units) sorts the keys. The text is UTF-8, and `/` has no escape.
+
+`summary` has the full question. It can have more than one line. `args` has the arguments of the call and these fields:
+
+- `approval_items`: each item that waits, with its resource, description, reason and count.
+- `outgoing`: the exact text of a message, when there is one.
+- `unreadable`: `true` when Warden cannot read the request. You can only deny it.
+
+The app must show `summary` and `args` in full, because the signature covers them.
+
+`risk_level` is `high` for a change, for an unreadable request and for a vault item with high sensitivity. It is `low` when every vault item has low sensitivity. It is `medium` for all other reads.
+
+### Decision refusals
+
+| Status | `error` |
+| --- | --- |
+| 400 | `invalid_request`, `invalid_decision`, `request_mismatch`, `instance_mismatch`, `invalid_expires_at`, `decision_expired` |
+| 401 | `unauthorized`, `device_revoked`, `invalid_signature` |
+| 409 | `nonce_invalid`, `nonce_expired`, `nonce_replayed`, `not_pending`, `content_hash_mismatch`, `decision_refused` |
+
+A decision uses its nonce before the check of the signature. After a refusal, get a new nonce.
+
+A deny rule defeats an approval. The answer is then `200` with `"status": "denied"`. The other values are `approved` and `partly_approved`.
+
+The audit log names the iPhone in `approved_by`: `{ "surface": "device", "user": "<device_id>", "device_name": "<name>" }`.
+
+## Push messages
+
+Warden sends no push message now. `GET me` gives `"push_configured": false`. The columns `push_relay_url`, `push_instance_id` and `push_credential` of `device_instance_meta` are for a later version. When one is empty, nothing leaves this Mac.

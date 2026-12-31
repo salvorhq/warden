@@ -4,6 +4,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { serviceLabel } from "../config.js";
+import { revokeAllDevices } from "../device-pairing.js";
 import { privateWrite, savedToken } from "../token-files.js";
 import { ensureWebToken, rotateWebToken } from "../web/auth.js";
 import { UNKNOWN, type Command, type Ctx } from "./shared.js";
@@ -57,10 +58,17 @@ async function showAgentToken(rest: string[], { io, openManaged }: Ctx): Promise
   return 0;
 }
 
-/** Print the web access token. With rotate, replace it first: every web session ends. */
-function showWebToken({ io }: Ctx, rotate: boolean): number {
+/**
+ * Print the web access token. With rotate, replace it first: every web session and every paired iPhone ends.
+ * The new file alone already stops each iPhone, so an unreadable config or database does not stop the rotation.
+ */
+function showWebToken({ io, openManaged }: Ctx, rotate: boolean): number {
   const token = rotate ? rotateWebToken() : ensureWebToken().token;
-  if (rotate) io.err("The old token and every web session no longer work.");
+  if (rotate) {
+    io.err("The old token and every web session no longer work.");
+    try { if (revokeAllDevices(openManaged().app.db)) io.err("The paired iPhones no longer work. Pair them again on the Devices page."); }
+    catch { io.err("Caution: Warden could not mark the paired iPhones as revoked. The new token still stops them."); }
+  }
   io.out(token);
   return 0;
 }

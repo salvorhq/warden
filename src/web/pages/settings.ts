@@ -21,6 +21,8 @@ export interface SettingsView {
   signOut: string | null;
   /** true: the hosted links. */
   hosted?: boolean;
+  /** true: this Warden has the Devices page. */
+  devices?: boolean;
   sessionTimeout?: string;
   signedCheckpoint?: string;
   auditExport?: string;
@@ -38,7 +40,7 @@ const SHORTCUTS: ReadonlyArray<[keys: string[], action: string]> = [
   [["1", "7"], "Open a page: Dashboard, Approvals, Activity, Agents, Integrations, Rules or Settings"],
 ];
 
-export function settingsPage({ chain, head, modes, trust, user, signOut, hosted = false, sessionTimeout, signedCheckpoint, auditExport, accepted, now = Date.now() }: SettingsView, csrf: string): Raw {
+export function settingsPage({ chain, head, modes, trust, user, signOut, hosted = false, devices = false, sessionTimeout, signedCheckpoint, auditExport, accepted, now = Date.now() }: SettingsView, csrf: string): Raw {
   const chainStatus = !chain.ok ? status("error", chain.brokenAt === undefined ? "The log was changed." : `The log was changed near entry ${chain.brokenAt}.`)
     : chain.complete ? status("allow", "No change found") : status("ask", "The newest entries passed. The check of the full log runs now.");
   const row = (title: string, value: unknown) => html`<div class="preference"><span>${title}</span><div class="right">${value}</div></div>`;
@@ -54,7 +56,7 @@ ${row("Sign-in", hosted ? "Warden account" : signOut ? "Access token" : "Externa
 ${row("Time zone", homeTimeZone())}
 ${sessionTimeout ? row("Session timeout", sessionTimeout) : ""}
 </section>
-<div>${hosted ? html`<section class="panel"><div class="section-head"><h2>Passkeys</h2><a class="button ghost" href="${HOSTED_PASSKEYS}">Manage passkeys</a></div></section>` : ""}
+<div>${hosted ? html`<section class="panel"><div class="section-head"><h2>Passkeys</h2><a class="button ghost" href="${HOSTED_PASSKEYS}">Manage passkeys</a></div></section>` : ""}${devices ? html`<section class="panel"><div class="section-head"><h2>Devices</h2><a class="button ghost" href="/devices">Manage devices</a></div></section>` : ""}
 <section class="panel" id="tool-changes">
 ${trustControls({ ...trust, modes }, csrf, hosted, true, "/settings")}
 ${accepted ? html`<details class="proof"><summary>Recent changes</summary>${trustHistory({ ...trust, accepted }, now)}</details>` : ""}

@@ -395,7 +395,7 @@ function cssRules(css: string): CssRule[] {
   const rules: CssRule[] = [];
   const open: Array<{ header: string; declarations: Record<string, string> }> = [];
   let text = "";
-  const tidy = (value: string) => value.replace(/\s+/g, " ").replace(/ ?([<>=,]) ?/g, "$1").replace(/\( /g, "(").replace(/ \)/g, ")").trim();
+  const tidy = (value: string) => value.replace(/\s+/g, " ").replace(/ ?([<>=,]) ?/g, "$1").replace(/\( /g, "(").replace(/ \)/g, ")").replace(/''/g, '""').trim();
   const declare = () => {
     const at = text.indexOf(":");
     if (at > 0 && open.length) open.at(-1)!.declarations[text.slice(0, at).trim()] = tidy(text.slice(at + 1));
@@ -842,14 +842,18 @@ describe("Integrations row click opens Details", () => {
     for (const selector of ["tr.svc:has(.svc-open)", "button.svc-open"]) {
       expect(declarationsOf(rules, ["@media (scripting:none)"], selector), selector).toEqual({ cursor: "default" });
     }
+    // Without scripts the name button does nothing, but it is the only text with the name, so it must stay in view.
+    const hidden = rules.filter((r) => r.scope.includes("@media (scripting:none)") && r.declarations.display === "none").flatMap((r) => r.selectors);
+    expect(hidden).toContain("button[data-open]");
+    expect(hidden.filter((selector) => /svc-open|data-row-open/.test(selector))).toEqual([]);
   });
 
   it("reads CSS blocks to their matching brace, with complete property names and optional spaces", () => {
     const rules = cssRules(`/* a { b: c } */ @media(width<900px){ .a>.b::after{content:"}";max-width:1px} @media (min-width: 1px) { .a { top: 0 } } }
-      .a > .b::after { color: red }`);
+      .a > .b::after { color: red; content: '' }`);
     expect(declarationsOf(rules, ["@media (width<900px)"], ".a>.b::after")).toEqual({ content: '"}"', "max-width": "1px" });
     expect(declarationsOf(rules, ["@media (width<900px)", "@media (min-width:1px)"], ".a")).toEqual({ top: "0" });
-    expect(declarationsOf(rules, [], ".a>.b::after")).toEqual({ color: "red" });
+    expect(declarationsOf(rules, [], ".a>.b::after")).toEqual({ color: "red", content: '""' });
   });
 });
 

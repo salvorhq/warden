@@ -2,9 +2,9 @@ import type { AuditLog } from "../audit.js";
 import { compareFingerprint, sameFingerprint, UpstreamError, UpstreamMcp, type Fingerprint, type UpstreamSession } from "../upstream/mcp.js";
 import { autoAcceptable, toolChangeEntry } from "../upstream/trust.js";
 import type { GranolaCredentialSource } from "../ports/connector-credentials.js";
-import { mergeDuplicates, mergeFolders } from "./duplicates.js";
-import { GranolaFormatError, GranolaPageError, parseAnswer, parseFolderPage, parseMeetingPage, parseTranscriptPage, refusePrivateNotes } from "./parse.js";
-import { GRANOLA_ALLOWLIST, type FolderInfo, type MeetingDetail, type MeetingMeta } from "./types.js";
+import { addFolderNames, mergeDuplicates, mergeFolders } from "./duplicates.js";
+import { GranolaFormatError, GranolaPageError, parseAnswer, parseFolderPage, parseMeetingPage, parseTranscriptPage, refusePrivateNotes, withName } from "./parse.js";
+import { GRANOLA_ALLOWLIST, type FolderInfo, type MeetingDetail, type MeetingMeta, type ReadMeeting } from "./types.js";
 
 export class GranolaBlockedError extends Error { constructor(m: string) { super(m); this.name = "GranolaBlockedError"; } }
 
@@ -23,6 +23,13 @@ const meta = ({ notes: _n, privateNotes: _p, ...rest }: MeetingDetail): MeetingM
 const TRANSCRIPT_PAGE_CHARS = 80_000;
 const TRANSCRIPT_MAX_PAGES = 25;
 const LIST_MAX_PAGES = 10;
+/**
+ * The ways to count a transcript. Granola does not say if it counts code points or UTF-16 units, or if the end of a list page includes the line break
+ * after its last line. One way must fit every offset and the total of a transcript.
+ */
+const TRANSCRIPT_COUNTS: ReadonlyArray<{ size: (text: string) => number; lineBreak: number }> = [0, 1].flatMap((lineBreak) => [
+  { size: (text: string) => text.length, lineBreak }, { size: (text: string) => [...text].length, lineBreak },
+]);
 
 const day = (iso: string | null) => (iso ? iso.slice(0, 10) : null);
 
@@ -187,14 +194,15 @@ export class GranolaMcpSource implements GranolaSource {
     });
   }
 
-  /** Every meeting of one call, from all its pages. A page that Warden cannot read fails the whole call: the missing part can hold a copy that disagrees. */
-  private async allPages(call: Call, tool: string, args: Record<string, unknown>): Promise<MeetingDetail[]> {
-    const out: MeetingDetail[] = [];
+  /** Every meeting of one call, from all its pages. A page that Warden cannot read fails the whole call: the missing part can hold a copy that disagrees. `names` gets the folder names of the pages. */
+  private async allPages(call: Call, tool: string, args: Record<string, unknown>, names: Map<string, string>): Promise<ReadMeeting[]> {
+    const out: ReadMeeting[] = [];
     const totals: number[] = [];
     const sent = new Set<string>();
     for (let cursor: string | null = null, page = 0; page < LIST_MAX_PAGES; page++) {
       const read = parseMeetingPage(await call(tool, { ...args, ...(cursor !== null ? { cursor } : {}) }));
       out.push(...read.meetings);
+      addFolderNames(names, read.folderNames);
       if (read.total !== null) totals.push(read.total);
       cursor = read.cursor;
       if (cursor === null) {
@@ -213,19 +221,21 @@ export class GranolaMcpSource implements GranolaSource {
       const args: Record<string, unknown> = range.since || range.until
         ? { from_date: day(range.since) ?? "2000-01-01", to_date: day(range.until) ?? day(new Date(this.now()).toISOString()) }
         : { from_date: day(new Date(this.now() - 30 * 86_400_000).toISOString()) };
-      return mergeDuplicates(await this.allPages(call, "search_meetings", { ...args, limit: 100 })).map(meta);
+      const names = new Map<string, string>();
+      return mergeDuplicates(await this.allPages(call, "search_meetings", { ...args, limit: 100 }, names), names).map(meta);
     });
   }
 
   async getMeetings(ids: string[]): Promise<MeetingDetail[]> {
     return this.operation(async (call) => {
-      const out: MeetingDetail[] = [];
+      const out: ReadMeeting[] = [];
+      const names = new Map<string, string>();
       // get_meetings takes at most 10 IDs in one call.
       for (let n = 0; n < ids.length; n += 10) {
         const chunk = ids.slice(n, n + 10);
-        out.push(...(await this.allPages(call, "get_meetings", { meeting_ids: chunk })).filter((m) => chunk.includes(m.id)));
+        out.push(...(await this.allPages(call, "get_meetings", { meeting_ids: chunk }, names)).filter((m) => chunk.includes(m.id)));
       }
-      return mergeDuplicates(out);
+      return mergeDuplicates(out, names);
     });
   }
 
@@ -242,20 +252,34 @@ export class GranolaMcpSource implements GranolaSource {
   async transcript(id: string): Promise<string> {
     return this.operation(async (call) => {
       let transcript = "";
-      const totals: number[] = [];
+      let total: number | null = null;
+      let counts = TRANSCRIPT_COUNTS;
+      /** Where the line break after the last list page must be, or null when the last page was text. */
+      let breakAt: number | null = null;
       for (let offset: number | null = null, page = 0; page < TRANSCRIPT_MAX_PAGES; page++) {
         const read = parseTranscriptPage(await call("get_meeting_transcript", { meeting_id: id, max_chars: TRANSCRIPT_PAGE_CHARS, ...(offset !== null ? { offset } : {}) }), id);
         // A text page can end inside a word. A list page holds whole lines.
         transcript += read.lines && transcript && read.text ? `\n${read.text}` : read.text;
-        if (read.total !== null) totals.push(read.total);
+        // A way to count that includes a line break after a list page fits only when the next page gives that line break.
+        if (breakAt !== null && transcript[breakAt] !== "\n") counts = counts.filter(({ lineBreak }) => !lineBreak);
+        if (!counts.length) throw new GranolaPageError("The pages of the transcript do not follow each other.");
+        if (read.total !== null && total !== null && read.total !== total) throw new GranolaPageError("Granola gave two totals for one transcript.");
+        total ??= read.total;
+        if (total !== null && (read.offset ?? offset ?? 0) > total) throw new GranolaPageError("Granola gave a transcript page after the end of the transcript.");
         if (read.offset === null) {
           // Two pages can split a tag, so no page alone shows it.
           refusePrivateNotes(transcript);
-          // Granola does not say if it counts code points or UTF-16 units.
-          if (totals.some((total) => total !== transcript.length && total !== [...transcript].length)) throw new GranolaPageError("Granola did not give the whole transcript.");
+          if (total !== null && !counts.some(({ size }) => size(transcript) === total)) throw new GranolaPageError("Granola did not give the whole transcript.");
           return transcript;
         }
+        // Without text, an offset can only skip a part. The line break of an empty list page must not hide that.
+        if (!read.text) throw new GranolaPageError("Granola gave an empty page before the end of the transcript.");
         if (read.offset <= (offset ?? 0)) throw new GranolaPageError("Granola repeated a page of the transcript.");
+        // The next page starts where this one ends, by one way to count for all pages. Another offset is a gap or an overlap.
+        const next = read.offset;
+        counts = counts.filter(({ size, lineBreak }) => size(transcript) + (read.lines ? lineBreak : 0) === next);
+        if (!counts.length) throw new GranolaPageError("The pages of the transcript do not follow each other.");
+        breakAt = read.lines ? transcript.length : null;
         offset = read.offset;
       }
       throw new GranolaPageError("Granola gave a longer transcript than Warden can read.");
@@ -264,18 +288,22 @@ export class GranolaMcpSource implements GranolaSource {
 
   async folders(): Promise<FolderInfo[]> {
     return this.cached("folders", () => this.operation(async (call) => {
-      const out: FolderInfo[] = [];
+      const out: ReturnType<typeof parseFolderPage>["folders"] = [];
       const totals: number[] = [];
+      /** The entries of all pages, with the copies of a folder. The total counts them too. */
+      let entries = 0;
       for (let offset: number | null = null, page = 0; page < LIST_MAX_PAGES; page++) {
         const read = parseFolderPage(await call("list_meeting_folders", { limit: 100, ...(offset !== null ? { offset } : {}) }));
         out.push(...read.folders);
+        entries += read.rows;
         if (read.total !== null) totals.push(read.total);
         if (read.offset === null) {
-          const folders = mergeFolders(out);
-          if (totals.some((total) => total !== folders.length)) throw new GranolaPageError("Granola did not list every folder.");
-          return folders;
+          if (totals.some((total) => total !== entries)) throw new GranolaPageError("Granola did not list every folder.");
+          return mergeFolders(out).map(withName);
         }
         if (read.offset <= (offset ?? 0)) throw new GranolaPageError("Granola repeated a page of the folder list.");
+        // The offset counts the entries, also the copies of a folder. Another offset is a gap or an overlap.
+        if (read.offset !== (offset ?? 0) + read.rows) throw new GranolaPageError("The pages of the folder list do not follow each other.");
         offset = read.offset;
       }
       throw new GranolaPageError("Granola listed more folders than Warden can read.");

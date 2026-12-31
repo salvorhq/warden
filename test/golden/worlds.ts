@@ -122,7 +122,8 @@ export const DINNER = {
 };
 export const NEW_FILE = { name: "Plan", folder: "gdrive:folder:fldFinance", type: "document" as const, content: "# Plan\n\nFictional.", purpose: PURPOSE };
 export const NOTION_FETCH: NotionCall = { tool: "notion_fetch", id: ROADMAP };
-export const NOTION_UPDATE: NotionCall = { tool: "notion_update_page", id: ROADMAP, command: "replace_content", properties: null, new_str: "New fictional text.", selection: null };
+/** An ordinary change: a rule can allow it. A replacement of text always asks (test/notion-destructive.test.ts). */
+export const NOTION_UPDATE: NotionCall = { tool: "notion_update_page", id: ROADMAP, command: "insert_content_after", properties: null, new_str: "New fictional text.", selection: "Ship...widget." };
 
 const BUILDERS: Record<ConnectorId, (config?: string) => Promise<World>> = {
   async vault(config) {
@@ -165,7 +166,9 @@ const BUILDERS: Record<ConnectorId, (config?: string) => Promise<World>> = {
       },
       emailAdapterFor: (a) => a.path === "api"
         ? new GmailApiAdapter({ base: fake.restBase, bearer: async () => fake.tokenFor(a.id as "salvor"), refresh: async () => {} })
-        : new GmailMcpAdapter(new UpstreamMcp({ url: fake.mcpUrl, allowlist: GMAIL_ALLOWLIST, bearer: async () => fake.tokenFor(a.id as "salvor"), refresh: async () => {} }), () => app.emailEnsureReady(a)),
+        : Object.assign(new GmailMcpAdapter(new UpstreamMcp({ url: fake.mcpUrl, allowlist: GMAIL_ALLOWLIST, bearer: async () => fake.tokenFor(a.id as "salvor"), refresh: async () => {} }), () => app.emailEnsureReady(a)),
+          // As in Warden: the MCP path finds the original email of a draft through the Gmail API.
+          { origins: () => new GmailApiAdapter({ base: fake.restBase, bearer: async () => fake.tokenFor(a.id as "salvor"), refresh: async () => {} }).origins() }),
     });
     // The flow reads the two accounts, and the message bodies, in parallel. Their order on the wire is not fixed.
     // Each call of providerCalls adds the new calls as one sorted group: queries first, then body reads.

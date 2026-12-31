@@ -17,7 +17,7 @@ export const matchesKind = (entry: AuditEntry, kind: AuditKind, wait?: WaitLooku
   kind === "all" || auditKind(entry, wait) === kind || ((kind === "approvals" || kind === "denials") && partlyApproved(entry)) || (kind === "partial" && partlyAllowed(entry));
 
 /** The "Decision or status" filter. Each key is an ActivityDecision, the value behind the label of an entry. "ask" is wider: every entry that asked the owner. An entry with more than one result also matches the decisions of its items. */
-export const AUDIT_DECISIONS = { allow: "Allowed by a rule", ask: "Asked you", deny: "Denied by a rule", approved: "Approved by you", refused: "Denied by you", chat: "Approved in chat", chat_denied: "Denied in chat", partial: "Partially allowed", waiting: "Waiting", expired: "Expired", denied: "Denied", mixed: "Partially approved", withdrawn: "Withdrawn", rule: "Rule changes" } as const;
+export const AUDIT_DECISIONS = { allow: "Allowed by a rule", no_approval: "No approval needed", ask: "Asked you", deny: "Denied by a rule", approved: "Approved by you", refused: "Denied by you", chat: "Approved in chat", chat_denied: "Denied in chat", partial: "Partially allowed", waiting: "Waiting", expired: "Expired", denied: "Denied", mixed: "Partially approved", withdrawn: "Withdrawn", rule: "Rule changes" } as const;
 export type AuditDecision = keyof typeof AUDIT_DECISIONS;
 export const isAuditDecision = (value: string): value is AuditDecision => Object.hasOwn(AUDIT_DECISIONS, value);
 
@@ -111,7 +111,7 @@ function viewLink(filter: AuditFilter, view: AuditView, label: string): Raw {
 }
 
 export function auditPage(rows: Array<{ seq: number; entry: AuditEntry }>, filter: AuditFilter,
-  agents: string[], chain: { ok: boolean; brokenAt?: number; complete?: boolean; lastCheck?: { at: number; ok: boolean } }, now: number, names?: ChatNames, wait?: WaitLookup, older?: string, scan = rows, known: readonly (string | AgentIdentity)[] = [], hosted = false): Raw {
+  agents: string[], chain: { ok: boolean; brokenAt?: number; complete?: boolean; lastCheck?: { at: number; ok: boolean } }, now: number, names?: ChatNames, wait?: WaitLookup, older?: string, scan = rows, known: readonly (string | AgentIdentity)[] = [], hosted = false, superlist = !hosted): Raw {
   const nameOf = agentNames([...known, ...agents, ...scan.flatMap(({ entry }) => entryAgents(entry))]);
   const warning = chain.brokenAt === undefined ? "Warning: the log was changed." : `Warning: the log was changed near entry ${chain.brokenAt}.`;
   const flat = filter.view === "flat";
@@ -146,7 +146,7 @@ ${chain.ok ? "" : html`<p class="flash error" role="alert">${warning}</p>`}
 <form method="get" action="/audit" class="filters" role="search">
 <input type="search" name="q" value="${filter.search}" placeholder="Search activity" aria-label="Search activity" maxlength="160">
 <select name="agent" aria-label="Agent" data-autosubmit><option value="">All agents</option>${agents.map((a) => html`<option value="${a}"${selected(filter.agent === a)}>${nameOf(a)}</option>`)}</select>
-<select name="integration" aria-label="Integration" data-autosubmit><option value="">All integrations</option>${activityServices(hosted).filter((id) => id !== "beeper" || filter.beeper).map((id) => html`<option value="${id}"${selected(filter.integration === id)}>${SERVICE_NAME[id]}</option>`)}</select>
+<select name="integration" aria-label="Integration" data-autosubmit><option value="">All integrations</option>${activityServices(superlist).filter((id) => id !== "beeper" || filter.beeper).map((id) => html`<option value="${id}"${selected(filter.integration === id)}>${SERVICE_NAME[id]}</option>`)}</select>
 <select name="decision" aria-label="Decision or status" data-autosubmit><option value="">All decisions</option>${Object.entries(AUDIT_DECISIONS).map(([d, label]) => html`<option value="${d}"${selected(choice === d)}>${label}</option>`)}</select>
 <select name="sort" aria-label="Sort by" data-autosubmit><option value="newest"${selected(!oldest)}>Newest first</option><option value="oldest"${selected(oldest)}>Oldest first</option></select>
 <details class="more-filters"><summary class="button">${glyph("rules")}More filters${more ? html`<span class="badge">${more}<span class="sr"> on</span></span>` : ""}</summary><div class="menu-panel">

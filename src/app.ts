@@ -16,6 +16,7 @@ import { TokenStore } from "./google/tokens.js";
 import type { GranolaVault } from "./granola/credentials.js";
 import type { NotionVault } from "./notion/credentials.js";
 import type { SuperlistVault } from "./superlist/credentials.js";
+import type { SuperlistFlow } from "./superlist/flow.js";
 import { socketTransport, WhatsAppSource } from "./messages/whatsapp.js";
 import { clockFrom } from "./ports/clock.js";
 import { LocalCredentialStore } from "./ports/credentials.js";
@@ -37,10 +38,12 @@ export type { AppOptions, GranolaStatus, NotionStatus, SuperlistStatus, TenantCo
  * notionVault and superlistVault are the full file vaults (save, remove, pin, exists, version, folder, onChange), as before the
  * connector port (review R-MAJ-6). The portable TenantContext has only the narrow port there.
  */
-export type App = Omit<TenantContext<Database.Database, TokenStore, LocalTextSlots>, "granolaVault" | "notionVault"> & {
+export type App = Omit<TenantContext<Database.Database, TokenStore, LocalTextSlots>, "granolaVault" | "notionVault" | "superlist" | "hostedSuperlist"> & {
   granolaVault: GranolaVault;
   notionVault: NotionVault;
   superlistVault: SuperlistVault;
+  /** The self-hosted profile always has it (createTenantContext). */
+  superlist: SuperlistFlow;
 };
 
 /**
@@ -83,9 +86,8 @@ export function buildApp(config: Config, db: Database.Database, resolver: Resolv
     attachmentText: localAttachmentText(),
     whatsapp: options.messageSource ?? new WhatsAppSource(socketTransport(local.paths.readerSocket)),
     // The tools that change an existing calendar event, and the ones that trash, restore, copy and share a Drive file, exist only here.
-    // The hosted root never gives these ports.
+    // buildApp gives these ports only to self-hosted Warden. The hosted service has its own root.
     ...(profile.hosted ? {} : { calendarEdit: localCalendarEdit(googleFetch ?? ((input, init) => fetch(input, init))), driveEdit: localDriveEdit(googleFetch ?? ((input, init) => fetch(input, init))) }),
-    // The Gmail write tools exist only here. The hosted root never gives this port.
     ...(profile.hosted ? {} : { gmailWriteFetch: googleFetch ?? ((input, init) => fetch(input, init)) }),
     connectors: connectors.credentials,
     ...(profile.hosted ? {} : { beeper: localBeeper({ dir: options.beeperHome ?? local.paths.upstreamDir("beeper"), db, now: clock.now, logger: local.logger, fetchImpl: options.beeperFetch }) }),
@@ -93,6 +95,6 @@ export function buildApp(config: Config, db: Database.Database, resolver: Resolv
     credentialStore: (parts) => new LocalCredentialStore({ google: googleTokens, ...connectors.vaults, ...parts,
       ...(profile.hosted ? {} : { change: (ref, value, write) => { if (value === null) disconnectIntegration(app, ref); else replaceCredentials(app, ref, value, write); } }) }) }, { ...options, whatsappEnabled, whatsappSetUp });
   // The same vaults that back the ports of the context, so a write through either one is seen by both.
-  const app: App = { ...context, granolaVault: connectors.vaults.granola, notionVault: connectors.vaults.notion, superlistVault: connectors.vaults.superlist };
+  const app: App = { ...context, superlist: context.superlist!, granolaVault: connectors.vaults.granola, notionVault: connectors.vaults.notion, superlistVault: connectors.vaults.superlist };
   return app;
 }

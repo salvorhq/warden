@@ -1,4 +1,4 @@
-import { clientArgument } from "../messages/operation.js";
+import { clientArgument, splitDraftWarning } from "../messages/operation.js";
 import { fullLine, neutralizeQuoteLookalikes, oneLine } from "../text.js";
 import { changes, type ApprovalPrompt, type ApprovalResult, type Approver, type ItemAnswer } from "../types.js";
 
@@ -196,8 +196,10 @@ export function chatPromptText(p: ApprovalPrompt): string {
   const label = fullLine(p.messages?.label ?? "WhatsApp");
   const operation = fullLine(p.messages?.operation ?? "read");
   const target = label === "Email" ? "emails" : `${label} messages`;
-  const scope = p.messages?.query && p.question ? messageScope(p.question, `${operation} ${label} messages`) : "";
-  return card(p, `${operation === "search" ? "search" : "read"} your ${target}${scope}`);
+  const { warning, query } = splitDraftWarning(p.question ?? "");
+  const scope = p.messages?.query && query ? messageScope(query, `${operation} ${label} messages`) : "";
+  const text = card(p, `${operation === "search" ? "search" : "read"} your ${target}${scope}`);
+  return warning ? `${text}\n${warning}` : text;
 }
 
 export function notionPromptText(p: ApprovalPrompt): string {

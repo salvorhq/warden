@@ -1,4 +1,4 @@
-/** The self-hosted wiring of gcal_update_event, gcal_delete_event and gcal_respond_event. The hosted entry never imports this file. */
+/** The wiring of gcal_update_event, gcal_delete_event and gcal_respond_event. Self-hosted Warden always gives it. The hosted service gives it only while the owner has writes on. */
 import { CalendarEditApi } from "../calendar/edit-api.js";
 import { CalendarEditFlow } from "../calendar/edit-flow.js";
 import { CalendarEditPolicy } from "../calendar/edit-policy.js";

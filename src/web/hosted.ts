@@ -21,6 +21,11 @@ export interface HostedWebOptions {
    * The pair state comes from the context (whatsappSetUp). Absent: WhatsApp shows as "Self-hosted macOS only".
    */
   whatsappBridge?: boolean;
+  /**
+   * true: this hosted service has the Superlist routes below and gives the context a superlistFetch. The pages then offer
+   * Superlist. Absent: no page names it.
+   */
+  superlist?: boolean;
 }
 
 /**
@@ -46,12 +51,14 @@ const CONNECT: Partial<Record<ConnectorId, string>> = {
   "google-drive": "/connect/google/start?connector=drive",
   notion: "/connect/notion/start",
   granola: "/connect/granola/start",
+  superlist: "/connect/superlist/start",
   // The hosted root owns the pair dialog on this page. Each link goes there, so there is one setup flow.
   whatsapp: "/connections#whatsapp",
 };
 const DISCONNECT: Partial<Record<ConnectorId, string>> = {
   notion: "/connect/notion/disconnect",
   granola: "/connect/granola/disconnect",
+  superlist: "/connect/superlist/disconnect",
 };
 
 /** The start of the hosted connection. A page links to WhatsApp only with HostedWebOptions.whatsappBridge. */

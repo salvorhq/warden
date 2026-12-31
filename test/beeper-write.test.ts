@@ -5,14 +5,20 @@ import { sha256 } from "../src/beeper/text.js";
 import { checkRuleInput } from "../src/web/rule-changes.js";
 import { ChatApprover } from "../src/approvals/chat.js";
 import { FakeApprover, type makeApp } from "./helpers.js";
-import { fakeChat, IN_MERGE, MERGED, P, people, SAM, SECRET, setup, TEAM, TOKEN } from "./helpers/fake-beeper.js";
+import { fakeChat, IN_MERGE, MERGED, P, people, SAM, SECRET, setup as connected, TEAM, TOKEN } from "./helpers/fake-beeper.js";
 
 const TEXT = "Lunch at 1 PM?\n\n  Bring the  plan & <notes>.";
+/** A new draft needs no approval by default (test/new-drafts.test.ts). The owner asks for drafts here, so these tests cover the approved path. */
+async function setup(o?: Parameters<typeof connected>[0]) {
+  const s = await connected(o);
+  s.app.rules.setOwnerRule("*", ALL_BEEPER, "ask", "create");
+  return s;
+}
 type Setup = Awaited<ReturnType<typeof setup>>;
 const draft = (s: Setup, text = TEXT) => s.approved(s.flow.createDraft(s.ctx(), { chat: SAM, text, ...P }));
 
 describe("drafts", () => {
-  it("asks by default, and sends only the draft field", async () => {
+  it("asks with an Ask rule, and sends only the draft field", async () => {
     const s = await setup();
     const { response } = await draft(s);
     expect(response).toMatchObject({ status: "ok", beeper: { sent: false, draft: { chat: SAM, can_send: true } } });

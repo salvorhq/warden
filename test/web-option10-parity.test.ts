@@ -258,7 +258,7 @@ describe("the Dashboard", () => {
     const broken = between(await t.text("/"), '<section class="panel needs-attention"', "</section>");
     expect(broken).toContain("sam@old.example");
     expect(broken).not.toContain("sam@home.example");
-    expect(broken).toContain('<a class="button small" href="/connections#google-problems">Reauthenticate</a>');
+    expect(broken).toContain('<a class="button small ghost" href="/connections#google-problems">Reauthenticate</a>');
     expect(broken).not.toContain("healthy");
     expect(broken).not.toContain("gold");
     ask(app, "May I read this?");
@@ -277,13 +277,13 @@ describe("the Dashboard", () => {
     expect((await t.text("/")).match(/class="button gold"/g)).toBeNull();
     const first = (await card())!;
     expect(first).toContain("0 of 3 steps done");
-    expect(first).toContain('class="button" href="/agents?add=1">Connect an agent</a>');
+    expect(first).toContain('class="button secondary" href="/agents?add=1">Connect an agent</a>');
     for (const id of ["gmail", "google-calendar", "google-drive", "notion", "granola", "whatsapp"]) expect(first).toContain(`href="/connections#${id}"`);
     expect(first).toContain("data-dismiss-onboarding");
     google(app, "home");
     const second = (await card())!;
     expect(second).toContain("1 of 3 steps done");
-    expect(second).toContain('class="button" href="/agents?add=1">Connect an agent</a>');
+    expect(second).toContain('class="button secondary" href="/agents?add=1">Connect an agent</a>');
     app.agents.add("codex");
     expect(await card()).toContain("2 of 3 steps done");
     // The owner's own changes are not a protected call.
@@ -367,8 +367,8 @@ describe("two agents with the same name show their agent ID on each page (round 
     expect(between(page, '<section class="panel feature"', "</section>")).toContain("Work Bot (work-bot)</span>");
     const recent = between(page, '<ul class="recent-list">', "</ul>");
     for (const id of ["work-bot", "work_bot"]) {
-      expect(recent).toContain(`Work Bot (${id}) · Personal Vault`);
-      expect(recent).toContain("Asked for");
+      const row = recent.split("</li>").find(part => part.includes(`Work Bot (${id}) · Personal Vault`));
+      expect(row).toContain("Asked for");
     }
     expect(page).not.toMatch(BARE);
   });
@@ -528,7 +528,7 @@ describe("the Agents page", () => {
     expect(rows([row({ id: HOST_ID, label: "ChatGPT" })])).not.toContain("Ag 515fb3d9");
   });
 
-  it("a row has the badge, the rule count, Copy MCP URL, Manage and Revoke, in plain words", () => {
+  it("an agent row shows the status, rule count and actions", () => {
     const rule = (agent: string) => ({ agent }) as RuleRow;
     const page = rows([row({})], [rule("codex"), rule("*")]);
     const line = between(page, '<tr>\n<td><div class="agent-id">', "</tr>");
@@ -565,7 +565,7 @@ describe("the Agents page", () => {
     const created = await (await t.post("/agents", { id: "work-laptop", harness: "cursor" })).text();
     expect(page).toContain('class="gold" type="button" data-open="add-agent"');
     expect(created).toContain('class="gold" type="button" data-open="add-agent"');
-    expect(created).toMatch(/<button type="button" data-copy>.*Copy token<\/button>/);
+    expect(created).toMatch(/<button type="button" class="ghost" data-copy>.*Copy token<\/button>/);
     expect(created).toContain("Token for Work Laptop</h2>");
     expect(created).toContain("Set up your client");
     expect([...created.matchAll(/data-tab="([\w-]+)"/g)].map((m) => m[1])).toEqual(["codex", "claude", "claude-desktop", "chatgpt", "cursor", "grok", "muse", "custom"]);
@@ -600,7 +600,7 @@ describe("the Agents page", () => {
     expect([r.status, r.headers.get("cache-control")]).toEqual([200, "no-store"]);
     expect(body.match(new RegExp(TOKEN, "g"))).toHaveLength(1);
     expect(body).toContain('class="gold" type="button" data-open="add-agent"');
-    expect(body).toMatch(/<button type="button" data-copy>.*Copy token<\/button>/);
+    expect(body).toMatch(/<button type="button" class="ghost" data-copy>.*Copy token<\/button>/);
     const next = TOKEN.exec(body)![0];
     expect(app.agents.verify(token)).toBeUndefined();
     expect(app.agents.verify(next)).toMatchObject({ id: "codex", approval_mode: "owner" });
@@ -649,7 +649,7 @@ describe("the Activity page", () => {
 });
 
 describe("the Settings page", () => {
-  it("has the account, preferences, export and shortcut cards", async () => {
+  it("shows the account, tool changes, audit export and keyboard shortcuts", async () => {
     const page = await open().text("/settings");
     for (const title of ["Account", "Audit log", "Account data"]) expect(page).toContain(`<h2>${title}</h2>`);
     expect(page).toContain('<h2 id="trust-title">Tool changes</h2>');

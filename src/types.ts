@@ -72,6 +72,12 @@ export interface Resolver {
   score(input: { question: string; purpose: string }, catalog: ResourceMeta[]): Promise<ResourceScore[]>;
   /** Only the need and purpose leave Warden for message classification. */
   checkPurpose(input: { need: string; purpose: string }): Promise<PurposeFit>;
+  /**
+   * true: this product has no purpose check, so checkPurpose always gives the fit null. Only a resolver that never checks can say
+   * this. A resolver that checks never sets it: its null, and a ResolverUnavailableError, mean that the check is unavailable.
+   * Only a new Gmail draft reads it, for the default and for an exact Allow rule (GmailWritePolicy). Every other decision asks for a null, whatever the reason.
+   */
+  readonly noPurposeCheck?: boolean;
 }
 
 export class ResolverUnavailableError extends Error {

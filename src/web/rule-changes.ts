@@ -5,6 +5,7 @@ import type { DriveOptIn, RuleOperation, WriteRuleOperation } from "../messages/
 import type { RuleRow, RuleStore } from "../rules.js";
 import type { RuleDecision } from "../types.js";
 import { ACCOUNT_SCOPE } from "../messages/email/uri.js";
+import { SUPERLIST_RULE_OPERATIONS } from "../superlist/hosted/types.js";
 import { INBOX, listIdOf } from "../superlist/types.js";
 import { ruleAgent, takesOperation } from "./targets.js";
 import { RULE_OPERATIONS, RuleChangedError } from "../rules.js";
@@ -29,18 +30,21 @@ export interface SourceWrites {
   neverAllow?: { operations: ReadonlySet<Write>; error: string; denyOnly?: true };
   /** false: the source has no digest, so a digest rule means nothing. */
   digest: boolean;
+  /** Every operation that a rule can name, when the source has fewer than the others. A rule on another one has no effect. */
+  only?: readonly string[];
 }
 
 /**
  * Shared connector prep: one map from source to its write operations. A source is the part of the resource before the
  * first ':' (notion:page:<id> is "notion"). A source that is not in the map has no write operations.
- * Notion, Google Calendar, Google Drive, Superlist and Beeper each keep their own limits here, never a text union.
+ * Notion, Google Calendar, Google Drive, Gmail, Superlist and Beeper each keep their own limits here, never a text union.
  */
 export const SOURCE_WRITES: Readonly<Record<string, SourceWrites>> = Object.freeze({
   notion: {
     label: "Notion", writes: new Set<WriteRuleOperation>(["create", "update", "move", "comment", "delete"]),
     writeAllowOn: (resource: string) => /^notion:(?:page|database):/.test(resource),
     writeAllowError: "A change can be allowed only for one Notion page or database. Choose the page.", digest: true,
+    neverAllow: { operations: new Set<WriteRuleOperation>(["delete"]), error: "Warden always asks before an agent deletes a Notion page. Choose Deny or Ask." },
   },
   gcal: {
     label: "Google Calendar", writes: new Set<WriteRuleOperation>(["create"]),
@@ -56,28 +60,41 @@ export const SOURCE_WRITES: Readonly<Record<string, SourceWrites>> = Object.free
   beeper: {
     label: "Beeper", writes: new Set<WriteRuleOperation>(["create"]),
     writeAllowOn: (resource: string) => parseBeeperChat(resource) !== null,
-    writeAllowError: "To let an agent write drafts without asking you, choose one Beeper chat.", digest: false,
+    writeAllowError: "An Allow rule for drafts needs one Beeper chat. A new draft needs no approval, unless an Ask rule for drafts covers it.", digest: false,
   },
+  // Warden can add a task and nothing else (SuperlistPolicy.create). The hosted service itself refuses an Allow while Write is off.
   superlist: {
     label: "Superlist", writes: new Set<WriteRuleOperation>(["create"]),
     writeAllowOn: (resource: string) => resource === INBOX || listIdOf(resource) !== null,
-    writeAllowError: "To let an agent add tasks without asking you, choose one Superlist list or the inbox.", digest: false,
+    writeAllowError: "To let an agent add tasks without asking you, choose one Superlist list or the inbox.", digest: false, only: SUPERLIST_RULE_OPERATIONS,
+  },
+  // A new draft needs no approval by default, so no rule has to allow it. An Ask rule for drafts makes Warden ask before each one, and
+  // a Deny blocks it (GmailWritePolicy). Hosted Warden asks for each other change of Gmail, so no rule there can name one.
+  email: {
+    label: "Gmail", writes: new Set<WriteRuleOperation>(["create"]), writeAllowOn: () => false,
+    writeAllowError: "A new Gmail draft needs no Allow rule. Choose Deny or Ask.", digest: true,
   },
 });
 
 /**
  * What only self-hosted Warden can write. The hosted service cannot, so SOURCE_WRITES is the default.
+ * Superlist: it can also add a task (SuperlistPolicy.create).
  * Calendar: it can also change an event that exists already (CalendarEditPolicy). No rule allows a deletion, and an Allow for a
  * change counts only for an event without guests.
  * Drive: it can also move a file to the trash, restore it and copy it (DriveEditPolicy). "delete" is the move to the trash. An Ask
  * there would close the folder for each other kind of request (DrivePolicy) and change nothing for the trash, so only a Deny can
  * name it. "copy" and "restore" are opt-ins: without an Allow for them on the exact folder, Warden asks.
- * Gmail: the hosted service only reads it, so SOURCE_WRITES holds no Gmail entry. In email rules, create and update act on drafts,
+ * Gmail: a rule can also name each other change of drafts, labels and Trash. In email rules, create and update act on drafts,
  * move acts on labels, and delete covers Trash and the deletion of a draft. No operation names a send. Only a rule on one exact
- * account can allow a write (GmailWritePolicy).
+ * account can allow a write. A new draft needs no rule. Only an Ask for "create" asks before one, and a Deny blocks it (GmailWritePolicy).
  */
 export const SELF_HOSTED_WRITES: Readonly<Record<string, SourceWrites>> = Object.freeze({
   ...SOURCE_WRITES,
+  superlist: {
+    label: "Superlist", writes: new Set<WriteRuleOperation>(["create"]),
+    writeAllowOn: (resource: string) => resource === INBOX || listIdOf(resource) !== null,
+    writeAllowError: "To let an agent add tasks without asking you, choose one Superlist list or the inbox.", digest: false,
+  },
   gcal: {
     ...SOURCE_WRITES.gcal!, writes: new Set<WriteRuleOperation>(["create", "update", "delete"]),
     writeAllowError: "To let an agent add or change events without asking you, choose one calendar.",
@@ -112,6 +129,7 @@ export function writeOperationsOf(resource: string): ReadonlySet<Write> {
 
 export function checkWriteRule(resource: string, operation: string, decision: string, sources = SOURCE_WRITES): void {
   const entry = sourceWritesOf(resource, sources);
+  if (entry?.only && !entry.only.includes(operation)) throw new RuleInputError(`${entry.label} rules can limit only searching, opening and reading, or adding tasks.`);
   if (operation === "digest" && entry && !entry.digest) throw new RuleInputError(`${entry.label} has no digest. Choose another kind of request.`);
   if (!isWriteOperation(operation)) return;
   if (!entry?.writes.has(operation as Write)) {

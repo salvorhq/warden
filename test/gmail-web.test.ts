@@ -12,6 +12,7 @@ import { ensureWebToken } from "../src/web/auth.js";
 import { connectionsPage, needAttention, type ConnectionsView } from "../src/web/pages.js";
 import { editRulePage, rulesPage, ruleRemoval } from "../src/web/pages/rules.js";
 import { startWeb } from "../src/web/server.js";
+import { RuleChanges, SELF_HOSTED_WRITES, SOURCE_WRITES } from "../src/web/rule-changes.js";
 import { headline } from "../src/web/activity.js";
 import { TARGET_FORM } from "../src/web/targets.js";
 import { gmailTargets, newGmailPhrases, ruleSentence, verbTable } from "../src/web/words.js";
@@ -33,11 +34,11 @@ function appWith(scope: string, path: "api" | "mcp" = "api") {
 }
 
 describe("Integrations", () => {
-  const show = (scope: string, path: "api" | "mcp" = "api") => {
+  const show = (scope: string, path: "api" | "mcp" = "api", hosted = false) => {
     const { app } = appWith(scope, path);
     const view: ConnectionsView = { whatsapp: { ok: false, cause: "not_configured", detail: "x" }, accounts: app.emailAccounts.list(), calendar: calendarAccess(app.emailAccounts, app.googleTokens),
       drive: driveAccess(app.emailAccounts, app.googleTokens), gmail: gmailAccess(app.emailAccounts, app.googleTokens), notion: NO_NOTION, agents: [] };
-    const page = connectionsPage(view, NOW).html;
+    const page = connectionsPage(view, NOW, undefined, undefined, hosted).html;
     const at = page.indexOf('<tr class="svc" id="gmail">');
     return { page, row: page.slice(at, page.indexOf("</tr>", at)), attention: needAttention(view, NOW) };
   };
@@ -51,6 +52,11 @@ describe("Integrations", () => {
     expect(page).toContain("warden google reconsent work");
   });
 
+  it("the account details say what can still ask before a new draft", () => {
+    expect(show(`${GMAIL_READONLY} ${GMAIL_MODIFY}`).page).toContain("Read email, save new drafts without approval (an Ask rule for drafts, or a purpose check that fails or is not available, can still ask you), and change drafts, labels and email (each send asks you)");
+    // Warden Cloud has no purpose check.
+    expect(show(`${GMAIL_READONLY} ${GMAIL_MODIFY}`, "api", true).page).toContain("Read email, save new drafts without approval (an Ask rule for drafts can still ask you), and change drafts, labels and email (each send asks you)");
+  });
   it("shows Read and write with gmail.modify", () => {
     for (const scope of [`${GMAIL_READONLY} ${GMAIL_MODIFY}`, GMAIL_MODIFY]) {
       const { row, attention } = show(scope);
@@ -121,6 +127,28 @@ describe("words", () => {
   });
 });
 
+it("the owner can save an Ask and a Deny for new drafts, and the pages name it", () => {
+  for (const [hosted, sources] of [[false, SELF_HOSTED_WRITES], [true, SOURCE_WRITES]] as const) {
+    const { app } = appWith(GMAIL_MODIFY);
+    const changes = new RuleChanges(app.db, app.rules, app.audit, undefined, undefined, sources);
+    for (const resource of ["email:*", "email:work:*", "email://addr/x@y.example", "email://domain/y.example", ...(hosted ? [] : ["beeper:*", "beeper:account:telegram"])]) for (const decision of ["ask", "deny"]) {
+      const saved = changes.create(resource, { agent: "*", decision, operation: "create", note: "" });
+      expect(saved, resource).toMatchObject({ resource, decision, operation: "create" });
+      const edit = editRulePage(saved, [], "csrf", undefined, undefined, [saved], undefined, [], undefined, hosted).html;
+      expect(edit).toContain(`Now: ${ruleSentence(saved, undefined, undefined, hosted)}.`);
+      expect(edit).toMatch(/<option value="create"[^>]* selected/);
+      app.rules.remove(saved.id);
+    }
+    const page = rulesPage([], [], "csrf", NOW, undefined, undefined, undefined, undefined, undefined, hosted).html;
+    expect(page).toMatch(/<option value="create"[^>]*>Adding \([^<]*Gmail drafts/);
+    expect(page).toContain("“Ask me” here does not ask before a new draft. A Deny rule still blocks it.");
+    expect(page).not.toMatch(/also asks before each new draft|unless you choose “Ask me”/);
+    // The hosted service has no other rule for a change of Gmail, and no Allow for a draft that passes without one.
+    if (hosted) for (const [decision, operation] of [["allow", "create"], ["ask", "update"], ["deny", "delete"]] as const) expect(() => changes.create("email:work:*", { agent: "*", decision, operation, note: "" })).toThrow();
+    app.close();
+  }
+});
+
 it("the rule editor and the saved rule name the same target", () => {
   const targets = (resource: string, hosted = false) => gmailTargets(resource, hosted);
   for (const resource of ["email://addr/x@y.example", "email://domain/y.example", "email:work:*", "email:*"]) {
@@ -130,8 +158,13 @@ it("the rule editor and the saved rule name the same target", () => {
     }
   }
   expect(targets("email://addr/x@y.example")).toMatchObject({ "deny|*": "email with x@y.example", "allow|*": "emails from x@y.example" });
-  // The hosted service and the other integrations keep their one phrase.
-  expect(targets("email://addr/x@y.example", true)).toBeNull();
+  // In the hosted service, a Deny for all actions and each rule for new drafts also cover a draft to the address.
+  for (const [key, target] of Object.entries(targets("email://addr/x@y.example", true)!)) {
+    const [decision, operation] = key.split("|") as ["allow" | "ask" | "deny", string];
+    expect(ruleSentence({ agent: "codex", resource: "email://addr/x@y.example", operation, decision }, undefined, undefined, true).endsWith(` ${target}`), key).toBe(true);
+  }
+  expect(targets("email://addr/x@y.example", true)).toMatchObject({ "deny|*": "email with x@y.example", "deny|create": "email with x@y.example", "ask|create": "email with x@y.example", "ask|*": "emails from x@y.example", "allow|*": "emails from x@y.example" });
+  // The other integrations keep their one phrase.
   expect(targets("notion:*")).toBeNull();
 });
 
@@ -258,9 +291,12 @@ describe("the web app", () => {
       expect(shown.endsWith(` · ${gmailTargets(resource, false)![`${decision}|${operation}`]}`), shown).toBe(true);
       return { shown, hosted };
     };
-    expect(await scope("email://addr/x@y.example", "deny", "*")).toEqual({ shown: "Any kind of request · email with x@y.example", hosted: "Any kind of request · emails from x@y.example" });
-    expect(await scope("email://domain/y.example", "deny", "*")).toEqual({ shown: "Any kind of request · email with anyone at y.example", hosted: "Any kind of request · emails from anyone at y.example" });
-    expect(await scope("email://addr/x@y.example", "deny", "read")).toEqual({ shown: "Opening, reading, changing and sending · email with x@y.example", hosted: "Opening and reading · emails from x@y.example" });
+    expect(await scope("email://addr/x@y.example", "deny", "*")).toEqual({ shown: "Any kind of request · email with x@y.example", hosted: "Any kind of request · email with x@y.example" });
+    expect(await scope("email://domain/y.example", "deny", "*")).toEqual({ shown: "Any kind of request · email with anyone at y.example", hosted: "Any kind of request · email with anyone at y.example" });
+    expect(await scope("email://addr/x@y.example", "deny", "read")).toEqual({ shown: "Opening, reading, changing and sending · email with x@y.example", hosted: "Opening, reading, changing and sending · email with x@y.example" });
+    expect((await scope("email:work:*", "deny", "read")).hosted).toBe("Opening, reading, changing and sending · email in your work account");
+    expect(await scope("email://addr/x@y.example", "ask", "create")).toEqual({ shown: "Saving new drafts · email with x@y.example", hosted: "Saving new drafts · email with x@y.example" });
+    expect(await scope("email://domain/y.example", "ask", "*")).toEqual({ shown: "Any kind of request · emails from anyone at y.example", hosted: "Any kind of request · emails from anyone at y.example" });
     expect((await scope("email://addr/x@y.example", "allow", "read")).shown).toBe("Opening and reading · emails from x@y.example");
     expect((await scope("email://addr/x@y.example", "allow", "*")).shown).toBe("Any kind of request · emails from x@y.example");
     app.close();
@@ -327,13 +363,17 @@ describe("the web app", () => {
       for (const kind of ["email-address", "email-domain"]) expect(option(html, kind).text).toBe(newGmailPhrases(kind, false)![key]);
       expect(option(html, "email-domain").ask).toBe("Email domain");
     });
-    it("no other target and nothing in the hosted service changes", () => {
+    it("no other target changes, and the hosted service has the words of its own rules", () => {
       const [local, hosted] = [form(false), form(true)];
       expect([...local.matchAll(/data-phrases=/g)]).toHaveLength(2);
-      expect(hosted).not.toContain("data-phrases");
-      for (const kind of ["email-address", "email-domain"] as const) expect(option(hosted, kind)).toEqual({ text: TARGET_FORM[kind].phrase, ask: TARGET_FORM[kind].ask, phrases: null });
+      expect([...hosted.matchAll(/data-phrases=/g)]).toHaveLength(2);
+      for (const kind of ["email-address", "email-domain"] as const) {
+        const shown = option(hosted, kind);
+        expect(shown).toMatchObject({ text: TARGET_FORM[kind].phrase, ask: option(local, kind).ask });
+        expect(JSON.parse(shown.phrases!)).toEqual(newGmailPhrases(kind, true));
+      }
       expect(newGmailPhrases("email-account", false)).toBeNull();
-      expect(newGmailPhrases("email-address", true)).toBeNull();
+      expect(newGmailPhrases("email-address", true)).toMatchObject({ "deny|*": "email with", "ask|create": "email with", "ask|*": "emails from", "deny|read": "email with", "ask|read": "emails from" });
     });
     it("the page changes the words with the decision and the action", () => {
       const phrases = newGmailPhrases("email-domain", false)!;

@@ -128,7 +128,7 @@ describe("the removal of a specific Calendar or Notion rule names the Allow rule
       .filter((operation) => new CalendarPolicy(store(rules), 0).calendar({ agent: "codex", operation, calendar: id, purposeFit: 1 }).kind === "allow").map((op) => `${id} ${op}`));
     const notion = (rules: RuleRow[]) => [{ id: "a".repeat(32), ancestors: [] }, { id: "b".repeat(32), ancestors: ["a".repeat(32)] }].flatMap((chain) => {
       const policy = new NotionPolicy(store(rules));
-      return [...(["search", "read"] as const).filter((op) => policy.read("codex", op, chain).kind === "allow"), ...(["update"] as const).filter((op) => policy.write("codex", op, [chain], [chain]).kind === "allow")].map((op) => `${chain.id} ${op}`);
+      return [...(["search", "read"] as const).filter((op) => policy.read("codex", op, chain).kind === "allow"), ...(["update"] as const).filter((op) => policy.write("codex", op, [chain], [chain], false).kind === "allow")].map((op) => `${chain.id} ${op}`);
     });
     for (const [targets, change, passed] of [[["gcal:*", HOME, WORK], "create", calendar], [["notion:*", PAGE, CHILD], "update", notion]] as const) {
       let opened = 0;
@@ -243,7 +243,10 @@ describe("the Drive default without a rule for any kind of request (m1)", () => 
   });
   it("other rules keep the text", () => {
     for (const rules of [[["codex", FINANCE, "allow", "read"]], [["claude-code", ALL, "allow", "read"]]] as Rule[][]) expect(drive(rules)).toContain("Folders only</option>");
-    expect(drive([["codex", ALL, "ask"], ["codex", ALL, "allow", "read"]])).not.toMatch(/selected[^>]*>No default|Folders only/);
+    const saved = drive([["codex", ALL, "ask"], ["codex", ALL, "allow", "read"]]);
+    expect(saved).toContain('<option value="ask" selected>Ask me</option>');
+    expect(saved).toContain('<option value="remove">No default</option>');
+    expect(saved).not.toMatch(/selected[^>]*>No default|Folders only/);
   });
 });
 

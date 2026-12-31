@@ -14,7 +14,7 @@ import { WebOriginPolicy } from "../src/transports/origin.js";
 import { DiskAssetManifest } from "../src/web/assets.js";
 import { contextFor, itemStates, NOW, openWorld, PURPOSE } from "./golden/worlds.js";
 import { MemorySource } from "./helpers/fake-granola.js";
-import { ORPHAN, Q4, ROADMAP, WIKI } from "./helpers/fake-notion.js";
+import { ORPHAN, Q4, ROADMAP, TASKS, WIKI } from "./helpers/fake-notion.js";
 import { FakeApprover, makeApp } from "./helpers.js";
 
 const HOST = "owner.warden.example";
@@ -335,7 +335,7 @@ describe("the Agents page", () => {
     const body = await (await open().post("/agents", { id: "codex", harness: "codex" })).text();
     const panel = /<div class="tab-panel" data-tab="codex">.*?<\/p><\/div><\/div>/s.exec(body)![0];
     // Copy must remain outside the closed disclosure, in the same copy box as the command.
-    expect(panel).toMatch(/<div class="copy-box"><details class="word"><summary>Setup command<\/summary><pre[^>]*><code>[^<]+<\/code><\/pre><\/details>\s*<button type="button" data-copy aria-label="Copy: Codex command">/);
+    expect(panel).toMatch(/<div class="copy-box"><details class="word"><summary>Setup command<\/summary><pre[^>]*><code>[^<]+<\/code><\/pre><\/details>\s*<button type="button" class="ghost" data-copy aria-label="Copy: Codex command">/);
     expect([...panel.matchAll(/<button[^>]* data-copy aria-label="([^"]+)">/g)].map((m) => m[1])).toEqual(["Copy: Codex configuration", "Copy: Codex command"]);
     expect([...panel.matchAll(/<pre tabindex="0" role="group" aria-label="([^"]+)">/g)].map((m) => m[1])).toEqual(["Codex configuration", "Codex command"]);
   });
@@ -832,6 +832,42 @@ describe("the Dashboard and Approvals describe each item before the answers (rou
       expect(before(page, id)).toContain('<p class="lines">&#60;script&#62;alert(1)&#60;/script&#62;</p>');
       expect(page).not.toContain("<script>alert(1)");
       expect(before(page, id)).toContain(`${"x".repeat(2000)} [100 more characters not shown]</p>`);
+    }
+  });
+
+  it("a change that the large card cuts gets no approval on the card, only on its Details page (Codex review 4, M2)", async () => {
+    const world = await openWorld("notion");
+    const ctx = contextFor(world, new FakeApprover("none"), "owner");
+    const columns = (count: number) => Array.from({ length: count }, (_, n) => `${String(n).padStart(2, "0")}${"x".repeat(198)}`);
+    const ask = async (names: string[]) => (await world.app.notion.run(ctx, { purpose: PURPOSE },
+      { tool: "notion_update_database", id: TASKS, title: null, properties: Object.fromEntries(names.map((name) => [name, null])) })).pending!.request_id;
+    const t = open(world.app);
+    const card = async (path: string, id: string) => {
+      const page = await (await t.get(path)).text();
+      const start = page.lastIndexOf("<section", page.indexOf(`action="/approvals/${id}"`));
+      return page.slice(start, page.indexOf("</section>", start));
+    };
+    const names = columns(11);
+    const long = await ask(names);
+    for (const path of ["/", "/approvals"]) {
+      const html = await card(path, long);
+      expect(html, path).toContain("more characters not shown]");
+      expect(html, path).toContain("This card does not show the whole change. Open Details to read all of it and approve it there.");
+      expect(html, path).not.toMatch(/allow_once|Allow once|Always allow/);
+      expect(html.match(new RegExp(`href="/approvals/${long}`, "g")), path).toHaveLength(1);
+      expect(html, path).toContain('value="deny"');
+    }
+    const details = await (await t.get(`/approvals/${long}`)).text();
+    for (const name of names) expect(details).toContain(`“${name}”`);
+    expect(details).toContain("in the database “Tasks”, in the page “Team wiki”");
+    expect(details).toContain('value="allow_once"');
+    // A change that fits keeps its answer on the card.
+    world.app.pending.answer(long, Object.fromEntries(world.app.pending.get(long)!.items.map((item) => [item.resource, "deny" as const])));
+    const short = await ask(columns(2));
+    for (const path of ["/", "/approvals"]) {
+      const html = await card(path, short);
+      expect(html, path).toContain('value="allow_once"');
+      expect(html, path).not.toContain("does not show the whole change");
     }
   });
 

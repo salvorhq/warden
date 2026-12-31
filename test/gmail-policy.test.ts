@@ -3,7 +3,7 @@ import { ChatApprover } from "../src/approvals/chat.js";
 import { type RuleOperation } from "../src/messages/types.js";
 import { FakeApprover } from "./helpers.js";
 import { mail } from "./helpers/fake-gmail-write.js";
-import { P, CALLS, EVERY_OPERATION, FLOOR, OPTIONAL, OWNER_ONLY, savedByWarden, setup, type Setup, TOOLS } from "./helpers/gmail-setup.js";
+import { askDrafts, P, CALLS, EVERY_OPERATION, FLOOR, OPTIONAL, OWNER_ONLY, savedByWarden, setup, type Setup, TOOLS } from "./helpers/gmail-setup.js";
 
 describe("rules", () => {
   const SCOPES = ["email:work:*", "email:*", "email://addr/kim@partner.example", "email://domain/partner.example", "label:partners"];
@@ -32,6 +32,8 @@ describe("rules", () => {
 
   it.each(OPTIONAL)("%s: only the exact operation on the exact account allows", async (tool, op) => {
     const wide = setup();
+    // A new draft needs no rule. Here an Ask covers it, and no wide allow takes that away.
+    if (tool === "gmail_create_draft") askDrafts(wide);
     wide.app.labels.add("email://domain/partner.example", "partners");
     for (const other of EVERY_OPERATION.filter((o) => o !== op)) allowEverywhere(wide, other);
     for (const scope of SCOPES.slice(1)) for (const who of ["claude-code", "*"]) wide.rule(scope, "allow", op, who);
@@ -40,6 +42,8 @@ describe("rules", () => {
 
     for (const who of ["claude-code", "*"]) {
       const exact = setup();
+      // The Ask on all email needs the exact allow to pass. An Ask on a person or on an address of the owner stays (gmail-new-draft.test.ts).
+      if (tool === "gmail_create_draft") exact.rule("email:*", "ask", "create", "*");
       // A rule covers only a draft that the same agent created.
       if (tool === "gmail_update_draft") await savedByWarden(exact);
       exact.rule("email:work:*", "allow", op, who);
@@ -48,10 +52,10 @@ describe("rules", () => {
     }
   });
 
-  it("an ask rule on a person asks, also with the exact allow; a low purpose fit asks", async () => {
+  it("an ask rule for drafts on a person asks, also with the exact allow; a low purpose fit asks", async () => {
     const s = setup();
     s.rule("email:work:*", "allow", "create");
-    s.rule("email://domain/partner.example", "ask");
+    s.rule("email://domain/partner.example", "ask", "create");
     expect((await CALLS.gmail_create_draft(s)).pending).not.toBeNull();
     const low = setup();
     low.rule("email:work:*", "allow", "create");
@@ -244,10 +248,15 @@ describe("rules", () => {
       await stopped(d.s, await d.s.check(r.pending!.request_id), d.writes);
     });
 
-    it("an allow rule does not cover a thread that got a person who needs a question", async () => {
+    it("an allow rule does not cover a thread that got a person with an Ask for drafts. An Ask for reads only does not count", async () => {
+      const readsOnly = twoSenders();
+      for (const op of ["read", "create"] as const) readsOnly.rule("email:work:*", "allow", op);
+      readsOnly.rule(`email://addr/${LATE}`, "ask", "read");
+      arrives(readsOnly);
+      expect(await readsOnly.gmail.createDraft(readsOnly.ctx(), { threadId: "thr1", body: "ok", ...P })).toMatchObject({ written: true, pending: null });
       const s = twoSenders();
       for (const op of ["read", "create"] as const) s.rule("email:work:*", "allow", op);
-      s.rule(`email://addr/${LATE}`, "ask", "read");
+      s.rule(`email://addr/${LATE}`, "ask", "create");
       let reads = 0;
       s.box.before = (call) => { if (call.path === "/threads/thr1" && ++reads === 3) arrives(s); };
       expect(await s.gmail.createDraft(s.ctx(), { threadId: "thr1", body: "ok", ...P })).toMatchObject({ written: false });
@@ -282,8 +291,8 @@ describe("rules", () => {
       expect(d.s.box.sends).toEqual([]);
     });
 
-    it("a draft with a reply header of a message that is not in its thread is not sent, changed or deleted", async () => {
-      for (const headers of <Array<Record<string, string>>>[{ "In-Reply-To": "<m1@partner.example>" }, { References: "<m1@partner.example>" }, { "In-Reply-To": "not an id" }]) {
+    it("a draft with a reply header of a message that Gmail does not have is not sent, changed or deleted", async () => {
+      for (const headers of <Array<Record<string, string>>>[{ "In-Reply-To": "<gone@partner.example>" }, { References: "<gone@partner.example>" }, { "In-Reply-To": "not an id" }]) {
         const s = twoSenders();
         s.rule("email:work:*", "allow", "update");
         s.box.drafts.set("dr1", mail("dm1", { From: "alex@salvor.example", To: RECIPIENT, Subject: "Changed", ...headers }, "x", { threadId: "thr9", labelIds: ["DRAFT"] }));
@@ -308,6 +317,7 @@ describe("only the owner approves", () => {
   it.each(TOOLS)("%s: approve_request is refused, and the request stays open for the owner", async (tool) => {
     for (const chat of [true, false]) {
       const s = setup({ chat, approvalMode: "client" });
+      if (tool === "gmail_create_draft") askDrafts(s);
       const r = await CALLS[tool](s, new ChatApprover());
       expect(r.pending!.message).not.toContain("approve_request");
       const id = r.pending!.request_id;

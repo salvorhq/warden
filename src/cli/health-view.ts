@@ -33,7 +33,7 @@ function healthCountLines(ui: Ui, n: HealthCounts, width: number): [string, ...s
   return lines;
 }
 
-const SERVICE = /^(warden|linger)$/;
+const SERVICE = /^(warden|linger|purpose-check)$/;
 
 /** One check: the badge, the name, the detail, and the fix on its own line. */
 export function healthRow(ui: Ui, r: Health, column: number, width = ui.width): string[] {

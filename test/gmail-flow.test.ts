@@ -6,7 +6,7 @@ import type { GmailResponse } from "../src/gmail/flow.js";
 import { type ApprovalPrompt } from "../src/types.js";
 import { FakeApprover } from "./helpers.js";
 import { mail, parseRaw, type StoredMail } from "./helpers/fake-gmail-write.js";
-import { P, CALLS, question, savedByWarden, setup, type Setup, textPayload, TOOLS } from "./helpers/gmail-setup.js";
+import { askDrafts, P, CALLS, question, savedByWarden, setup, type Setup, textPayload, TOOLS } from "./helpers/gmail-setup.js";
 
 const HTML_DRAFT = "The owner can send it from Gmail.";
 /** The owner must answer, also with an exact allow rule, and the approval says why. Then the change works. */
@@ -19,7 +19,7 @@ const asksPartial = async (s: Setup, r: GmailResponse, why: string) => {
 };
 
 describe("each tool asks, then does the approved change one time", () => {
-  it.each(TOOLS)("%s asks by default and changes nothing before the approval", async (tool) => {
+  it.each(TOOLS)("%s asks and changes nothing before the approval", async (tool) => {
     const s = setup();
     const r = await CALLS[tool](s);
     expect(r).toMatchObject({ status: "ok", source: "gmail", account: "work", written: false, draft_id: null, message_id: null });
@@ -32,6 +32,7 @@ describe("each tool asks, then does the approved change one time", () => {
 
   it("creates a draft from the stored content", async () => {
     const s = setup();
+    askDrafts(s);
     const r = await s.gmail.createDraft(s.ctx(), { to: ["Kim <kim@partner.example>"], cc: ["cc@third.example"], bcc: ["bcc@third.example"], subject: "Olá", body: "One\nTwo", ...P });
     const done = await s.approve(r);
     expect(done).toMatchObject({ status: "ok", written: true, draft_id: expect.any(String), message_id: "new1" });
@@ -105,6 +106,7 @@ describe("reply and forward", () => {
     const headers = { inReplyTo: "<orig-1@partner.example>", references: ["<root-1@partner.example>", "<orig-1@partner.example>"] };
     for (const tool of ["sendMessage", "createDraft"] as const) {
       const s = setup();
+      askDrafts(s);
       const r = await s.gmail[tool](s.ctx(), { to: ["sam@partner.example"], subject: "Fictional budget", body: "ok", ...headers, ...P });
       expect(question(s, r)).toContain(tool === "sendMessage" ? "Send a new email." : "Save a new draft.");
       expect(question(s, r)).not.toContain("Reply to message");
@@ -760,10 +762,12 @@ describe("the owner sees all of it", () => {
       expect(shown).toContain("| Plain one");
       expect(shown).not.toContain("Rendered from HTML");
     });
-    it.each(["text/html", "text/plain"])("a forward of a very long %s is cut, says so, and is never allowed by a rule", async (type) => {
+    it.each(["text/html", "text/plain"])("a forward of a very long %s is cut, and the approval and the draft say so", async (type) => {
       // The emoji would be cut in two at one of the two lengths.
       for (const lead of ["", "x"]) {
         const s = withBody([leaf(type, `${lead}${"\u{1f600}".repeat(150_000)}`)], "read", "create");
+        // A cut forward is no reason to ask for a new draft (HAR-130), so this Ask makes the approval.
+        s.rule("email://addr/new@third.example", "ask", "create");
         const r = await s.gmail.createDraft(s.ctx(), { forwardMessageId: "msg1", to: ["new@third.example"], body: "See below.", ...P });
         expect(r).toMatchObject({ written: false, pending: expect.anything() });
         const shown = question(s, r)!;
@@ -775,7 +779,7 @@ describe("the owner sees all of it", () => {
         expect(body.endsWith("\n\n[The original message is longer. The rest of it is not in this forward.]")).toBe(true);
         expect(shown.split("\nBody:\n")[1]).toBe(body.split("\n").map((line) => `| ${line}`).join("\n"));
       }
-      // With the same rules, a short HTML forward needs no question.
+      // Without the Ask, a forward needs no question.
       const short = withBody([leaf("text/html", SPACED)], "read", "create");
       expect(await short.gmail.createDraft(short.ctx(), { forwardMessageId: "msg1", to: ["new@third.example"], ...P })).toMatchObject({ written: true });
     });

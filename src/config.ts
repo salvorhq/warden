@@ -139,6 +139,7 @@ const ConfigSchema = z
       /** true accepts a changed Notion tool on its own and writes it to the audit log. A missing tool still blocks. Unset, it follows tool_changes.auto_accept (default false, strict pinning); false keeps strict pinning. */
       trusted: z.boolean().optional(),
     }).strict().prefault({}),
+    /** Superlist. The hosted profile only reads it. There a changed tool always blocks, also with `trusted`. */
     superlist: z.object({
       mcp_url: z.url().default("https://app.superlist.com/mcp"),
       calls_per_minute: z.number().int().min(1).max(600).default(60),

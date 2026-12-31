@@ -5,7 +5,7 @@ import type { AgentStore } from "../agents.js";
 import { canonicalJson, type AuditArgs, type AuditEntry, type AuditItem, type AuditLog } from "../audit.js";
 import { commandIdFor, isUnsettled, newCommandId, type WriteExecution, type WriteExecutionStore, type WriteOutcome, type WriteResolution } from "../executions.js";
 import { FinalizationQueues } from "../finalization.js";
-import type { PendingRequest, PendingStore } from "../pending.js";
+import type { PendingPayload, PendingRequest, PendingStore } from "../pending.js";
 import { changes, ResolverUnavailableError, type ApprovalItem, type ApprovalPrompt, type ApprovalResult, type Approver, type ItemAnswer,
   type Resolver, type ResourceMeta, type ResourceScore, type ToolName, type WardenResponse } from "../types.js";
 import type { AnyConnector, Connector, OwnerReview, OwnerSummary } from "./connector.js";
@@ -128,6 +128,19 @@ export interface Ledger {
   answer(answers: Record<string, ItemAnswer>): string[];
   /** The single-use claim: a guarded update. A second caller changes no row. Returns the items that this call claimed. */
   claim(items: string[]): string[];
+  /**
+   * Makes another request for what this answer leaves out. It commits with the answer. A call without a request names it in its entry. A call
+   * with a request keeps its own one there, so the entry says which approval it used. In a preview, nothing is stored.
+   */
+  askMore(input: AskInput): PendingRequest;
+}
+/** What a connector gives for a new request. */
+export interface AskInput {
+  question: string | null; items: ApprovalItem[]; payload: unknown;
+  /** Only Call.ask reads it. */
+  reuse?: boolean | ((payload: unknown) => unknown);
+  /** Hours until an unanswered request expires. Default: approval_ttl_hours. `approvedMinutes`: minutes from the approval to the expiry. */
+  ttlHours?: number | undefined; approvedMinutes?: number | undefined;
 }
 
 /** The ledger of the intent transaction of a write (plan 3.6, step 2). */
@@ -151,9 +164,10 @@ const depsOf = (life: Lifecycle): LifecycleDeps => DEPS.get(life)!;
  * The audit log is permanent, and the agent writes the purpose and the task ID itself, so they can repeat the content. An entry of
  * a connector that clears them (ClearRule.agentText, or PayloadCodec.finished) has neither. The pending request keeps both for the
  * owner until it is finished.
+ * `stored`: the payload of a stored request. Its row says that the content is temporary, also when no connector is registered for it.
  */
-const auditEntry = (connector: AnyConnector | undefined, entry: AuditEntry): AuditEntry =>
-  connector?.payload.clear?.agentText === "clear" || connector?.payload.finished ? { ...entry, purpose: null, task_id: null } : entry;
+const auditEntry = (connector: AnyConnector | undefined, entry: AuditEntry, stored?: PendingPayload | null): AuditEntry =>
+  stored?.temporary || connector?.payload.clear?.agentText === "clear" || connector?.payload.finished ? { ...entry, purpose: null, task_id: null } : entry;
 
 const WARDEN_UNAVAILABLE = (): WardenResponse => ({ status: "not_available", items: [], pending: null, message: null });
 
@@ -216,8 +230,11 @@ export class Call {
   async purpose(need: string): Promise<number | null> {
     if (!this.connector.needsPurpose) throw new Error(`The ${this.connector.id} connector has no purpose check.`);
     let value: number | null = null;
+    this.absent = false;
     try {
       const fit = await this.deps.resolver.checkPurpose({ need, purpose: this.entry.purpose! });
+      // An error, a score and an answer that is not valid never count as "no check".
+      this.absent = this.deps.resolver.noPurposeCheck === true && fit.fit === null;
       value = typeof fit.fit === "number" && Number.isFinite(fit.fit) && fit.fit >= 0 && fit.fit <= 1 ? fit.fit : null;
       this.entry.jev = { model: fit.model ?? null, need, purpose_fit: value };
     } catch (error) {
@@ -227,6 +244,10 @@ export class Call {
     assertAuthorized(this.ctx);
     return value;
   }
+
+  private absent = false;
+  /** True when the last purpose() gave null because this product has no purpose check (Resolver.noPurposeCheck), not because the check is unavailable. */
+  get noPurposeCheck(): boolean { return this.absent; }
 
   /** The vault's form of the purpose check: a relevance and a purpose fit for each catalog entry. Throws ResolverUnavailableError. */
   async score(input: { question: string; purpose: string }, catalog: ResourceMeta[]): Promise<ResourceScore[]> {
@@ -273,25 +294,33 @@ export class Call {
    * (payloadOf), because its purpose fit can differ. A function gives the part of a payload that names the change.
    * A call that can wait (CallContext.changesWait) always makes a new request.
    */
-  ask(input: { question: string | null; items: ApprovalItem[]; payload: unknown; reuse?: boolean | ((payload: unknown) => unknown);
-    /** Hours until an unanswered request expires. Default: approval_ttl_hours. `approvedMinutes`: minutes from the approval to the expiry. */
-    ttlHours?: number | undefined; approvedMinutes?: number | undefined }): PendingRequest {
-    if (input.payload !== undefined) this.connector.payload.check?.(input.payload, input.items);
+  ask(input: AskInput): PendingRequest {
     const { reuse } = input;
-    const create = () => this.deps.pending.create({
+    // One transaction finds or stores the request, so two processes that share the database cannot both store it.
+    const request = reuse && this.ctx.changesWait === false
+      ? this.deps.transaction(() => this.waitingFor(input.payload, reuse === true ? undefined : reuse) ?? this.create(input)) : this.create(input);
+    this.bind(request);
+    return request;
+  }
+
+  private create(input: AskInput): PendingRequest {
+    if (input.payload !== undefined) this.connector.payload.check?.(input.payload, input.items);
+    return this.deps.pending.create({
       agent: this.agent, question: input.question, purpose: this.entry.purpose!, taskId: this.entry.task_id, items: input.items,
       approvalMode: this.ctx.agent.approval_mode,
       payload: input.payload === undefined ? null : { connector: this.connector.id, version: this.connector.payload.version, payload: input.payload, approvedMinutes: input.approvedMinutes,
         ...(this.connector.payload.finished ? { finished: this.connector.payload.finished(input.payload) } : {}) },
       ...(this.connections !== undefined ? { connections: this.connections } : {}),
       // The creation time of an agent can be ahead of the clock (AgentStore.add). Its own request must not look older than the agent.
-      ...(reuse ? { notBefore: this.ctx.agent.created_at } : {}),
+      ...(input.reuse ? { notBefore: this.ctx.agent.created_at } : {}),
     }, input.ttlHours ?? this.deps.approvalTtlHours);
-    // One transaction finds or stores the request, so two processes that share the database cannot both store it.
-    const request = reuse && this.ctx.changesWait === false
-      ? this.deps.transaction(() => this.waitingFor(input.payload, reuse === true ? undefined : reuse) ?? create()) : create();
-    this.bind(request);
-    return request;
+  }
+
+  /** The request that askMore() would make, with the same size and no row. */
+  private sketch(input: AskInput): PendingRequest {
+    const at = (this.deps.now ?? (() => new Date()))().toISOString();
+    return { id: `req_${"0".repeat(12)}`, agent: this.agent, approval_mode: this.ctx.agent.approval_mode, question: input.question, purpose: this.entry.purpose!, task_id: this.entry.task_id,
+      created_at: at, expires_at: at, payload: null, items: input.items.map((item) => ({ resource: item.uri, description: item.description, reason: item.reason, state: "pending", count: null })) };
   }
 
   /**
@@ -449,6 +478,12 @@ export class Call {
       deny: (items) => { use(); return this.requestId ? pending.deny(this.requestId, items) : []; },
       answer: (answers) => { use(); return this.requestId ? this.record(pending.answer(this.requestId, answers)) : []; },
       claim: (items) => { use(); return this.requestId ? pending.claimDelivery(this.requestId, items) : []; },
+      askMore: (input) => {
+        use();
+        const request = this.previewing ? this.sketch(input) : this.create(input);
+        if (!this.requestId) this.entry.request_id = request.id;
+        return request;
+      },
       started: (item) => {
         use();
         const earlier = this.requestId ? executions.get(commandIdFor(this.requestId, item)) : undefined;
@@ -479,6 +514,7 @@ export class Call {
     const step = this.write?.outcome ? this.write : undefined;
     const now = this.deps.now ?? (() => new Date());
     const { ledger, end } = this.ledger();
+    const named = this.entry.request_id;
     let response: R;
     try {
       response = this.deps.transaction(() => {
@@ -495,9 +531,15 @@ export class Call {
         if (step && !this.deps.executions.finish(step.commandId, step.outcome!, seq)) throw new Error("The write command is not open.");
         // The request can be finished now, also after a read. Its content then leaves the store in the same transaction as the result.
         // A failure must not undo the result of a provider call: the next sweep of the store clears the row then.
-        if (this.requestId) try { this.deps.pending.clearFinished(this.requestId); } catch { /* PendingStore.sweep and sweepFinished try again. */ }
+        // A read with clearsWithDelivery has no such result, so its failure takes the delivery back.
+        if (this.requestId) try { this.deps.pending.clearFinished(this.requestId); }
+        catch (error) { if (this.connector.payload.clearsWithDelivery && !step) throw error; /* Else PendingStore.sweep and sweepFinished try again. */ }
         return result;
       });
+    } catch (error) {
+      // The rollback removed a request of askMore(), so the next entry of this call must not name it.
+      this.entry.request_id = named;
+      throw error;
     } finally { end(); }
     // Set only after the transaction returned: a rollback leaves the call without an entry, and the failure handler then writes one.
     this.state = "audited";
@@ -954,7 +996,7 @@ export class Lifecycle {
         approval_path: "owner", weak: false, status: "decision_recorded", request_id: id, ...entry,
         // Only an answer from the web page names its surface. An answer of the local command has no such field, as before.
         ...(by ? { approved_by: { surface: by.surface, user: by.user } } : {}),
-      }));
+      }, request.payload));
       return result;
     });
     this.waiters.notify(id);
@@ -991,7 +1033,7 @@ export class Lifecycle {
         ...(source !== undefined ? { source } : {}),
         ...(by ? { approved_by: { surface: by.surface, user: by.user } } : {}),
         withdrawal: { items: changed.length },
-      }));
+      }, request.payload));
       return { changed: changed.length };
     });
   }

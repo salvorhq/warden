@@ -1,4 +1,4 @@
-import { applyPurpose } from "../policy.js";
+import { applyPurpose, NEW_DRAFT_REASON } from "../policy.js";
 import type { RuleRow, RuleStore } from "../rules.js";
 import type { ResourceDecision, RuleSource } from "../types.js";
 import { ALL_BEEPER, beeperAccountUri, beeperChatUri, parseBeeperAccount, parseBeeperChat } from "./uri.js";
@@ -12,8 +12,9 @@ type Step = [who: string, resource: string, source: RuleSource];
  * Beeper rules use the existing rule table. A deny at any level wins: on the chat, the account or all of Beeper, for the
  * agent or for all agents, for the operation or for '*'. Without a deny, the first match wins: the agent's rules, then the
  * rules for all agents, each from the chat to all of Beeper. No rule means "ask".
- * A draft is stricter: only an allow rule with the operation 'create' on that one chat can allow it, and a deny for reading
- * also blocks it.
+ * A draft has other rules. A deny for reading also blocks it. A new draft in one chat passes by default, because Warden sends
+ * nothing. Only an ask rule for 'create' asks, at any level, and an allow rule for 'create' on that one chat can come before it. An
+ * ask rule for '*', such as "Ask me" under Default rules, does not count for a new draft.
  */
 export class BeeperPolicy {
   constructor(private readonly rules: Pick<RuleStore, "find" | "findFor" | "findByResourcePrefix">, private readonly purposeFitMin: number) {}
@@ -38,9 +39,10 @@ export class BeeperPolicy {
   }
 
   private match(who: string, resource: string, op: BeeperOp): RuleRow | undefined {
-    const row = this.rules.findFor(who, resource, "owner", op);
-    if (op === "create" && row?.decision === "allow" && (row.operation !== "create" || parseBeeperChat(resource) === null)) return undefined;
-    return row;
+    if (op !== "create") return this.rules.findFor(who, resource, "owner", op);
+    // Only a rule for drafts counts for a draft, and an allow only on one chat.
+    const row = this.rules.find(who, resource, "owner", op);
+    return row?.decision === "allow" && parseBeeperChat(resource) === null ? undefined : row;
   }
 
   /** decide() with the rules of this moment. A later change of the rules does not change its answers. */
@@ -74,6 +76,7 @@ export class BeeperPolicy {
       const row = this.match(who, target, i.operation);
       if (row) return result(row, source);
     }
+    if (i.operation === "create" && i.chat !== null) return applyPurpose({ resource, kind: "allow", ruleSource: "default", reason: NEW_DRAFT_REASON }, i.purposeFit, this.purposeFitMin);
     return applyPurpose({ resource, kind: "ask", ruleSource: "default", reason: "rule: ask (default)" }, i.purposeFit, this.purposeFitMin);
   }
 

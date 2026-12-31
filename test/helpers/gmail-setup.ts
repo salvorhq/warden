@@ -11,7 +11,9 @@ const NOW = new Date("2026-10-15T12:00:00Z");
 export const P = { purpose: "Answer the fictional budget question" };
 export const OWNER_ONLY = "needs the owner's own answer";
 
-export function setup(opts: { scope?: string; chat?: boolean; approvalMode?: "owner" | "client"; path?: "api" | "mcp"; db?: Database.Database; /** The database has the account and the agent of an earlier app. */ restart?: boolean; config?: string } = {}) {
+export function setup(opts: { scope?: string; chat?: boolean; approvalMode?: "owner" | "client"; path?: "api" | "mcp"; db?: Database.Database; /** The database has the account and the agent of an earlier app. */ restart?: boolean; config?: string;
+  /** A new draft needs no approval by default (test/new-drafts.test.ts). Most tests cover the approved path of each tool, so here the owner has an Ask rule for new drafts. false: no rule. */
+  draftsAsk?: boolean } = {}) {
   const box = new FakeMailbox();
   const clock = { now: NOW };
   const app = makeApp({}, () => clock.now, { googleFetch: box.fetch }, opts.config ?? "", opts.db);
@@ -25,6 +27,7 @@ export function setup(opts: { scope?: string; chat?: boolean; approvalMode?: "ow
   const ctx = (approver: FakeApprover | ChatApprover = new FakeApprover("elicitation")) => ({ agent: app.agents.get(agent.id)!, approver });
   const gmail = app.gmail!;
   const rule = (resource: string, decision: "allow" | "ask" | "deny", op: RuleOperation = "*", who = "claude-code") => app.rules.setOwnerRule(who, resource, decision, op);
+  if (opts.draftsAsk !== false && !opts.restart) rule("email:work:*", "ask", "create", "*");
   const audits = () => app.audit.tail(200).map((row) => row.entry);
   const check = (id: string) => app.warden.checkRequest(ctx(), id);
   /** The owner approves in Warden, then the agent calls check_request. */
@@ -38,7 +41,7 @@ export const textPayload = (headers: StoredMail["payload"]["headers"], contentTy
     body: { size: bytes.length, data: Buffer.from(bytes).toString("base64url") } });
 export type Setup = ReturnType<typeof setup>;
 /**
- * Warden saves a draft with gmail_create_draft, the owner approves it, and Gmail stores the bytes of `draftId`. So the audit log has
+ * Warden saves a draft with gmail_create_draft, after an approval when a rule asks for one, and Gmail stores the bytes of `draftId`. So the audit log has
  * the hash of these bytes, and gmail_send_draft accepts the draft. The requests of this save do not count in the mailbox. A rule
  * that denies the account stops the save, and then it stops the send too.
  */
@@ -51,6 +54,8 @@ export async function savedByWarden(s: Setup, draftId = "dr1"): Promise<void> {
     if (r.pending) await s.approve(r);
   } finally { Object.assign(s.box, { calls, nextRead, nextWrite, before, storeAs: undefined }); }
 }
+/** A new draft needs no approval by default. This Ask on the sender makes it ask, also next to an exact allow rule on the account. */
+export const askDrafts = (s: Setup) => s.rule("email://addr/alex@salvor.example", "ask", "create", "*");
 /** The whole text that the owner sees for the request. */
 export const question = (s: Setup, r: GmailResponse) => s.app.owner.show(r.pending!.request_id)!.question;
 

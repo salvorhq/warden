@@ -145,6 +145,8 @@ describe("web rules for Notion", () => {
     expect(() => changes.create("notion:*", input("allow", "update"))).toThrow(RuleInputError);
     expect(() => changes.create("email:*", input("deny", "delete"))).toThrow(/Only Notion rules can limit changes/);
     expect(changes.create("notion:*", input("deny", "delete")).operation).toBe("delete");
+    // The floor: no rule allows a deletion.
+    expect(() => changes.create(`notion:page:${WIKI}`, input("allow", "delete"))).toThrow(/always asks before an agent deletes a Notion page/);
     expect(changes.create(`notion:page:${WIKI}`, input("allow", "update")).operation).toBe("update");
   });
 
@@ -179,7 +181,8 @@ describe("Connections page Notion row", () => {
     expect(html).toContain("Example Co");
     expect(html).toContain("2 new tools are hidden until you review them");
     expect(html).toContain("Read pages, change with approval");
-    expect(html).toContain(">12 tools</span>");
+    expect(html).toContain("<dt>Tools that agents can use</dt><dd>12</dd>");
+    expect(html).not.toContain('class="count"');
   });
   it("tells the owner how to connect or review", () => {
     expect(render({ state: "not_connected", workspace: null, tools: 0, hidden: [], changed: [], reviewedAt: null })).toContain("warden notion connect");

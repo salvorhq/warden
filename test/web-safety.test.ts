@@ -57,7 +57,7 @@ function confirmForm(page: string) {
   return {
     question: text(/<p>([\s\S]*?)<\/p>/.exec(step)?.[1] ?? ""),
     action: /action="([^"]+)"/.exec(step)?.[1] ?? "",
-    cancel: text(/<a class="button" href="([^"]+)">Cancel<\/a>/.exec(step)?.[1] ?? ""),
+    cancel: text(/<a class="button ghost" href="([^"]+)">Cancel<\/a>/.exec(step)?.[1] ?? ""),
     fields: Object.fromEntries([...step.matchAll(/type="hidden" name="([^"]+)" value="([^"]*)"/g)].map((m) => [m[1]!, text(m[2]!)])),
   };
 }
@@ -734,7 +734,7 @@ describe("hosted rules and Drive access", () => {
     // The inherited Deny of any agent stays a dropdown too.
     expect(cellOf(page, "Gmail for Codex").select).toContain('class="decision deny"');
     const table = defaultsTable(page);
-    expect(table).toMatch(/<a class="button connect-button" aria-label="Connect Notion" href="\/connections#notion"><svg [^>]*class="icon plus"[\s\S]*?<\/svg>Connect<\/a>/);
+    expect(table).toMatch(/<a class="button ghost connect-button" aria-label="Connect Notion" href="\/connections#notion"><svg [^>]*class="icon plus"[\s\S]*?<\/svg>Connect<\/a>/);
     expect(table).not.toMatch(/class="pill[^"]*">(?:Connect|No default|Ask me|Allow|Deny)</);
     if (extra.hosted) expect(table).toContain('<span class="pill ">Self-hosted macOS only</span>');
   });
@@ -1406,8 +1406,12 @@ it("a default cell has a visible chevron and field, and Connect does not look li
   expect(css.match(/[^\n]*\.cell-save[^\n]*display: none/)).toBeNull();
   // No tone rule resets the image with the background shorthand.
   expect(css).not.toMatch(/\.decision\.(?:ask|allow|deny) \{[^}]*background:/);
-  expect(rule("main a.connect-button")).toMatch(/background-color: [^;]+; border-color: /);
-  expect(rule("main a.connect-button:hover")).toMatch(/border-color: /);
+  // Connect has the outline of the ghost button. Its own rule must not replace the shared colors.
+  for (const style of ["secondary", "ghost"]) {
+    expect(rule(`:is(button,.button).${style}`)).toMatch(/background: [^;]+; border-color: /);
+    expect(rule(`:is(button,.button).${style}:hover`)).toMatch(/border-color: /);
+  }
+  expect(rule("main a.connect-button")).not.toMatch(/background|border|color/);
 });
 
 describe("error pages for a browser", () => {

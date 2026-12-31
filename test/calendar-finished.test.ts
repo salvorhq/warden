@@ -287,13 +287,14 @@ describe("what the cleanup does not touch", () => {
     s.app.owner.decide(id, "deny");
     expect(request(s.app, id).operation).toBe(before);
   });
-  it("a request of a hosted context", async () => {
+  it("a hosted context clears a finished new event too", async () => {
     const app = makeApp({}, undefined, { googleFetch: noGoogleFetch, ports: { profile: HOSTED } });
     const payload = { connector: "gcal", version: 2, payload: { source: "gcal", tool: "gcal_create_event", op: "create" } };
     const { id } = app.pending.create({ agent: "bot", question: "Add an event", purpose: "Plan the week", taskId: null, items: [{ uri: CALENDAR_REQUEST_ITEM, description: "d", reason: "r" }], payload }, 1);
     const before = request(app, id);
     app.pending.deny(id, [CALENDAR_REQUEST_ITEM]);
-    expect(request(app, id)).toEqual(before);
+    expect(request(app, id).operation).not.toBe(before);
+    expect(JSON.parse(request(app, id).operation!).payload).toMatchObject({ cleared: true });
   });
   it("a new event from before the envelope loses its details too", async () => {
     const s = createSetup();

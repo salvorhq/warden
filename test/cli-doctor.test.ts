@@ -21,6 +21,7 @@ import { openDiagnosticDb } from "../src/db.js";
 import { GranolaVault } from "../src/granola/credentials.js";
 import { NotionVault } from "../src/notion/credentials.js";
 import { loadConfig } from "../src/config.js";
+import { purposeCheckRecorder } from "../src/runtime/purpose-check-file.js";
 import { FakeTerminal } from "./helpers/terminal.js";
 
 interface Report { status: string; counts: Record<string, number>; checks: { source: string; status: string; detail: string; fix?: string }[] }
@@ -97,6 +98,53 @@ describe("warden doctor --json", () => {
     const unknown = await doctor("--json", "gmail");
     expect(unknown.code).toBe(1);
     expect(unknown.text).toBe("");
+  });
+});
+
+describe("the purpose check in doctor", () => {
+  const record = (result: Parameters<ReturnType<typeof purposeCheckRecorder>>[0], at = "2026-11-14T08:12:00.000Z") =>
+    purposeCheckRecorder(paths.purposeCheck(), () => undefined, () => new Date(at))(result);
+  const rows = async (...words: string[]) => (JSON.parse((await doctor("--json", ...words)).text) as Report).checks.filter((c) => c.source === "purpose-check");
+
+  it("says that no check has run yet, in the full report only", async () => {
+    const line = "The purpose check: no check has run yet.";
+    expect((await doctor()).text).toContain(line);
+    expect((await doctor("service")).text).not.toContain(line);
+    expect((await doctor("--fix")).text).not.toContain(line);
+    expect(await rows()).toEqual([]);
+  });
+
+  it("reports a failure with the reason, the times and the fix, then ok after a success, with no network call", async () => {
+    vi.stubEnv("TZ", "UTC");
+    const network = vi.spyOn(globalThis, "fetch");
+    try {
+      record({ ok: false, reason: "key_expired" });
+      record({ ok: false, reason: "key_expired" }, "2026-12-29T17:05:00.000Z");
+      const row = { source: "purpose-check", status: "warn", detail: "failing since Nov 14, 2026, 8:12 AM: the OpenRouter API key expired. Last check: Dec 29, 2026, 5:05 PM",
+        fix: `Update OPENROUTER_API_KEY in ${paths.env()}, then run warden service restart.` };
+      const { code, text } = await doctor("--json");
+      const report = JSON.parse(text) as Report;
+      expect(code).toBe(0);
+      expect(report.checks.map((c) => c.source).slice(0, 4)).toEqual(["warden", "linger", "purpose-check", "google"]);
+      expect(report.checks[2]).toEqual(row);
+      expect(stripVTControlCharacters((await doctor()).text)).toMatch(/Service & System[^]*purpose-check +failing since[^]*Integrations/);
+      expect((await doctor("--fix")).text).toContain("OPENROUTER_API_KEY");
+      expect(await rows("service")).toEqual([]);
+      record({ ok: false, reason: "out_of_credit" });
+      expect((await rows())[0]!.fix).toContain("Add credit");
+      expect((await rows())[0]!.fix).toContain("budget limit");
+      record({ ok: false, reason: "request_refused" });
+      expect((await rows())[0]!.fix).toContain("budget limits");
+      record({ ok: true });
+      expect(await rows()).toEqual([{ source: "purpose-check", status: "ok", detail: "the last check succeeded (Nov 14, 2026, 8:12 AM)" }]);
+      expect(network).not.toHaveBeenCalled();
+    } finally { network.mockRestore(); }
+  });
+
+  it("warns about a state that it cannot read", async () => {
+    record({ ok: true });
+    truncateSync(paths.purposeCheck(), 1);
+    expect(await rows()).toEqual([expect.objectContaining({ status: "warn", detail: "cannot read the recorded state", fix: expect.stringContaining(paths.purposeCheck()) })]);
   });
 });
 

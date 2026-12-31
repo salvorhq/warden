@@ -76,8 +76,11 @@ function queryFits(query: Fields, extra: readonly string[], isTime = isStoredTim
   }
   return orNull(query.since, isTime) && orNull(query.until, isTime) && !(query.since !== null && query.until !== null && Date.parse(query.since as string) > Date.parse(query.until as string));
 }
-/** The arguments that the owner saw are the arguments of the query. An absent argument means its default. */
-function argsFit(args: unknown, query: Fields, defaults: { chat: string | null; extra: Fields }, request: StoredFacts | undefined): boolean {
+/**
+ * The arguments that the owner saw are the arguments of the query. An absent argument means its default. `later`: the request can continue an
+ * earlier one, so the absolute start of its digest can be older than the longest window.
+ */
+function argsFit(args: unknown, query: Fields, defaults: { chat: string | null; extra: Fields }, request: StoredFacts | undefined, later = false): boolean {
   if (!isRecord(args)) return false;
   const created = request ? Date.parse(request.created_at) : null;
   const same = (key: string, absent: unknown, stored: unknown = query[key]) => (args[key] === undefined ? absent : args[key]) === stored;
@@ -85,6 +88,7 @@ function argsFit(args: unknown, query: Fields, defaults: { chat: string | null; 
   if (!extra.every((key) => args[key] === undefined || args[key] === defaults.extra[key])) return false;
   if (query.op === "digest") {
     if (!hasKeys(args, ["window"], ["include_archived", "per_chat", ...extra]) || !same("include_archived", true) || !same("per_chat", 50) || !timesFit([[args.window, query.since]], created)) return false;
+    if (later && args.window === query.since) return true;
     const age = created === null ? 0 : created - Date.parse(query.since as string);
     return age >= -CLOCK_ROOM_MS && age <= MAX_WINDOW_MS + CLOCK_ROOM_MS;
   }
@@ -131,12 +135,15 @@ export function isWhatsAppOperation(value: unknown, request?: StoredFacts): valu
 
 const isIdentity = (value: unknown): boolean => isRecord(value) && hasKeys(value, ["address", "created_at"], ["generation"]) &&
   typeof value.address === "string" && typeof value.created_at === "string" && (value.generation === undefined || typeof value.generation === "string");
+/** The drafts that an approval covers: at least one, each one time, and each in an account of the scope. */
+const draftsFit = (value: unknown, scope: readonly unknown[]): boolean => Array.isArray(value) && value.length > 0 && value.every((one) => isRecord(one) && hasKeys(one, ["account", "draft", "proof"]) &&
+  scope.includes(one.account) && typeof one.draft === "string" && one.draft.startsWith("d-") && typeof one.proof === "string") && distinct(value.map((one: Fields) => `${one.account}:${one.draft}`));
 
 /** An email operation. Its account identities can be absent: the flow refuses such an old request with its own text. */
 export function isStoredEmailOperation(value: unknown, request?: StoredFacts): value is EmailOperation {
   if (!isRecord(value) || value.version !== 2 || value.source !== "email" ||
-    !hasKeys(value, ["version", "source", "op", "query", "publicArgs", "scope", "selector", "output"], ["accountIdentities", "format"])) return false;
-  const { query, scope, accountIdentities: identities } = value;
+    !hasKeys(value, ["version", "source", "op", "query", "publicArgs", "scope", "selector", "output"], ["accountIdentities", "format", "drafts"])) return false;
+  const { query, scope, accountIdentities: identities, drafts } = value;
   if (!isRecord(query) || query.op !== value.op || !queryFits(query, ["accounts", "categories"]) || value.output !== "messages" || !hasOneItem(request, MESSAGE_QUERY_ITEM)) return false;
   const { accounts, categories } = query;
   if (!orNull(accounts, (list) => Array.isArray(list) && list.length === 1 && ACCOUNT_ID.test(String(list[0]))) ||
@@ -150,9 +157,10 @@ export function isStoredEmailOperation(value: unknown, request?: StoredFacts): v
   const selector = query.op !== "digest" && query.chat !== null ? parseSelector(query.chat as string) : null;
   if (value.selector !== (selector && selector.kind !== "name" ? selector.uri : null)) return false;
   if (!Array.isArray(scope) || !scope.length || !distinct(scope) || !scope.every((id) => typeof id === "string" && ACCOUNT_ID.test(id) && (account === null || id === account))) return false;
+  if (drafts !== undefined && !draftsFit(drafts, scope)) return false;
   if (identities !== undefined && !(isRecord(identities) && Object.values(identities).every(isIdentity))) return false;
   const args = value.publicArgs;
   // A message ID names its account, so the account argument can be absent beside it.
   if (!isRecord(args) || (account !== null && args.account === undefined && !(query.op === "read" && query.around !== null)) || (categories !== null && args.categories === undefined)) return false;
-  return argsFit(args, query, { chat: null, extra: { account, categories: categories === null ? null : JSON.stringify(categories) } }, request);
+  return argsFit(args, query, { chat: null, extra: { account, categories: categories === null ? null : JSON.stringify(categories) } }, request, drafts !== undefined);
 }

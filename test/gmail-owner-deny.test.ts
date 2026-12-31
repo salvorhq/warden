@@ -9,7 +9,7 @@ import type { GmailResponse } from "../src/gmail/flow.js";
 import { GMAIL_REQUEST_ITEM } from "../src/messages/types.js";
 import { itemDecisionText } from "../src/web/activity.js";
 import { FakeApprover } from "./helpers.js";
-import { CALLS, setup, type Setup, TOOLS } from "./helpers/gmail-setup.js";
+import { askDrafts, CALLS, setup, type Setup, TOOLS } from "./helpers/gmail-setup.js";
 
 const RULES = ["email:work:*", "email://addr/kim@partner.example"];
 const idOf = (r: GmailResponse) => r.pending!.request_id;
@@ -26,8 +26,10 @@ async function closed(s: Setup, r: GmailResponse, writes: number) {
 }
 
 describe.each(TOOLS)("%s", (tool) => {
+  /** A new draft makes a request only when a rule asks for it. */
+  const asking = () => { const s = setup(); if (tool === "gmail_create_draft") askDrafts(s); return s; };
   it.each(RULES)("check_request without approval forms closes the request when a rule denies %s", async (resource) => {
-    const s = setup();
+    const s = asking();
     const r = await CALLS[tool](s);
     const writes = s.box.writes.length;
     s.rule(resource, "deny", "read");
@@ -41,7 +43,7 @@ describe.each(TOOLS)("%s", (tool) => {
   });
 
   it.each(RULES)("an allow of the owner in Warden is a denial when a rule denies %s", async (resource) => {
-    const s = setup();
+    const s = asking();
     const r = await CALLS[tool](s);
     const writes = s.box.writes.length;
     s.rule(resource, "deny");
@@ -53,7 +55,7 @@ describe.each(TOOLS)("%s", (tool) => {
   });
 
   it("an allow in the form of the client is a denial when a deny comes while the form is open", async () => {
-    const s = setup();
+    const s = asking();
     let writes = 0;
     const approver = new FakeApprover("elicitation", () => { writes = s.box.writes.length; s.rule("email:work:*", "deny"); return { kind: "answered", answers: { [GMAIL_REQUEST_ITEM]: "allow_once" } }; });
     expect(await CALLS[tool](s, approver)).toMatchObject({ status: "not_available", written: false, pending: null });
@@ -67,7 +69,7 @@ describe.each(TOOLS)("%s", (tool) => {
   });
 
   it("a deny that is gone before the answer, or on another address, does not stop the approval", async () => {
-    const s = setup();
+    const s = asking();
     const r = await CALLS[tool](s);
     s.rule("email:work:*", "deny");
     removeRules(s);

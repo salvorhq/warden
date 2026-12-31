@@ -623,7 +623,6 @@ export class BeeperFlow {
     if (!viaApproval && this.needsApproval(frame)) return this.finish(frame, "rules_changed");
     const c = this.bound(op);
     if (!c) return this.finish(frame, "stale_beeper_request", { message: CHANGED, over: true });
-    const api = this.deps.apiFor(c);
     const { call } = op;
     if (call.kind !== "draft" && call.kind !== "send") {
       const before = this.fixedRules(op);
@@ -635,6 +634,16 @@ export class BeeperFlow {
       if (!frame.call.authorized) throw new Error("The call is no longer authorized");
       return this.finish(frame, "returned", { result, viaApproval, before });
     }
+    if (call.kind === "send") return this.executeWrite(frame, viaApproval, c, call);
+    // Two drafts for one chat at the same time could both find it empty, and the second would overwrite the first. A draft without
+    // a request has no queue of its own, so each draft waits for the earlier one of its chat.
+    const release = await this.deps.lifecycle.queues.reserve(`beeper-draft:${beeperChatUri(call.account, call.chat)}`);
+    try { return await this.executeWrite(frame, viaApproval, c, call); } finally { release(); }
+  }
+
+  private async executeWrite(frame: Frame, viaApproval: boolean, c: BeeperConnection, call: Extract<BeeperCall, { kind: "draft" | "send" }>): Promise<BeeperResponse> {
+    const op = frame.op!; const agent = frame.ctx.agent.id;
+    const api = this.deps.apiFor(c);
     // The first look at the chat. When Beeper is off, it fails here, and the approval stays for a retry until it expires.
     await this.verify(agent, c, op, call);
     const begun = this.begin(frame, viaApproval);

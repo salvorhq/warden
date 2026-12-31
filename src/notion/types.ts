@@ -78,6 +78,20 @@ export type NotionCall =
   | { tool: "notion_update_database"; id: string; title: string | null; properties: Record<string, unknown> | null }
   | { tool: "notion_delete_page"; id: string };
 export type NotionTool = NotionCall["tool"];
+
+/**
+ * True for a change that can remove what is in Notion now, beside a deletion (op "delete"). No rule allows one: the owner answers each one.
+ * - A replacement of the text, or of a part of it: the old text goes, and an empty new text leaves nothing.
+ * - A change of the columns of a database. A column that goes, or that gets another type, takes its values with it, and Warden does not
+ *   read the columns of now, so it cannot tell these from a new column. A new name for a column removes nothing.
+ */
+export function isDestructive(call: NotionCall): boolean {
+  if (call.tool === "notion_update_page") return call.command === "replace_content" || call.command === "replace_content_range";
+  return call.tool === "notion_update_database" && Object.values(call.properties ?? {}).some((column) => !isNewName(column));
+}
+/** True for a column that gets a new name and nothing else. */
+export const isNewName = (column: unknown): boolean =>
+  column !== null && typeof column === "object" && Object.keys(column).join() === "name" && typeof (column as { name: unknown }).name === "string";
 export type CallOf<T extends NotionTool> = Extract<NotionCall, { tool: T }>;
 
 /** The rule chains of one pending item, so the owner queue can check deny rules again. */

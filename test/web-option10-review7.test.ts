@@ -51,7 +51,7 @@ const PASSED: Record<string, (rules: RuleRow[]) => string[]> = {
     .filter((operation) => new CalendarPolicy(store(rules), 0).calendar({ agent: "codex", operation, calendar, purposeFit: 1 }).kind === "allow").map((op) => `${calendar} ${op}`)),
   notion: (rules) => [{ id: "a".repeat(32), ancestors: [] }, { id: "b".repeat(32), ancestors: ["a".repeat(32)] }].flatMap((chain) => {
     const policy = new NotionPolicy(store(rules));
-    return [...(["search", "read"] as const).filter((op) => policy.read("codex", op, chain).kind === "allow"), ...(["update"] as const).filter((op) => policy.write("codex", op, [chain], [chain]).kind === "allow")].map((op) => `${chain.id} ${op}`);
+    return [...(["search", "read"] as const).filter((op) => policy.read("codex", op, chain).kind === "allow"), ...(["update"] as const).filter((op) => policy.write("codex", op, [chain], [chain], false).kind === "allow")].map((op) => `${chain.id} ${op}`);
   }),
 };
 const TARGETS: Record<string, readonly string[]> = {

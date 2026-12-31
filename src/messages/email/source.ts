@@ -5,7 +5,10 @@ import { UpstreamError } from "../../upstream/mcp.js";
 import { SourceUnavailableError } from "../types.js";
 import type { EmailAccountRow, EmailAccountStore } from "./accounts.js";
 import { errorChain } from "./check.js";
-import type { Addr, AttachmentBytes, AttachmentRef, GmailAdapter, MessageBody, MessageMeta, MessageSnapshot, PartReadOptions, SnapshotPart } from "./adapter.js";
+import { MCP_UNITS, OriginUnresolvedError, OverBudgetError, type DraftOriginSource, type Spend } from "./draft-origins.js";
+import { mcpOrigins } from "./gmail-mcp.js";
+import { GmailHttpError } from "../../gmail/api.js";
+import type { Addr, AttachmentBytes, AttachmentRef, GmailAdapter, MessageBody, MessageMeta, MessageSnapshot, PartReadOptions, SnapshotPart, ThreadMeta } from "./adapter.js";
 
 export class AccountFailure extends Error {
   constructor(readonly account: string, readonly kind: "needs_reconnect" | "unavailable" | "transient", detail: string) {
@@ -13,7 +16,8 @@ export class AccountFailure extends Error {
     this.name = "AccountFailure";
   }
 }
-export interface Collected { account: string; messages: MessageMeta[]; spam: Set<string> }
+/** `threads`: each thread with all of its messages, also the ones with unreadable people. Only the check of a draft uses them. */
+export interface Collected { account: string; messages: MessageMeta[]; spam: Set<string>; threads: ThreadMeta[] }
 
 function statusOf(error: unknown): number | undefined {
   for (const e of errorChain(error)) {
@@ -45,6 +49,21 @@ export class EmailSource {
      * needs_reconnect (review M10). Absent (self-hosted): the core credential errors set it, as before.
      */
     tokenFailure?: (error: unknown) => GoogleTokenFailure;
+    /**
+     * The hosted profile: the check of the original email of a draft uses the path of the account alone, so an account on the MCP path
+     * sends no Gmail API request for it. Absent (self-hosted): the check uses the Gmail API on both paths, as before.
+     */
+    mcpOnly?: boolean;
+    /**
+     * The hosted profile: true when the audit log of this owner proves that Warden created this draft in this account as a new email
+     * (createdAlone in src/gmail/origins.ts). Absent: nothing proves it, so a draft without a RAW needs the owner.
+     */
+    createdAlone?: (account: EmailAccountRow, draftId: string, threadId: string) => boolean;
+    /**
+     * The hosted profile: the original emails that the audit log of this owner records for a draft of this account (recordedOriginals in src/gmail/origins.ts).
+     * null: the log is not readable. Absent: there is no log.
+     */
+    recordedOriginals?: (account: EmailAccountRow, draftId: string, threadId: string) => string[] | null;
   }) {}
 
   private usable(a: EmailAccountRow): boolean {
@@ -61,9 +80,9 @@ export class EmailSource {
   participants(m: MessageMeta): string[] {
     if (!m.participantsValid) throw new Error("Invalid participant metadata");
     const owners = this.owners();
-    return [...new Set([m.from, ...m.to, ...m.cc].filter((a): a is Addr => a !== null).map((a) => a.address).filter((a) => !owners.has(a)))];
+    return [...new Set([m.from, ...m.to, ...m.cc, ...(m.bcc ?? [])].filter((a): a is Addr => a !== null).map((a) => a.address).filter((a) => !owners.has(a)))];
   }
-  /** The sender of received mail, or the first recipient of sent mail and drafts. */
+  /** The sender of received mail, or the first recipient of sent mail and drafts. Never a person who is only in Bcc. */
   main(m: MessageMeta): Addr | null {
     const owners = this.owners();
     if (m.from && !owners.has(m.from.address)) return m.from;
@@ -109,15 +128,17 @@ export class EmailSource {
     }
   }
 
-  async collect(account: EmailAccountRow, q: string, opts: { withSpam: boolean }): Promise<Collected> {
+  /** `draftQuery`: the query for the list of drafts of the MCP path, when it is another one. */
+  async collect(account: EmailAccountRow, q: string, opts: { withSpam: boolean; draftQuery?: string }): Promise<Collected> {
     return this.guard(account, async () => {
       const adapter = this.d.adapterFor(account);
       const messages: MessageMeta[] = [];
+      const all: ThreadMeta[] = [];
       let threads = 0;
       let pageToken: string | undefined;
       for (let page = 0; page < this.d.config.max_pages && threads < this.d.config.max_threads; page++) {
-        const r = await adapter.search(q, { pageSize: Math.min(50, this.d.config.max_threads - threads), ...(pageToken ? { pageToken } : {}) });
-        threads += r.threads.length;
+        const r = await adapter.search(q, { pageSize: Math.min(50, this.d.config.max_threads - threads), ...(opts.draftQuery === undefined ? {} : { draftQuery: opts.draftQuery }), ...(pageToken ? { pageToken } : {}) });
+        threads += r.threads.length; all.push(...r.threads);
         for (const t of r.threads) messages.push(...t.messages.filter((m) => m.participantsValid));
         if (!r.next) break;
         pageToken = r.next;
@@ -125,7 +146,7 @@ export class EmailSource {
       const spam = adapter.marksSpam || !opts.withSpam || !adapter.spamThreadIds
         ? new Set<string>() : await adapter.spamThreadIds(q, this.d.config.max_pages);
       const unique = [...new Map(messages.map((m) => [m.id, m])).values()].sort((a, b) => b.at.localeCompare(a.at));
-      return { account: account.id, messages: unique, spam };
+      return { account: account.id, messages: unique, spam, threads: all };
     });
   }
 
@@ -137,9 +158,62 @@ export class EmailSource {
     });
   }
 
-  async thread(account: EmailAccountRow, threadId: string): Promise<MessageMeta[]> {
-    return this.guard(account, async () => ((await this.d.adapterFor(account).thread(threadId))?.messages ?? [])
-      .filter((m) => m.participantsValid).sort((a, b) => b.at.localeCompare(a.at)));
+  /** `messages`: the ones that Warden can deliver. `all`: the whole thread, for the check of a draft only. */
+  async thread(account: EmailAccountRow, threadId: string): Promise<{ messages: MessageMeta[]; all: MessageMeta[] }> {
+    return this.guard(account, async () => {
+      const all = (await this.d.adapterFor(account).thread(threadId))?.messages ?? [];
+      return { messages: all.filter((m) => m.participantsValid).sort((a, b) => b.at.localeCompare(a.at)), all };
+    });
+  }
+
+  /**
+   * The lookups for the original email of a draft: through the Gmail API on both paths, or with `mcpOnly` through the path of the
+   * account. null: this account cannot do them.
+   * A refusal that a retry does not change ends one lookup only. It never changes the status of the account.
+   */
+  origins(account: EmailAccountRow): DraftOriginSource | null {
+    const adapter = (this.d.mcpOnly ? this.d.adapterFor : this.d.attachmentAdapterFor ?? this.d.adapterFor)(account);
+    const own = adapter.origins?.();
+    // Only Warden Cloud uses the lookups that have replyHeaders().
+    if (!own || own.replyHeaders && !this.d.mcpOnly) return null;
+    const source = account.path === "mcp" && !this.d.mcpOnly ? mcpOrigins(own) : own;
+    const run = async <T>(work: () => Promise<T>): Promise<T> => {
+      const answer = await this.guard(account, async () => {
+        try { return { value: await work() }; }
+        catch (error) {
+          if (error instanceof OverBudgetError || error instanceof OriginUnresolvedError) return { ended: error };
+          if (!(error instanceof GmailHttpError)) throw error;
+          const { status = 0, limited } = error;
+          if (!limited && status >= 400 && status < 500 && status !== 401 && status !== 408) return { ended: new OriginUnresolvedError() };
+          // Without its status: the guard reads each 403 as a refusal of the MCP account.
+          throw status === 403 ? new SourceUnavailableError("Gmail limited the lookup.") : error;
+        }
+      });
+      if ("ended" in answer) throw answer.ended;
+      return answer.value;
+    };
+    const { replyHeaders, search, message, content } = source;
+    if (replyHeaders) {
+      // The guard can open a session for its check of the tools. So the units are checked before it too.
+      const priced = async <T>(units: number, spend: Spend, work: () => Promise<T>): Promise<T> => { spend(units, true); return run(work); };
+      return { headers: (draft, spend) => priced(MCP_UNITS.draft, spend, () => source.headers(draft, spend)),
+        replyHeaders: (draft, spend) => priced(MCP_UNITS.draft, spend, () => replyHeaders(draft, spend)),
+        thread: (id, spend) => priced(MCP_UNITS.thread, spend, () => source.thread(id, spend)),
+        createdAlone: (draft) => {
+          // A log that Warden cannot read proves nothing.
+          try { return draft.id.startsWith("d-") && this.d.createdAlone?.(account, draft.id.slice(2), draft.threadId) === true; } catch { return false; }
+        },
+        recordedOriginals: (draft) => {
+          // A log that Warden cannot read can record an original.
+          try { return this.d.recordedOriginals ? draft.id.startsWith("d-") ? this.d.recordedOriginals(account, draft.id.slice(2), draft.threadId) : null : []; } catch { return null; }
+        },
+        ...(message ? { message: (id, spend) => priced(MCP_UNITS.message, spend, () => message(id, spend)) } : {}),
+        ...(content ? { content: (draft, spend) => priced(MCP_UNITS.draft, spend, () => content(draft, spend)) } : {}),
+        ...(search ? { search: (id, spend) => priced(MCP_UNITS.search, spend, () => search(id, spend)) } : {}),
+        byMessageId: (id, spend) => run(() => source.byMessageId(id, spend)), drafts: (page, spend) => run(() => source.drafts(page, spend)) };
+    }
+    return { headers: (draft, spend) => run(() => source.headers(draft, spend)), byMessageId: (id, spend) => run(() => source.byMessageId(id, spend)),
+      thread: (id, spend) => run(() => source.thread(id, spend)), drafts: (page, spend) => run(() => source.drafts(page, spend)) };
   }
 
   async threadOf(account: EmailAccountRow, messageId: string): Promise<string | null> {

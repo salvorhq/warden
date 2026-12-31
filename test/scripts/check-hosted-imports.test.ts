@@ -111,7 +111,7 @@ describe("check-hosted-imports", () => {
     const bad = spawnSync(process.execPath, [script, "src/app.ts"], { encoding: "utf8" });
     expect(bad.status).toBe(1);
     expect(bad.stderr).toContain("src/extract/");
-  });
+  }, /^(true|1)$/i.test(process.env.CI ?? "") ? 45_000 : undefined);
 });
 
 const allowFile = (entries: unknown[]) => JSON.stringify({ entries });

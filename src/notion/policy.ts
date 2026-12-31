@@ -17,12 +17,30 @@ const strictest = (hits: Array<Hit | null>): Hit | null =>
  * - An unknown parent chain allows nothing. Any page or database deny of the agent or of all agents denies it; else it asks.
  * - Writes: only an allow rule with the exact write operation on the exact target can skip the question.
  *   A `*` rule, a parent rule or `notion:*` can deny a write, but never allow it.
+ * - No rule allows a deletion, or another change that can remove what is there (isDestructive in ./types.ts). The owner answers each one.
  */
 export class NotionPolicy {
-  constructor(private readonly rules: RuleReader) {}
+  /** The rules that a decision reads: the live ones, or the ones of a snapshot while a method of it runs. */
+  private rules: RuleReader;
+  constructor(private readonly live: RuleReader) { this.rules = live; }
 
-  /** This policy with the rules of now, read once. Use it for one synchronous phase, never across an await. */
-  snapshot(): NotionPolicy { return new NotionPolicy(new RuleSnapshot(this.rules)); }
+  /**
+   * This policy with the rules of now, read once. Use it for one synchronous phase, never across an await.
+   * Each method runs on this instance, so a method that hosted Warden replaced on it decides here too.
+   */
+  snapshot(): NotionRules {
+    const rules = new RuleSnapshot(this.live);
+    const by = <T>(decide: () => T): T => {
+      const before = this.rules;
+      this.rules = rules;
+      try { return decide(); } finally { this.rules = before; }
+    };
+    return {
+      read: (...args) => by(() => this.read(...args)), people: (...args) => by(() => this.people(...args)),
+      denies: (...args) => by(() => this.denies(...args)), needsChain: (...args) => by(() => this.needsChain(...args)),
+      write: (...args) => by(() => this.write(...args)), placeDecides: (...args) => by(() => this.placeDecides(...args)),
+    };
+  }
 
   private static readonly STEPS: Array<[string | null, "owner" | "grant", Decision["ruleSource"]]> = [
     [null, "owner", "owner-agent"], [null, "grant", "grant"], ["*", "owner", "owner-all"],
@@ -91,8 +109,9 @@ export class NotionPolicy {
   /**
    * A write. `targets` must each have an exact allow for `op`. `chains` are every object that the write touches,
    * and a deny on any of them, on a parent of them, or on `notion:*` wins. No target (a new top-level page) never allows.
+   * `destructive`: the change can remove what is there, so it asks also with an exact allow.
    */
-  write(agent: string, op: NotionOp, targets: Chain[], chains: Chain[]): Decision {
+  write(agent: string, op: NotionOp, targets: Chain[], chains: Chain[], destructive: boolean): Decision {
     // `notion:*` applies even to a new page at the top level, which has no chain.
     const root = this.stepHits(agent, null, op, true).find((h) => h?.decision === "deny");
     if (root) return { kind: "deny", ruleSource: root.source, reason: `rule: deny (${root.source})` };
@@ -104,6 +123,8 @@ export class NotionPolicy {
       const unknown = this.unknownChainDeny(agent, op);
       if (unknown) return { kind: "deny", ruleSource: unknown.source, reason: `rule: deny (${unknown.source}, the parent pages are unknown)` };
     }
+    if (op === "delete") return { kind: "ask", ruleSource: "default", reason: "rule: ask (a deletion always asks)" };
+    if (destructive) return { kind: "ask", ruleSource: "default", reason: "rule: ask (a change that can remove content always asks)" };
     if (!targets.length || chains.some((c) => c.ancestors === null)) return { kind: "ask", ruleSource: "default", reason: "rule: ask (every change asks)" };
     const hits = targets.map((t) => this.lookup(agent, t.id, op, true));
     if (hits.every((h) => h?.decision === "allow")) {
@@ -140,3 +161,6 @@ export class NotionPolicy {
     return this.rules.list().some((r) => (r.agent === agent || r.agent === "*") && /^notion:(?:page|database):/.test(r.resource));
   }
 }
+
+/** The decisions of the policy by the rules of one moment. */
+export type NotionRules = Pick<NotionPolicy, "read" | "people" | "denies" | "needsChain" | "write" | "placeDecides">;

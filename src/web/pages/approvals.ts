@@ -9,9 +9,10 @@ import { GMAIL_CARD, type GmailCard } from "../../gmail/text.js";
 import { BEEPER_REQUEST_ITEM } from "../../beeper/uri.js";
 import { EVENT_URI } from "../../calendar/uri.js";
 import { approvalList, listReadScope, previewQuestion } from "../../superlist/summary.js";
+import { listIdOf } from "../../superlist/types.js";
 import { CALENDAR_REQUEST_ITEM } from "../../messages/types.js";
 import { fullLine, oneLine } from "../../text.js";
-import { checkRuleInput, isWriteOperation, RuleInputError } from "../rule-changes.js";
+import { checkRuleInput, isWriteOperation, RuleInputError, SELF_HOSTED_WRITES, SOURCE_WRITES } from "../rule-changes.js";
 import { glyph, html, type Raw } from "../html-core.js";
 import { SERVICE_NAME, serviceOfRequest } from "../services.js";
 import { agentName, agentNames, fullTime, sentenceCase, when, type AgentNamer } from "../words.js";
@@ -29,6 +30,8 @@ const waits = (request: OwnerSummary) => request.items.filter((item) => item.sta
 
 const callArgs = (request: OwnerSummary) => (request.operation?.args ?? {}) as Record<string, unknown>;
 
+/** The link shows only in self-hosted Warden (answers), where a rule can also allow a new Superlist task. */
+const LINK_WRITES = { ...SOURCE_WRITES, superlist: SELF_HOSTED_WRITES.superlist! };
 /** Only link to targets the form can reproduce. A query placeholder never grants access to a service. */
 function allowRule(request: OwnerSummary, item: string): string | null {
   if (request[NO_EXACT_RULE]) return null;
@@ -40,7 +43,7 @@ function allowRule(request: OwnerSummary, item: string): string | null {
   const operation = request.operation.op;
   if (!operation || operation === "*" || EVENT_URI.test(resource) || resource === "gdrive:folder:root") return null;
   try {
-    checkRuleInput(resource, { agent: request.agent, operation, decision: "allow", note: "" });
+    checkRuleInput(resource, { agent: request.agent, operation, decision: "allow", note: "" }, LINK_WRITES);
   } catch (error) {
     if (error instanceof RuleInputError) return null;
     throw error;
@@ -58,7 +61,7 @@ const headline = (request: Pick<OwnerSummary, "question">): [first: string, rest
 /** Everything that the owner approves in a Gmail change: the account, all recipients, the subject and the full texts. Nothing is cut, and repeated spaces stay. */
 const gmailFacts = (card: GmailCard): Raw => facts([...card.rows.map((row): [string, unknown] => [row.label, html`<span class="email-header">${row.value}</span>`]),
   ...card.blocks.map((block): [string, unknown] => [block.label, html`<div class="email-text">${block.value}</div>`])]);
-/** The owner approves the exact text of a Superlist task, so its line breaks and its spaces stay. Other sources keep their own format. */
+/** The owner approves the exact words of a Superlist request, so its line breaks and its spaces stay. Other sources keep their own format. */
 const isSuperlist = (request: OwnerSummary): boolean => serviceOfRequest(request) === "superlist";
 /** Emphasize the list field without changing identical text in the task title or notes. */
 function listText(request: OwnerSummary, text?: string, resource = request.items[0]?.resource): Raw | string {
@@ -88,6 +91,16 @@ function pendingItems(request: OwnerSummary): Raw | "" {
   return pending.length ? html`${pending.slice(0, SHOWN_ITEMS).map((item) => html`<p class="lines">${fullLine(item.description || item.resource, ITEM_CHARS)}</p>`)}${more > 0 ? html`<p class="lines">And ${plural(more, "more item", "more items")}. Open Details to see all of them.</p>` : ""}` : "";
 }
 
+/**
+ * The large card does not show the whole change: it cuts a description or leaves out an item. An approval then needs the Details
+ * page, which cuts nothing. A read has no such limit: its card says what is missing, and it changes nothing.
+ */
+function cutChange(request: OwnerSummary): boolean {
+  if ((!isWriteOperation(request.operation?.op) && !request[EDIT_CARD]) || request[GMAIL_CARD]) return false;
+  const pending = request.items.filter((item) => item.state === "pending");
+  return pending.length > SHOWN_ITEMS || pending.some((item) => queueLine(item.description || item.resource, ITEM_CHARS).cut);
+}
+
 export type ApprovalSort = "newest" | "oldest";
 /** The pages that an answer can go back to. The server takes only these two values. */
 export type AnswerReturn = "/" | "/approvals";
@@ -109,10 +122,11 @@ const titleText = (request: OwnerSummary, title: string): Raw | string => reques
  * The real answer forms: one POST with the CSRF token of the session. "Always allow" is never an answer. It opens the
  * rule form with the agent, the target and the operation filled in. It shows only when a rule can cover the request.
  * `hosted`: the link does not show on the hosted approval pages.
+ * `cut`: the card does not show the whole change, so the link to the Details page takes the place of each approval.
  */
-function answers(request: OwnerSummary, csrf: string, sort: ApprovalSort, row?: { label: string; review: boolean }, returnTo: AnswerReturn = "/approvals", hosted = false): Raw {
+function answers(request: OwnerSummary, csrf: string, sort: ApprovalSort, row?: { label: string; review: boolean }, returnTo: AnswerReturn = "/approvals", hosted = false, cut = false): Raw {
   const pending = request.items.filter((item) => item.state === "pending");
-  const links = hosted || request.unreadable ? [] : pending.flatMap((item) => {
+  const links = hosted || request.unreadable || cut ? [] : pending.flatMap((item) => {
     const href = allowRule(request, item.resource);
     return href ? [html`<a href="${href}">Always allow${pending.length > 1 ? ` ${row ? oneLine(item.description || item.resource, 80) : item.description || item.resource}` : ""}</a>`] : [];
   });
@@ -124,7 +138,7 @@ function answers(request: OwnerSummary, csrf: string, sort: ApprovalSort, row?: 
 <div class="choices" id="options-${request.id}" hidden>${links}</div>`;
   return html`<form method="post" action="/approvals/${request.id}" class="actions answers">
 ${csrfField(csrf)}${sortField(sort)}${returnField(returnTo)}
-${row?.review ? detailsLink(request, sort) : request.unreadable ? "" : once}${options}${row ? "" : deny}</form>`;
+${row?.review || cut ? detailsLink(request, sort) : request.unreadable ? "" : once}${options}${row ? "" : deny}</form>`;
 }
 
 // Finished edits no longer have an event card. Reads and new events use the same resource.
@@ -153,6 +167,8 @@ export function heroCard(request: OwnerSummary, csrf: string, now: number, optio
     actions: html`${answers(request, csrf, sort, undefined, options.returnTo, options.hosted)}${detailsLink(request, sort)}${total}` });
   if (calendar && items) return calendar.body(options.nameOf ?? agentName, now, select,
     html`${answers(request, csrf, sort, undefined, options.returnTo, options.hosted)}${detailsLink(request, sort)}`);
+  // The calendar card above shows every value whole, so only this card can cut one.
+  const cut = !request.unreadable && cutChange(request);
   return html`<section class="panel feature" data-request aria-label="Pending approval">
 ${waves}
 <div class="hero-top">${select}${flow(request.agent, serviceOfRequest(request), options.nameOf)}<span class="hero-time">${when(request.created_at, now)}</span></div>
@@ -161,7 +177,8 @@ ${moreLines(request)}${request[GMAIL_CARD] ? "" : pendingItems(request)}
 ${request.purpose ? html`<p class="purpose">${request.purpose}</p>` : ""}
 ${items > 1 ? html`<p class="purpose">This approval covers ${items} items.</p>` : ""}
 ${request.unreadable ? html`<p class="purpose">This Warden cannot read the request. You can only deny it.</p>` : ""}
-<div class="hero-foot">${answers(request, csrf, sort, undefined, options.returnTo, options.hosted)}${detailsLink(request, sort)}
+${cut ? html`<p class="purpose">This card does not show the whole change. Open Details to read all of it and approve it there.</p>` : ""}
+<div class="hero-foot">${answers(request, csrf, sort, undefined, options.returnTo, options.hosted, cut)}${cut ? "" : detailsLink(request, sort)}
 ${total}</div>
 </section>`;
 }
@@ -221,12 +238,18 @@ function exactLine(value: string, limit: number) {
   return { text: `${text}…`, cut: true };
 }
 
-/** The texts in the row of a request for one Superlist list. `complete`: the title is short, and the row says what a read covers. */
-function listPreview(r: OwnerSummary, resource: string | undefined, summary: string) {
+/** The longest list name in the row of a hosted read. The full ID is always next to it, and Details has the whole name. */
+const ROW_NAME_CHARS = 80;
+/**
+ * The texts in the row of a request for one Superlist list. `complete`: the title is short, and the row says what a read covers.
+ * `byId`: the owner approves the list by its ID, and the name only helps. A long name is then cut, and it needs no review.
+ */
+function listPreview(r: OwnerSummary, resource: string | undefined, summary: string, byId: boolean) {
   const list = r.unreadable ? null : approvalList(resource, r.question);
   if (!list) return null;
   const create = r.operation?.op === "create";
-  const title = `${create ? "Create task in" : "Read"} ${list.name ?? "a Superlist list"}`;
+  const name = byId && list.name ? `“${oneLine(list.name.slice(1, -1), ROW_NAME_CHARS)}”` : list.name;
+  const title = `${create ? "Create task in" : "Read"} ${name ?? "a Superlist list"}`;
   const scope = listReadScope(r.question);
   // The first two lines of a create question already appear above the task details. The purpose has its own line, so long notes cannot hide it.
   const lines = create ? [queueLine(r.question?.split("\n").slice(2).join(" · ") ?? "", 160).text, queueLine(r.purpose ?? "", 160).text]
@@ -241,8 +264,10 @@ export function queuePreview(r: OwnerSummary, nameOf: AgentNamer = agentName) {
   const [question, details] = headline(shown);
   const line = r[EDIT_CARD] ? exactLine : queueLine;
   const title = line(questionTitle(shown, nameOf), 100);
-  const summary = line([r[EDIT_CARD] ? details.replaceAll("\n", " · ") : details, first?.description || first?.resource, r.purpose].filter(Boolean).join(" · "), 160);
-  const list = listPreview(r, first?.resource, summary.text);
+  // The item of a hosted list read repeats the question. The row already shows all of it: the name, the full ID and the scope.
+  const repeats = first !== undefined && first.description === r.question && listReadScope(r.question) !== null && approvalList(first.resource, r.question) !== null;
+  const summary = line([r[EDIT_CARD] ? details.replaceAll("\n", " · ") : details, repeats ? "" : first?.description || first?.resource, r.purpose].filter(Boolean).join(" · "), 160);
+  const list = listPreview(r, first?.resource, summary.text, repeats);
   // The row of a list does not show the title above. It shows its own title, the ID and the scope.
   const review = isWriteOperation(r.operation?.op) || r.operation?.op === "send" || r[GMAIL_CARD] !== undefined || r.items.length > 1 || (list ? !list.complete : title.cut) || summary.cut;
   const label = question || r.operation ? `${title.text.replace(/\.$/, "")} from ${nameOf(r.agent)}` : title.text;
@@ -274,6 +299,12 @@ function requestRow(r: OwnerSummary, now: number, csrf: string, sort: ApprovalSo
 ${count ? html`<span class="count">${count}</span>` : ""}${chat && !review ? chat.about() : ""}${chat?.line ?? html`<p class="${r[EDIT_CARD] ? "lines exact" : "lines"}">${summary}</p>`}</div></div>`}</td>
 <td>${who(r.agent, nameOf)}</td><td>${when(r.created_at, now)}</td><td><div class="row-actions">${actions}</div></td>
 </tr>`;
+}
+
+/** Hosted only: the item text already shows the full ID of the list, so the line under it does not repeat the ID. */
+function showsListId(item: OwnerSummary["items"][number], hosted: boolean): boolean {
+  const id = hosted && listIdOf(item.resource);
+  return !!id && (item.description || item.resource).includes(id);
 }
 
 /** The first request is the large card. The table has the others, and its header selects all of them, also the card. `known`: the agents of this Warden, for the names. */
@@ -346,7 +377,7 @@ ${request[GMAIL_CARD] ? html`<h2>Email</h2>${gmailFacts(request[GMAIL_CARD])}` :
 ${request.unreadable ? html`<p class="flash error">This Warden cannot read the request. You can only deny it.</p>` : ""}
 <h2>What it covers</h2>
 <ul class="rules">${request.items.map((item) => html`<li><span class="rule-text">${item.description || item.resource}${item.count !== null ? ` (${item.count})` : ""}</span>
-<span class="meta">${calendarFallback ? "" : html`${listText(request, undefined, item.resource)} · `}${itemState(item.state)}${item.reason ? ` · ${item.reason}` : ""}</span></li>`)}</ul>
+<span class="meta">${calendarFallback || showsListId(item, hosted) ? "" : html`${listText(request, undefined, item.resource)} · `}${itemState(item.state)}${item.reason ? ` · ${item.reason}` : ""}</span></li>`)}</ul>
 ${open ? answers(request, csrf, sort, undefined, undefined, hosted) : ""}
 ${canWithdraw ? html`<div class="form-actions">${withdraw(request, csrf, sort, nameOf)}</div>` : ""}
 </section>`;

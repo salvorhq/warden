@@ -40,12 +40,13 @@ describe("rule sentences", () => {
   for (const [resource, phrase, kind] of TARGETS) {
     for (const decision of ["allow", "deny", "ask"] as const) {
       it(`${kind}, ${decision}`, () => {
-        // A Gmail or label Deny for all actions has its own words. The hosted service only reads Gmail, so it keeps these.
+        // A Gmail or label Deny for all actions has its own words.
         if (decision !== "deny" || !kind.startsWith("email-") && kind !== "label") {
           expect(s(resource, decision)).toBe(`${LEAD[decision]("any agent")} ${phrase}`);
           expect(s(resource, decision, "claude-code")).toBe(`${LEAD[decision]("Claude Code")} ${phrase}`);
         }
-        expect(ruleSentence({ agent: "*", resource, operation: "*", decision }, NAMES, undefined, true)).toBe(`${LEAD[decision]("any agent")} ${phrase}`);
+        // In the hosted service, only the Deny of a label keeps the usual words.
+        if (decision !== "deny" || !kind.startsWith("email-")) expect(ruleSentence({ agent: "*", resource, operation: "*", decision }, NAMES, undefined, true)).toBe(`${LEAD[decision]("any agent")} ${phrase}`);
       });
     }
   }
@@ -56,15 +57,17 @@ describe("rule sentences", () => {
   ])("a Gmail Deny for all actions on %s names reads, changes and sends", (resource, phrase) => {
     expect(s(resource, "deny")).toBe(`Never let any agent read, change or send ${phrase}`);
     expect(s(resource, "deny", "claude-code")).toBe(`Never let Claude Code read, change or send ${phrase}`);
+    if (!resource.startsWith("label:")) expect(ruleSentence({ agent: "*", resource, operation: "*", decision: "deny" }, NAMES, undefined, true)).toBe(`Never let any agent read, change or send ${phrase}`);
   });
 
   it.each([
-    ["email:*", "all your email", "all your email"], ["email:work:*", "email in your work account", "email in your work account"],
-    ["email://addr/x@y.example", "email with x@y.example", "emails from x@y.example"], ["email://domain/bank.example", "email with anyone at bank.example", "emails from anyone at bank.example"],
-  ])("a Gmail Deny for reads on %s names changes and sends too, and not in the hosted service", (resource, phrase, hosted) => {
+    ["email:*", "all your email"], ["email:work:*", "email in your work account"],
+    ["email://addr/x@y.example", "email with x@y.example"], ["email://domain/bank.example", "email with anyone at bank.example"],
+  ])("a Gmail Deny for reads on %s names changes and sends too, also in the hosted service", (resource, phrase) => {
     expect(s(resource, "deny", "*", "read")).toBe(`Never let any agent open, read, change or send ${phrase}`);
-    expect(ruleSentence({ agent: "*", resource, operation: "read", decision: "deny" }, NAMES, undefined, true)).toBe(`Never let any agent open and read ${hosted}`);
+    expect(ruleSentence({ agent: "*", resource, operation: "read", decision: "deny" }, NAMES, undefined, true)).toBe(`Never let any agent open, read, change or send ${phrase}`);
     expect(verbTable()["deny|read|0|gmail"]).toBe("open, read, change or send");
+    expect(verbTable(true)).toMatchObject({ "deny|read|0|mail": "open, read, change or send", "deny|*|0|mail": "read, change or send", "ask|read|0|mail": "opens and reads" });
     expect(verbTable(true)).not.toHaveProperty("deny|read|0|gmail");
   });
 
@@ -94,6 +97,21 @@ describe("rule sentences", () => {
     expect(s(MUM, "allow", "claude-code", "read")).toBe("Always allow Claude Code to open and read the WhatsApp chat with Mum");
     expect(s("label:legal", "deny", "*", "digest")).toBe("Never let any agent get a digest of anything labelled legal");
     expect(s("whatsapp:*", "ask", "*", "search")).toBe("Always ask before any agent searches all your WhatsApp chats");
+  });
+
+  it("only an Ask for new drafts names them, and an Ask for any kind of request does not", () => {
+    for (const hosted of [false, true]) {
+      const say = (resource: string, operation: string) => ruleSentence({ agent: "*", resource, operation, decision: "ask" }, NAMES, undefined, hosted);
+      expect(say("email:*", "create")).toBe("Always ask before any agent saves new drafts in all your email");
+      expect(say("email:work:*", "create")).toBe("Always ask before any agent saves new drafts in your work email account");
+      expect(say("email://addr/x@y.example", "create")).toBe("Always ask before any agent saves new drafts in email with x@y.example");
+      expect(say("email://domain/y.example", "create")).toBe("Always ask before any agent saves new drafts in email with anyone at y.example");
+      for (const resource of ["email:*", "email:work:*", "email://addr/x@y.example", "label:legal"]) expect(say(resource, "*")).not.toContain("draft");
+    }
+    expect(verbTable()["ask|create|0|gmail"]).toBe("saves new drafts in");
+    expect(s("beeper:*", "ask", "*", "create")).toBe("Always ask before any agent writes drafts in all your Beeper chats");
+    expect(s("beeper:*", "ask")).toBe("Always ask before any agent reads all your Beeper chats");
+    expect(verbTable(true)).toMatchObject({ "ask|create|0|mail": "saves new drafts in", "deny|create|0|mail": "save new drafts in" });
   });
 
   it("gives the form script one verb for each decision and operation", () => {

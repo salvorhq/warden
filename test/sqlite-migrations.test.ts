@@ -69,7 +69,7 @@ describe("numbered SQLite migrations", () => {
   it("refuses a newer version before changing the schema or journal mode", () => {
     const { path } = fixture();
     const old = new Database(path);
-    old.exec(`CREATE TABLE schema_version (version INTEGER); INSERT INTO schema_version VALUES (${SCHEMA_VERSION + 1});
+    old.exec(`CREATE TABLE schema_version (version INTEGER); INSERT INTO schema_version VALUES (7);
       CREATE TABLE fixture (value TEXT); INSERT INTO fixture VALUES ('keep');`);
     old.close();
     expect(() => openDb(path)).toThrow(/newer.*Upgrade Warden/);

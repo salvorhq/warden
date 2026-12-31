@@ -7,12 +7,17 @@ import { addAgentIdentity } from "./004-agent-identity.js";
 import { addOwnerDecisionIndex } from "./005-owner-decision-index.js";
 
 export const SCHEMA_VERSION = 5;
+/**
+ * Rollback build: version 6 only lets the CHECK list of the rules table hold `copy` and `restore`. This build opens such a
+ * database as it is. It never writes version 6, and it runs no numbered migration on it.
+ */
+const READABLE_SCHEMA_VERSION = 6;
 
 export function assertSchemaSupported(db: SqlDatabase): number {
   if (!statement(db, "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_version'").get()) return 0;
   const rows = statement(db, "SELECT version FROM schema_version").all() as Array<{ version: number }>;
-  if (rows.some(({ version }) => version > SCHEMA_VERSION)) {
-    throw new Error(`The database schema version is newer than supported version ${SCHEMA_VERSION}. Upgrade Warden.`);
+  if (rows.some(({ version }) => version > READABLE_SCHEMA_VERSION)) {
+    throw new Error(`The database schema version is newer than supported version ${READABLE_SCHEMA_VERSION}. Upgrade Warden.`);
   }
   if (rows.length !== 1 || !Number.isSafeInteger(rows[0]!.version) || rows[0]!.version < 1) {
     throw new Error("The database schema version is invalid.");

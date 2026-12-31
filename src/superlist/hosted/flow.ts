@@ -93,7 +93,7 @@ export class SuperlistFlow {
         name, handler: (ctx: CallContext, input: { input: SuperlistInput; request: SuperlistRequest }) => this.run(ctx, input.input, input.request) })),
       available: d.available,
       payload: { version: PAYLOAD_VERSION, adopt: () => null, read: readPayload, check: (op, items) => assertWholeRequestItem(items, op.item),
-        finished: ({ listName: _listName, ...op }): SuperlistOperation => ({ ...op, places: [], call: null }) },
+        clearsWithDelivery: true, finished: ({ listName: _listName, ...op }): SuperlistOperation => ({ ...op, places: [], call: null }) },
       resume: async (ctx, requestId, answer) => checkShape(await this.resume(ctx, requestId, answer)),
       owner: {
         summary: (request, op) => {

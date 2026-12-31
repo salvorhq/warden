@@ -65,6 +65,11 @@ export interface PayloadCodec<Op> {
    * Without `clean`, `finished` and `clear` the store keeps the full payload, as before.
    */
   finished?(payload: Op): unknown;
+  /**
+   * Only with `finished`, for a connector of reads. true: the delivery and the removal of the content are one step. When the
+   * removal fails, the whole delivery rolls back, no data leaves, and the request stays open. Absent: the next sweep removes the content.
+   */
+  readonly clearsWithDelivery?: true;
   /** Reads a payload that this connector wrote in the envelope. Returns null when it cannot read that version: the request then fails closed. */
   read(version: number, payload: unknown, request?: PendingRequest): Op | null;
   /**

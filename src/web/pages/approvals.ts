@@ -238,12 +238,18 @@ function exactLine(value: string, limit: number) {
   return { text: `${text}…`, cut: true };
 }
 
-/** The texts in the row of a request for one Superlist list. `complete`: the title is short, and the row says what a read covers. */
-function listPreview(r: OwnerSummary, resource: string | undefined, summary: string) {
+/** The longest list name in the row of a hosted read. The full ID is always next to it, and Details has the whole name. */
+const ROW_NAME_CHARS = 80;
+/**
+ * The texts in the row of a request for one Superlist list. `complete`: the title is short, and the row says what a read covers.
+ * `byId`: the owner approves the list by its ID, and the name only helps. A long name is then cut, and it needs no review.
+ */
+function listPreview(r: OwnerSummary, resource: string | undefined, summary: string, byId: boolean) {
   const list = r.unreadable ? null : approvalList(resource, r.question);
   if (!list) return null;
   const create = r.operation?.op === "create";
-  const title = `${create ? "Create task in" : "Read"} ${list.name ?? "a Superlist list"}`;
+  const name = byId && list.name ? `“${oneLine(list.name.slice(1, -1), ROW_NAME_CHARS)}”` : list.name;
+  const title = `${create ? "Create task in" : "Read"} ${name ?? "a Superlist list"}`;
   const scope = listReadScope(r.question);
   // The first two lines of a create question already appear above the task details. The purpose has its own line, so long notes cannot hide it.
   const lines = create ? [queueLine(r.question?.split("\n").slice(2).join(" · ") ?? "", 160).text, queueLine(r.purpose ?? "", 160).text]
@@ -258,8 +264,10 @@ export function queuePreview(r: OwnerSummary, nameOf: AgentNamer = agentName) {
   const [question, details] = headline(shown);
   const line = r[EDIT_CARD] ? exactLine : queueLine;
   const title = line(questionTitle(shown, nameOf), 100);
-  const summary = line([r[EDIT_CARD] ? details.replaceAll("\n", " · ") : details, first?.description || first?.resource, r.purpose].filter(Boolean).join(" · "), 160);
-  const list = listPreview(r, first?.resource, summary.text);
+  // The item of a hosted list read repeats the question. The row already shows all of it: the name, the full ID and the scope.
+  const repeats = first !== undefined && first.description === r.question && listReadScope(r.question) !== null && approvalList(first.resource, r.question) !== null;
+  const summary = line([r[EDIT_CARD] ? details.replaceAll("\n", " · ") : details, repeats ? "" : first?.description || first?.resource, r.purpose].filter(Boolean).join(" · "), 160);
+  const list = listPreview(r, first?.resource, summary.text, repeats);
   // The row of a list does not show the title above. It shows its own title, the ID and the scope.
   const review = isWriteOperation(r.operation?.op) || r.operation?.op === "send" || r[GMAIL_CARD] !== undefined || r.items.length > 1 || (list ? !list.complete : title.cut) || summary.cut;
   const label = question || r.operation ? `${title.text.replace(/\.$/, "")} from ${nameOf(r.agent)}` : title.text;

@@ -21,7 +21,7 @@ import { WebOriginPolicy } from "../src/transports/origin.js";
 import type { ApprovalPrompt, ApprovalResult } from "../src/types.js";
 import type { Fingerprint } from "../src/upstream/mcp.js";
 import { DiskAssetManifest } from "../src/web/assets.js";
-import { approvalPage, approvalsPage, heroCard } from "../src/web/pages/approvals.js";
+import { approvalPage, approvalsPage, heroCard, queuePreview } from "../src/web/pages/approvals.js";
 import { RuleChanges } from "../src/web/rule-changes.js";
 import { calendarAccess } from "../src/calendar/accounts.js";
 import { driveAccess } from "../src/drive/accounts.js";
@@ -389,6 +389,91 @@ describe("Superlist list names on owner approvals", () => {
     }
     expect(JSON.stringify(dumpAll(h.db))).not.toContain("Acme launch");
     expect(fake.calls).toHaveLength(1);
+  });
+});
+
+describe("Superlist list names when the cleanup of a finished request fails", () => {
+  const read = { tool: "superlist_get_list", list_uuid: ACME } as const;
+  /** A real database error for each update that removes the content of a request. */
+  const breakCleanup = (h: ReturnType<typeof setup>) => h.db.exec("CREATE TRIGGER cleanup_fails BEFORE UPDATE OF operation ON pending_requests BEGIN SELECT RAISE(ABORT, 'fictional database error'); END");
+  const repair = (h: ReturnType<typeof setup>) => h.db.exec("DROP TRIGGER cleanup_fails");
+  const stored = (h: ReturnType<typeof setup>) => JSON.stringify(dumpAll(h.db));
+
+  it("a delivery rolls back, gives no data, and works after the error", async () => {
+    const h = setup();
+    const id = await h.ask(read);
+    h.app.owner.decide(id, "allow_once");
+    breakCleanup(h);
+    const failed = await h.resume(id);
+    expect(failed).toMatchObject({ status: "upstream_error", superlist: null });
+    expect(JSON.stringify([failed, h.audit()])).not.toContain("Acme launch");
+    // The request is not finished, so the owner still sees the name and can withdraw the approval.
+    expect(h.state(id)).toBe("approved_once");
+    expect(h.app.owner.show(id).question).toContain("Acme launch");
+    expect(h.audit().at(-1)).toMatchObject({ request_id: id, status: "upstream_error", note: "operation_failed", items: [] });
+    repair(h);
+    expect((await h.resume(id)).superlist?.list?.title).toBe("Acme launch");
+    expect(h.state(id)).toBe("delivered");
+    expect(stored(h)).not.toContain("Acme launch");
+    expect((await h.resume(id)).superlist).toBeNull();
+  });
+
+  it("an answer in a form rolls back with the delivery", async () => {
+    const h = setup({ approvalMode: "client" });
+    const failed = await h.run(read, new FakeApprover("elicitation", (p) => { breakCleanup(h); return allow(p); }));
+    expect(failed).toMatchObject({ status: "upstream_error", superlist: null });
+    const [request] = h.app.pending.listOwner();
+    expect(request!.items[0]!.state).toBe("pending");
+    repair(h);
+    h.app.owner.decide(request!.id, "deny");
+    expect(stored(h)).not.toContain("Acme launch");
+  });
+
+  it.each(["deny", "withdraw", "disconnect"])("%s rolls back", async (action) => {
+    const h = setup();
+    const id = await h.ask(read);
+    if (action === "withdraw") h.app.owner.decide(id, "allow_once");
+    const before = h.state(id);
+    const act = () => action === "deny" ? h.app.owner.decide(id, "deny") : action === "withdraw" ? h.app.owner.withdraw(id) : h.app.pending.closeAll("superlist:", "superlist");
+    breakCleanup(h);
+    expect(act).toThrow();
+    expect(h.state(id)).toBe(before);
+    repair(h);
+    act();
+    expect(h.state(id)).toBe("denied");
+    expect(stored(h)).not.toContain("Acme launch");
+  });
+});
+
+describe("Superlist list names in the approval queue", () => {
+  const view = async (name: string, purpose = PURPOSE) => {
+    const h = setup();
+    fake.state.titles[ACME] = name;
+    const id = (await h.app.hostedSuperlist!.run(h.ctx(), { purpose }, { tool: "superlist_get_list", list_uuid: ACME })).pending!.request_id;
+    return h.app.owner.show(id);
+  };
+  const row = (request: Awaited<ReturnType<typeof view>>) => {
+    const first = { ...request, id: "req_first", created_at: "2099-01-01T00:00:00.000Z" };
+    return approvalsPage([first, request], 0, [], "csrf", 20, "newest", [], true).html.split('<section class="panel queue">')[1]!;
+  };
+
+  it.each([["a normal name", "Acme launch"], ["a longer name", "Product launch planning for the first quarter of 2027"], ["the longest name", "Long name ".repeat(50).trim()]])("a row with %s keeps Allow once and shows the full ID", async (_label, name) => {
+    const request = await view(name);
+    expect(queuePreview(request).review).toBe(false);
+    const html = row(request);
+    expect(html).toContain('data-choice="once"');
+    expect(html).not.toContain("data-deny-only");
+    expect(html).toContain(`<bdi class="list-id">${ACME}</bdi>`);
+    expect(html).toContain(`Read “${name.slice(0, 50)}`);
+    expect(html).toContain(PURPOSE);
+    // The details page has the whole name and the whole ID.
+    expect(approvalPage(request, "csrf", 0, null, "newest", [], true).html.replace(/<[^>]*>/g, "")).toContain(`“${name}” (${ACME})`);
+  });
+
+  it("a purpose that the row cannot show whole still needs Details", async () => {
+    const request = await view("Acme launch", "Long purpose ".repeat(20));
+    expect(queuePreview(request).review).toBe(true);
+    expect(row(request)).not.toContain('data-choice="once"');
   });
 });
 

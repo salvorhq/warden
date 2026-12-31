@@ -253,7 +253,7 @@ it("a snapshot decides as the live rules do, reads them once, and does not see a
   rules.setOwnerRule("bot", "granola:folder:f2", "deny", "transcript");
   rules.setOwnerRule("other", "granola:folder:f3", "deny");
   legacyGrant(rules, "bot", "granola:meeting:m2", "req-1");
-  const cases = (p: GranolaPolicy) => (["search", "read", "transcript", "private_notes"] as const).flatMap((op) => ["bot", "other", "third"].flatMap((agent) =>
+  const cases = (p: Pick<GranolaPolicy, "meeting">) => (["search", "read", "transcript", "private_notes"] as const).flatMap((op) => ["bot", "other", "third"].flatMap((agent) =>
     ["m1", "m2"].flatMap((id) => [null, [], ["f1"], ["f2", "f3"]].map((folders) => p.meeting(agent, op, id, folders)))));
   const live = cases(policy);
   const list = vi.spyOn(rules, "list"), find = vi.spyOn(rules, "find");

@@ -1,4 +1,4 @@
-/** The self-hosted wiring of gdrive_trash_file, gdrive_restore_file, gdrive_copy_file and gdrive_share_file. The hosted entry never imports this file. */
+/** The wiring of gdrive_trash_file, gdrive_restore_file, gdrive_copy_file and gdrive_share_file. Self-hosted Warden always gives it. The hosted service gives it only while the owner has writes on. */
 import { DriveEditApi } from "../drive/edit-api.js";
 import { DriveEditFlow } from "../drive/edit-flow.js";
 import { DriveEditPolicy } from "../drive/edit-policy.js";

@@ -25,7 +25,7 @@ import { WebOriginPolicy } from "../src/transports/origin.js";
 import { headline } from "../src/web/activity.js";
 import { DiskAssetManifest } from "../src/web/assets.js";
 import { connectionsPage } from "../src/web/pages.js";
-import { RuleChanges, RuleInputError } from "../src/web/rule-changes.js";
+import { RuleChanges, RuleInputError, SELF_HOSTED_WRITES } from "../src/web/rule-changes.js";
 import { kindOf, resolveTarget } from "../src/web/targets.js";
 import { ruleSentence, targetPhrase } from "../src/web/words.js";
 import { makeApp, StubResolver } from "./helpers.js";
@@ -113,7 +113,7 @@ describe("warden superlist", () => {
     const { agent, token } = app.agents.add("bot", { approvalMode: "owner" });
     const ctx = { agent, approver: { path: "elicitation", request: async () => ({ kind: "pending" }) }, isAuthorized: () => app.agents.verify(token) !== null } as never;
     // From the web form, from another agent, and an old grant.
-    const changes = new RuleChanges(app.db, app.rules, app.audit);
+    const changes = new RuleChanges(app.db, app.rules, app.audit, undefined, undefined, SELF_HOSTED_WRITES);
     changes.create("superlist:inbox", { agent: "bot", decision: "allow", operation: "create", note: "" });
     changes.create("superlist:*", { agent: "*", decision: "allow", operation: "*", note: "" });
     app.rules.setOwnerRule("other", list(ACME), "allow", "read");
@@ -506,7 +506,7 @@ describe("rules and pages", () => {
 
   it("an allow for new tasks needs one list or the inbox. Superlist has no other change", () => {
     const app = makeApp();
-    const changes = new RuleChanges(app.db, app.rules, app.audit);
+    const changes = new RuleChanges(app.db, app.rules, app.audit, undefined, undefined, SELF_HOSTED_WRITES);
     const input = (operation: string, decision = "allow") => ({ agent: "*", decision, operation, note: "" });
     expect(() => changes.create("superlist:*", input("create"))).toThrow("choose one Superlist list or the inbox");
     expect(() => changes.create(list("not-a-uuid"), input("create"))).toThrow(RuleInputError);

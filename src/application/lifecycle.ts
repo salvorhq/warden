@@ -5,7 +5,7 @@ import type { AgentStore } from "../agents.js";
 import { canonicalJson, type AuditArgs, type AuditEntry, type AuditItem, type AuditLog } from "../audit.js";
 import { commandIdFor, isUnsettled, newCommandId, type WriteExecution, type WriteExecutionStore, type WriteOutcome, type WriteResolution } from "../executions.js";
 import { FinalizationQueues } from "../finalization.js";
-import type { PendingRequest, PendingStore } from "../pending.js";
+import type { PendingPayload, PendingRequest, PendingStore } from "../pending.js";
 import { changes, ResolverUnavailableError, type ApprovalItem, type ApprovalPrompt, type ApprovalResult, type Approver, type ItemAnswer,
   type Resolver, type ResourceMeta, type ResourceScore, type ToolName, type WardenResponse } from "../types.js";
 import type { AnyConnector, Connector, OwnerReview, OwnerSummary } from "./connector.js";
@@ -151,9 +151,10 @@ const depsOf = (life: Lifecycle): LifecycleDeps => DEPS.get(life)!;
  * The audit log is permanent, and the agent writes the purpose and the task ID itself, so they can repeat the content. An entry of
  * a connector that clears them (ClearRule.agentText, or PayloadCodec.finished) has neither. The pending request keeps both for the
  * owner until it is finished.
+ * `stored`: the payload of a stored request. Its row says that the content is temporary, also when no connector is registered for it.
  */
-const auditEntry = (connector: AnyConnector | undefined, entry: AuditEntry): AuditEntry =>
-  connector?.payload.clear?.agentText === "clear" || connector?.payload.finished ? { ...entry, purpose: null, task_id: null } : entry;
+const auditEntry = (connector: AnyConnector | undefined, entry: AuditEntry, stored?: PendingPayload | null): AuditEntry =>
+  stored?.temporary || connector?.payload.clear?.agentText === "clear" || connector?.payload.finished ? { ...entry, purpose: null, task_id: null } : entry;
 
 const WARDEN_UNAVAILABLE = (): WardenResponse => ({ status: "not_available", items: [], pending: null, message: null });
 
@@ -954,7 +955,7 @@ export class Lifecycle {
         approval_path: "owner", weak: false, status: "decision_recorded", request_id: id, ...entry,
         // Only an answer from the web page names its surface. An answer of the local command has no such field, as before.
         ...(by ? { approved_by: { surface: by.surface, user: by.user } } : {}),
-      }));
+      }, request.payload));
       return result;
     });
     this.waiters.notify(id);
@@ -991,7 +992,7 @@ export class Lifecycle {
         ...(source !== undefined ? { source } : {}),
         ...(by ? { approved_by: { surface: by.surface, user: by.user } } : {}),
         withdrawal: { items: changed.length },
-      }));
+      }, request.payload));
       return { changed: changed.length };
     });
   }

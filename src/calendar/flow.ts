@@ -119,7 +119,7 @@ export const CALENDAR_UNAVAILABLE = "This calendar is not available for this req
   "To add an event, use a calendar with owner or writer access.";
 const calendarUnavailable = (note: "unknown_calendar" | "read_only_calendar") => new Refusal("not_available", note, CALENDAR_UNAVAILABLE);
 
-/** What the store holds: the whole call, or what stays of a new event after its request finished (self-hosted). */
+/** What the store holds: the whole call, or what stays of a new event after its request finished. */
 type StoredCall = CalendarOperation | FinishedWrite;
 const isDone = (op: StoredCall): op is FinishedWrite => "cleared" in op;
 /** A new item for each request and each prompt, because tenants share this module and an approver can change the item. */
@@ -185,9 +185,8 @@ export class CalendarFlow {
       // summary is never shown, returned or copied.
       payload: { version: 2, adopt: (stored, request) => this.readable(stored, request) ? stored : null,
         check: (op, items) => { assertWholeRequestItem(items, CALENDAR_REQUEST_ITEM); if (!this.readable(op)) throw new Error("The calendar operation is not consistent."); },
-        read: (version, payload, request) => version === 2 && (this.readable(payload, request) || !this.deps.hosted && isFinishedWrite(payload) && payload.tool === "gcal_create_event") ? payload : null,
-        // Hosted: the store keeps each request, as before.
-        ...(deps.hosted ? {} : { clear: clearNewEvent }) },
+        read: (version, payload, request) => version === 2 && (this.readable(payload, request) || isFinishedWrite(payload) && payload.tool === "gcal_create_event") ? payload : null,
+        clear: clearNewEvent },
       // check_request has an `items` key. This connector returns its data in its own fields, so the key is empty.
       resume: async (ctx, requestId, answer) => ({ ...(await this.resume(ctx, requestId, answer)), items: [] }),
       owner: {

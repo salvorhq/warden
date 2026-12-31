@@ -23,6 +23,7 @@ import { messageResumeFields, registerMessageTools } from "./messages.js";
 import { granolaResumeFields, registerGranolaTools } from "./granola.js";
 import { notionResumeFields, registerNotionTools } from "./notion.js";
 import { registerSuperlistTools, superlistResumeFields } from "./superlist.js";
+import { registerHostedSuperlistTools, hostedSuperlistResumeFields } from "./superlist-hosted.js";
 import { registerFormProbe } from "./form-probe.js";
 import { buildInstructions } from "./instructions.js";
 import { registerFormExperiments, type ProbeTransportInfo } from "./form-experiments.js";
@@ -44,8 +45,8 @@ const output = {
   message: z.string().nullable(),
 };
 
-const resumeOutput = { ...output, ...messageResumeFields, ...granolaResumeFields, ...notionResumeFields, ...calendarResumeFields, ...driveResumeFields, ...superlistResumeFields };
-/** Self-hosted only: hosted Warden cannot change an event, cannot trash, restore, copy or share a file, and has no Gmail writes, so its answer stays as it was. */
+const resumeOutput = { ...output, ...messageResumeFields, ...granolaResumeFields, ...notionResumeFields, ...calendarResumeFields, ...driveResumeFields };
+/** Only for a context with the tools that change an event, a file or an email. Without them the answer stays as it was. */
 const editResumeFields = { event_uri: z.string().nullable().optional(), changed: z.boolean().optional() };
 const driveEditResumeFields = { file_uri: z.string().nullable().optional(), new_file_uri: z.string().nullable().optional(), changed: z.boolean().optional() };
 
@@ -82,7 +83,7 @@ function buildTracked(app: App, config: Config, agent: AgentRow, session: McpSes
     // the instructions name the sources that are on when the session starts.
     instructions: buildInstructions(app.enabledSources(), {
       googleListed, calendarWrite: googleListed || app.toolSet.available(CALENDAR_WRITE_TOOLS), calendarEdit: app.calendarEdit !== null, driveEdit: app.driveEdit !== null,
-      gmailWrite: googleListed ? app.gmail !== null : app.toolSet.available(GMAIL_WRITE_TOOLS),
+      gmailWrite: googleListed ? app.gmail !== null : app.toolSet.available(GMAIL_WRITE_TOOLS), superlistWrite: app.superlist !== undefined,
     }),
     // Self-hosted: the first registerTool declares the same tools.listChanged. The SDK sets its handler of tools/call then, and sendToolChange can come before it.
     capabilities: selfHosted ? {} : { tools: { listChanged: true } },
@@ -93,8 +94,10 @@ function buildTracked(app: App, config: Config, agent: AgentRow, session: McpSes
   // The key names the parts, so contexts with other parts in this process never share one schema.
   const [edits, driveEdits, gmail] = [app.calendarEdit !== null, app.driveEdit !== null, app.gmail !== null];
   const { beeper } = app;
-  const resumed = () => shared(`resumeOutput${edits ? "+calendarEdit" : ""}${driveEdits ? "+driveEdit" : ""}${gmail ? "+gmail" : ""}${beeper ? "+beeper" : ""}`,
-    () => ({ ...resumeOutput, ...(edits ? editResumeFields : {}), ...(driveEdits ? driveEditResumeFields : {}), ...(gmail ? gmailResumeFields : {}), ...(beeper ? beeper.resumeFields : {}) }));
+  // Hosted Superlist has no new task in its answer. A hosted context without Superlist has no Superlist field.
+  const lists = app.superlist ? "+superlist" : app.hostedSuperlist ? "+hostedSuperlist" : "";
+  const resumed = () => shared(`resumeOutput${lists}${edits ? "+calendarEdit" : ""}${driveEdits ? "+driveEdit" : ""}${gmail ? "+gmail" : ""}${beeper ? "+beeper" : ""}`,
+    () => ({ ...resumeOutput, ...(app.superlist ? superlistResumeFields : app.hostedSuperlist ? hostedSuperlistResumeFields : {}), ...(edits ? editResumeFields : {}), ...(driveEdits ? driveEditResumeFields : {}), ...(gmail ? gmailResumeFields : {}), ...(beeper ? beeper.resumeFields : {}) }));
   const reply = (r: CheckResponse) => toolReply(r, app.emailAccounts);
   // Self-hosted: every part is on. The hosted profile only removes parts.
   const can = capabilitiesOf(app.profile);
@@ -319,9 +322,10 @@ function buildTracked(app: App, config: Config, agent: AgentRow, session: McpSes
     [CALENDAR_WRITE_TOOLS]: [...calendarTools.write, ...(app.calendarEdit?.registerTools(server, context) ?? [])],
   };
   // It follows its connection, for each profile. It is registered here, because the tool list keeps the order of the registration.
-  const superlistTools = registerSuperlistTools(server, app, context);
+  // Without superlistFetch, a hosted context has no Superlist tool at all.
+  const superlistTools = app.hostedSuperlist ? registerHostedSuperlistTools(server, app.hostedSuperlist, context) : app.superlist ? registerSuperlistTools(server, app.superlist, context) : null;
   if (app.gmail) googleTools[GMAIL_WRITE_TOOLS] = registerGmailTools(server, app.gmail, context);
-  const sourceTools: Record<string, RegisteredTool[]> = { granola: granolaTools, superlist: superlistTools, ...(googleListed ? {} : googleTools) };
+  const sourceTools: Record<string, RegisteredTool[]> = { granola: granolaTools, ...(superlistTools ? { superlist: superlistTools } : {}), ...(googleListed ? {} : googleTools) };
   for (const [tool, registered] of Object.entries(registerNotionTools(server, app, context))) sourceTools[`notion:${tool}`] = [registered];
   if (app.beeper) sourceTools.beeper = app.beeper.registerTools(server, context);
   const applyToolSet = (snapshot: Readonly<Record<string, boolean>>): string[] => {

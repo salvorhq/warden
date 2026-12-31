@@ -42,6 +42,8 @@ export interface PendingPayload {
   connector: string | null;
   version: number | null;
   payload: unknown;
+  /** true: the row holds content that must not stay (PayloadCodec.finished). The row says it, so it needs no registered connector. */
+  temporary?: true;
   /** Minutes from the approval to the expiry. Absent: an approval keeps the expiry of the request. */
   approvedMinutes?: number;
 }
@@ -56,12 +58,14 @@ const ENVELOPE = "warden_payload";
 const DONE = "done";
 const HELD = `{"${ENVELOPE}":1,"${DONE}":`;
 const HOLDS_CONTENT = `${HELD}%`;
+const holdsContent = (json: string | null): boolean => json?.startsWith(HELD) ?? false;
 
 function readPayload(json: string | null): PendingPayload | null {
   if (!json) return null;
   const value = JSON.parse(json) as Record<string, unknown> | null;
   if (value && typeof value === "object" && value[ENVELOPE] === 1 && typeof value.connector === "string") {
     return { connector: value.connector, version: typeof value.version === "number" ? value.version : null, payload: value.payload ?? null,
+      ...(holdsContent(json) ? { temporary: true as const } : {}),
       ...(typeof value.approved_minutes === "number" ? { approvedMinutes: value.approved_minutes } : {}) };
   }
   return { connector: null, version: null, payload: value };
@@ -341,7 +345,7 @@ export class PendingStore {
         .all(req.id, ...OPEN_STATES) as Array<{ resource: string }>;
       if (!open.length) return false;
       statement(this.db, "UPDATE pending_items SET state = 'expired' WHERE request_id = ? AND state IN ('pending','approved_once','approved_always')").run(req.id);
-      const cleared = req.operation?.startsWith(HELD) || this.clearRuleOf(readPayload(req.operation))?.rule.agentText === "clear";
+      const cleared = holdsContent(req.operation) || this.clearRuleOf(readPayload(req.operation))?.rule.agentText === "clear";
       this.clean(req.id);
       this.audit?.append({
         ts: this.now().toISOString(), agent: req.agent, tool: "request_expired", question: null, purpose: cleared ? null : req.purpose, task_id: cleared ? null : req.task_id,

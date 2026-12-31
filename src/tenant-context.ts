@@ -30,7 +30,7 @@ import { GMAIL_ALLOWLIST, GmailMcpAdapter } from "./messages/email/gmail-mcp.js"
 import { EmailPolicy } from "./messages/email/policy.js";
 import { EmailSource } from "./messages/email/source.js";
 import { MessageRouter } from "./messages/router.js";
-import { UpstreamMcp } from "./upstream/mcp.js";
+import { UpstreamMcp, type UpstreamOptions } from "./upstream/mcp.js";
 import { TrustGate, trustOf, type TrustedUpstream, type TrustState } from "./upstream/trust.js";
 import { MessageFlow } from "./messages/flow.js";
 import { LabelStore } from "./messages/labels.js";
@@ -49,6 +49,9 @@ import { NotionPolicy } from "./notion/policy.js";
 import { NotionMcpSource, type NotionSource } from "./notion/source.js";
 import { notionIdOf, type NotionTool } from "./notion/types.js";
 import { SuperlistFlow } from "./superlist/flow.js";
+import { SuperlistFlow as HostedSuperlistFlow } from "./superlist/hosted/flow.js";
+import { SUPERLIST_ALLOWLIST as HOSTED_SUPERLIST_ALLOWLIST } from "./superlist/hosted/mapping.js";
+import { SuperlistSource as HostedSuperlistSource } from "./superlist/hosted/source.js";
 import { SUPERLIST_ALLOWLIST } from "./superlist/mapping.js";
 import { SuperlistPolicy } from "./superlist/policy.js";
 import { SuperlistSource } from "./superlist/source.js";
@@ -140,8 +143,10 @@ export interface TenantContext<D extends SqlDatabase = SqlDatabase, G extends Go
   notionTools: () => ReadonlySet<NotionTool>;
   /** local facts for the Connections page. No Notion call. */
   notionStatus: () => NotionStatus;
-  /** Self-hosted only. The hosted profile keeps the flow, but Superlist is never connected there. */
-  superlist: SuperlistFlow;
+  /** Self-hosted Superlist: it reads, and it can add a task. Absent in a hosted context. */
+  superlist?: SuperlistFlow;
+  /** Hosted Superlist: it only reads (superlist/hosted/). Absent: self-hosted, or a hosted context without options.superlistFetch. */
+  hostedSuperlist?: HostedSuperlistFlow;
   superlistPolicy: SuperlistPolicy;
   /** local facts for the Connections page. No Superlist call. */
   superlistStatus: () => SuperlistStatus;
@@ -157,13 +162,13 @@ export interface TenantContext<D extends SqlDatabase = SqlDatabase, G extends Go
   googleTokens: G;
   calendarPolicy: CalendarPolicy;
   calendar: CalendarFlow;
-  /** The tools that change an existing event. null without ports.calendarEdit, and always in the hosted profile. */
+  /** The tools that change an existing event. null without ports.calendarEdit. */
   calendarEdit: CalendarEdit | null;
   drivePolicy: DrivePolicy;
   drive: DriveFlow;
-  /** The tools that trash, restore, copy and share a file. null without ports.driveEdit, and always in the hosted profile. */
+  /** The tools that trash, restore, copy and share a file. null without ports.driveEdit. */
   driveEdit: DriveEdit | null;
-  /** The Gmail write tools. null without ports.gmailWriteFetch, and always in the hosted profile, which only reads Gmail. */
+  /** The Gmail write tools. null without ports.gmailWriteFetch. */
   gmail: GmailFlow | null;
   /** Beeper. Only self-hosted Warden has it. */
   beeper?: BeeperPart;
@@ -226,9 +231,15 @@ export interface AppOptions {
   /** Tests replace the Notion MCP source. */
   notionSource?: NotionSource;
   notionFetch?: typeof fetch;
-  superlistFetch?: typeof fetch;
   /** buildApp: tests point the Superlist credentials at a temporary folder. */
   superlistHome?: string;
+  /**
+   * Hosted: turns Superlist on, read only, and is the one transport for its requests. Absent: this context has no Superlist
+   * tools and sends no Superlist request. Self-hosted: tests replace the fetch. Superlist is on without it.
+   */
+  superlistFetch?: typeof fetch;
+  /** Hosted only: a tool check found a changed Superlist tool and blocked the call. The caller can record it for the owner. No content. */
+  onSuperlistToolChange?: () => void;
   /**
    * buildApp: tests point the Notion credentials at a temporary folder. Then the files decide which tools show.
    * createTenantContext reads no folder: it reads only whether this option is set.
@@ -317,18 +328,18 @@ export interface TenantPorts<D extends SqlDatabase = SqlDatabase, G extends Goog
    */
   attachments?: AttachmentHandleStore;
   /**
-   * The code of gcal_update_event, gcal_delete_event and gcal_respond_event. Only buildApp of self-hosted Warden gives
-   * it. Absent, or with the hosted profile: this context has none of these tools and no connector for them.
+   * The code of gcal_update_event, gcal_delete_event and gcal_respond_event. The root gives
+   * it: always in self-hosted Warden, and in the hosted service only while the owner has writes on. Absent: this context has none of these tools and no connector for them.
    */
   calendarEdit?: CalendarEditPort;
   /**
-   * The code of gdrive_trash_file, gdrive_restore_file, gdrive_copy_file and gdrive_share_file. Only buildApp of self-hosted
-   * Warden gives it. Absent, or with the hosted profile: this context has none of these tools and no connector for them.
+   * The code of gdrive_trash_file, gdrive_restore_file, gdrive_copy_file and gdrive_share_file. The root gives it,
+   * as calendarEdit. Absent: this context has none of these tools and no connector for them.
    */
   driveEdit?: DriveEditPort;
   /**
-   * The transport of the Gmail write tools. Only buildApp of self-hosted Warden gives it. Absent, or with the hosted
-   * profile: this context has no Gmail write tool, no Gmail write connector and no Gmail write rule.
+   * The transport of the Gmail write tools. The root gives it, as calendarEdit. Absent:
+   * this context has no Gmail write tool, no Gmail write connector and no Gmail write rule.
    */
   gmailWriteFetch?: typeof fetch;
   /** The connection counter for approval requests (LifecycleDeps.connectionMark). Hosted: absent, because the host owns the connections. */
@@ -474,19 +485,32 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   const notionWorkspace = () => { try { return notionVault.load()?.workspace?.name ?? null; } catch { return null; } };
   const notion = new NotionFlow({ source: notionSource, policy: notionPolicy, config, now, lifecycle, workspace: notionWorkspace });
   const notionStatus = (): NotionStatus => readNotionStatus(() => notionVault.load(), () => notionSource.tools().size, !!options.notionSource, notionMcp?.blocked);
-  // Self-hosted only for now. A hosted context never connects Superlist, whatever its caller passes.
-  const superlistVault = (profile.hosted ? undefined : connectors.superlist) ?? notConnectedCredentials().superlist;
+  // Hosted Superlist needs its own transport: no fallback to the global fetch (fail closed). Without it, this context connects no Superlist.
+  const hostedSuperlistFetch = profile.hosted ? options.superlistFetch : undefined;
+  const superlistVault = (profile.hosted && !hostedSuperlistFetch ? undefined : connectors.superlist) ?? notConnectedCredentials().superlist;
   const superlistPolicy = new SuperlistPolicy(rules);
-  const superlistSource = new SuperlistSource({
-    url: config.superlist.mcp_url,
-    // One client for each operation. Every request asks for the token of the connection that the operation belongs to.
-    upstream: (o) => new UpstreamMcp({ url: config.superlist.mcp_url, allowlist: SUPERLIST_ALLOWLIST, fetchImpl: options.superlistFetch, ...o }),
+  // One client for each operation. Every request asks for the token of the connection that the operation belongs to.
+  const superlistUpstream = (allowlist: readonly string[], fetchImpl: typeof fetch | undefined) => (o: Pick<UpstreamOptions, "bearer" | "refresh">) =>
+    new UpstreamMcp({ url: config.superlist.mcp_url, allowlist, fetchImpl, ...o });
+  const superlistParts = { policy: superlistPolicy, config, now, lifecycle, available: () => toolSet.available("superlist") };
+  const superlistSource = profile.hosted ? undefined : new SuperlistSource({
+    url: config.superlist.mcp_url, upstream: superlistUpstream(SUPERLIST_ALLOWLIST, options.superlistFetch),
     vault: superlistVault, now: ms, trusted: () => trust.trusted("superlist"), publisher: trust.publisher("superlist"), audit,
   });
-  const superlist = new SuperlistFlow({ source: superlistSource, policy: superlistPolicy, config, now, lifecycle, available: () => toolSet.available("superlist") });
+  const superlist = superlistSource && new SuperlistFlow({ ...superlistParts, source: superlistSource });
+  // Hosted: five reads and no write. A changed tool always blocks, and the caller records it for the owner.
+  const hostedSuperlist = hostedSuperlistFetch && new HostedSuperlistFlow({ ...superlistParts, source: new HostedSuperlistSource({
+    url: config.superlist.mcp_url, upstream: superlistUpstream(HOSTED_SUPERLIST_ALLOWLIST, hostedSuperlistFetch),
+    vault: superlistVault, onToolChange: options.onSuperlistToolChange,
+  }) });
   const superlistStatus = (): SuperlistStatus => {
     const { state } = readGranolaStatus(() => superlistVault.load());
-    return { state: state === "ok" && superlistSource.blocked ? "blocked" : state };
+    return { state: state === "ok" && superlistSource?.blocked ? "blocked" : state };
+  };
+  const superlistLists = async () => {
+    const flow = superlist ?? hostedSuperlist;
+    if (!flow) throw new Error("Superlist is not available.");
+    return flow.ownerLists();
   };
   // The WhatsApp reader runs on the owner's Mac. The hosted profile has none, except through the bridge of a paired Mac.
   // buildApp passes the file checks (reader socket, reader program). Here the default reads only the source in use.
@@ -498,8 +522,8 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   const drive = new DriveFlow({ accounts: emailAccounts, tokens, policy: drivePolicy, config, now, lifecycle, hosted: profile.hosted,
     apiFor: options.driveApiFor ?? ((a) => new GoogleDriveApi({ base: config.email.google.drive_api, upload: config.email.google.drive_upload, account: a.id,
       fetchImpl: googleFetch, bearer: googleBearer(a.id), refresh: () => tokens.invalidate(a.id) })) });
-  // Self-hosted only. A hosted context registers no Gmail connector, so it has no Gmail write path at all.
-  const gmailWriteFetch = profile.hosted ? undefined : ports.gmailWriteFetch;
+  // Without the port, this context registers no Gmail connector, so it has no Gmail write path at all.
+  const { gmailWriteFetch } = ports;
   const gmail = !gmailWriteFetch ? null : new GmailFlow({ accounts: emailAccounts, tokens, now, lifecycle, ownerAliases: () => config.email.owner_aliases,
     savedDraftHash: (accountId, draftId) => savedDraftHash(db, accountId, draftId), ownDraftHash: (agent, accountId, draftId) => ownDraftHash(db, agent, accountId, draftId),
     originsOf: (draftId) => draftOrigins(db, draftId), isForward: (accountId, draftId) => isForward(db, accountId, draftId),
@@ -564,9 +588,9 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   const calendar = new CalendarFlow({ accounts: emailAccounts, tokens, policy: calendarPolicy, config, now, lifecycle, hosted: profile.hosted,
     apiFor: options.calendarApiFor ?? ((a) => new GoogleCalendarApi({ base: config.email.google.calendar_api, account: a.id,
       fetchImpl: googleFetch, bearer: googleBearer(a.id), refresh: () => tokens.invalidate(a.id) })) });
-  // Self-hosted only. A hosted context registers no connector for these tools, so it has no path to change an event.
-  const calendarEdit = profile.hosted ? null : ports.calendarEdit?.({ accounts: emailAccounts, tokens, rules, labels, config, lifecycle, calendar }) ?? null;
-  const driveEdit = profile.hosted ? null : ports.driveEdit?.({ accounts: emailAccounts, tokens, rules, labels, config, lifecycle, drive, drivePolicy }) ?? null;
+  // Without the port, this context registers no connector for these tools, so it has no path to change an event.
+  const calendarEdit = ports.calendarEdit?.({ accounts: emailAccounts, tokens, rules, labels, config, lifecycle, calendar }) ?? null;
+  const driveEdit = ports.driveEdit?.({ accounts: emailAccounts, tokens, rules, labels, config, lifecycle, drive, drivePolicy }) ?? null;
   // Calendar and Drive requests resume through the lifecycle. Their status words (such as clarify) and fields pass through unchanged.
   const vaultFlow = new VaultFlow({ source: vault, policy, config, now, lifecycle });
   const warden = new Warden({ vault: vaultFlow, lifecycle });
@@ -577,7 +601,7 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
     messages, whatsappMessages, emailMessages, emailAccounts, emailSource, emailPolicy, emailCheckDependencies, emailEnsureReady, attachments,
     granola, granolaPolicy, granolaVault, granolaFolders: () => granolaSource.folders(), granolaEnabled: () => toolSet.available("granola"), granolaStatus, whatsappSetUp, toolSet, enabledSources,
     notion, notionPolicy, notionVault, notionStatus,
-    superlist, superlistPolicy, superlistStatus, superlistLists: () => superlist.ownerLists(),
+    ...(superlist ? { superlist } : {}), ...(hostedSuperlist ? { hostedSuperlist } : {}), superlistPolicy, superlistStatus, superlistLists,
     notionTools: () => notionSource.tools(),
     notionTargets: () => notionTargets(rules, notionSource),
     googleTokens: tokens, calendarPolicy, calendar, calendarEdit, drivePolicy, drive, driveEdit, gmail, ...(beeper ? { beeper } : {}),
@@ -586,7 +610,7 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   };
 }
 
-/** what the Connections page shows about Superlist. */
+/** what the Connections page shows about Superlist. Local facts only. A hosted caller can report "blocked" after onSuperlistToolChange. */
 export interface SuperlistStatus {
   state: "ok" | "not_connected" | "unreadable" | "not_checked" | "blocked";
 }

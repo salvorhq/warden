@@ -1,6 +1,6 @@
 /**
- * The port of the tools that change an existing calendar event. Only types: the code is in src/runtime/calendar-edit.ts, and
- * only the self-hosted root (src/app.ts) gives it, so the hosted entry does not import that code.
+ * The port of the tools that change an existing calendar event. Only types: the code is in src/runtime/calendar-edit.ts.
+ * The self-hosted root (src/app.ts) always gives it. A hosted root gives it only while the owner has writes on.
  */
 import type { McpServer, RegisteredTool } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallContext } from "../application/context.js";

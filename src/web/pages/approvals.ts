@@ -11,7 +11,7 @@ import { EVENT_URI } from "../../calendar/uri.js";
 import { approvalList, listReadScope, previewQuestion } from "../../superlist/summary.js";
 import { CALENDAR_REQUEST_ITEM } from "../../messages/types.js";
 import { fullLine, oneLine } from "../../text.js";
-import { checkRuleInput, isWriteOperation, RuleInputError } from "../rule-changes.js";
+import { checkRuleInput, isWriteOperation, RuleInputError, SELF_HOSTED_WRITES, SOURCE_WRITES } from "../rule-changes.js";
 import { glyph, html, type Raw } from "../html-core.js";
 import { SERVICE_NAME, serviceOfRequest } from "../services.js";
 import { agentName, agentNames, fullTime, sentenceCase, when, type AgentNamer } from "../words.js";
@@ -29,6 +29,8 @@ const waits = (request: OwnerSummary) => request.items.filter((item) => item.sta
 
 const callArgs = (request: OwnerSummary) => (request.operation?.args ?? {}) as Record<string, unknown>;
 
+/** The link shows only in self-hosted Warden (answers), where a rule can also allow a new Superlist task. */
+const LINK_WRITES = { ...SOURCE_WRITES, superlist: SELF_HOSTED_WRITES.superlist! };
 /** Only link to targets the form can reproduce. A query placeholder never grants access to a service. */
 function allowRule(request: OwnerSummary, item: string): string | null {
   if (request[NO_EXACT_RULE]) return null;
@@ -40,7 +42,7 @@ function allowRule(request: OwnerSummary, item: string): string | null {
   const operation = request.operation.op;
   if (!operation || operation === "*" || EVENT_URI.test(resource) || resource === "gdrive:folder:root") return null;
   try {
-    checkRuleInput(resource, { agent: request.agent, operation, decision: "allow", note: "" });
+    checkRuleInput(resource, { agent: request.agent, operation, decision: "allow", note: "" }, LINK_WRITES);
   } catch (error) {
     if (error instanceof RuleInputError) return null;
     throw error;
@@ -58,7 +60,7 @@ const headline = (request: Pick<OwnerSummary, "question">): [first: string, rest
 /** Everything that the owner approves in a Gmail change: the account, all recipients, the subject and the full texts. Nothing is cut, and repeated spaces stay. */
 const gmailFacts = (card: GmailCard): Raw => facts([...card.rows.map((row): [string, unknown] => [row.label, html`<span class="email-header">${row.value}</span>`]),
   ...card.blocks.map((block): [string, unknown] => [block.label, html`<div class="email-text">${block.value}</div>`])]);
-/** The owner approves the exact text of a Superlist task, so its line breaks and its spaces stay. Other sources keep their own format. */
+/** The owner approves the exact words of a Superlist request, so its line breaks and its spaces stay. Other sources keep their own format. */
 const isSuperlist = (request: OwnerSummary): boolean => serviceOfRequest(request) === "superlist";
 /** Emphasize the list field without changing identical text in the task title or notes. */
 function listText(request: OwnerSummary, text?: string, resource = request.items[0]?.resource): Raw | string {
@@ -88,6 +90,16 @@ function pendingItems(request: OwnerSummary): Raw | "" {
   return pending.length ? html`${pending.slice(0, SHOWN_ITEMS).map((item) => html`<p class="lines">${fullLine(item.description || item.resource, ITEM_CHARS)}</p>`)}${more > 0 ? html`<p class="lines">And ${plural(more, "more item", "more items")}. Open Details to see all of them.</p>` : ""}` : "";
 }
 
+/**
+ * The large card does not show the whole change: it cuts a description or leaves out an item. An approval then needs the Details
+ * page, which cuts nothing. A read has no such limit: its card says what is missing, and it changes nothing.
+ */
+function cutChange(request: OwnerSummary): boolean {
+  if ((!isWriteOperation(request.operation?.op) && !request[EDIT_CARD]) || request[GMAIL_CARD]) return false;
+  const pending = request.items.filter((item) => item.state === "pending");
+  return pending.length > SHOWN_ITEMS || pending.some((item) => queueLine(item.description || item.resource, ITEM_CHARS).cut);
+}
+
 export type ApprovalSort = "newest" | "oldest";
 /** The pages that an answer can go back to. The server takes only these two values. */
 export type AnswerReturn = "/" | "/approvals";
@@ -109,10 +121,11 @@ const titleText = (request: OwnerSummary, title: string): Raw | string => reques
  * The real answer forms: one POST with the CSRF token of the session. "Always allow" is never an answer. It opens the
  * rule form with the agent, the target and the operation filled in. It shows only when a rule can cover the request.
  * `hosted`: the link does not show on the hosted approval pages.
+ * `cut`: the card does not show the whole change, so the link to the Details page takes the place of each approval.
  */
-function answers(request: OwnerSummary, csrf: string, sort: ApprovalSort, row?: { label: string; review: boolean }, returnTo: AnswerReturn = "/approvals", hosted = false): Raw {
+function answers(request: OwnerSummary, csrf: string, sort: ApprovalSort, row?: { label: string; review: boolean }, returnTo: AnswerReturn = "/approvals", hosted = false, cut = false): Raw {
   const pending = request.items.filter((item) => item.state === "pending");
-  const links = hosted || request.unreadable ? [] : pending.flatMap((item) => {
+  const links = hosted || request.unreadable || cut ? [] : pending.flatMap((item) => {
     const href = allowRule(request, item.resource);
     return href ? [html`<a href="${href}">Always allow${pending.length > 1 ? ` ${row ? oneLine(item.description || item.resource, 80) : item.description || item.resource}` : ""}</a>`] : [];
   });
@@ -124,7 +137,7 @@ function answers(request: OwnerSummary, csrf: string, sort: ApprovalSort, row?: 
 <div class="choices" id="options-${request.id}" hidden>${links}</div>`;
   return html`<form method="post" action="/approvals/${request.id}" class="actions answers">
 ${csrfField(csrf)}${sortField(sort)}${returnField(returnTo)}
-${row?.review ? detailsLink(request, sort) : request.unreadable ? "" : once}${options}${row ? "" : deny}</form>`;
+${row?.review || cut ? detailsLink(request, sort) : request.unreadable ? "" : once}${options}${row ? "" : deny}</form>`;
 }
 
 // Finished edits no longer have an event card. Reads and new events use the same resource.
@@ -153,6 +166,8 @@ export function heroCard(request: OwnerSummary, csrf: string, now: number, optio
     actions: html`${answers(request, csrf, sort, undefined, options.returnTo, options.hosted)}${detailsLink(request, sort)}${total}` });
   if (calendar && items) return calendar.body(options.nameOf ?? agentName, now, select,
     html`${answers(request, csrf, sort, undefined, options.returnTo, options.hosted)}${detailsLink(request, sort)}`);
+  // The calendar card above shows every value whole, so only this card can cut one.
+  const cut = !request.unreadable && cutChange(request);
   return html`<section class="panel feature" data-request aria-label="Pending approval">
 ${waves}
 <div class="hero-top">${select}${flow(request.agent, serviceOfRequest(request), options.nameOf)}<span class="hero-time">${when(request.created_at, now)}</span></div>
@@ -161,7 +176,8 @@ ${moreLines(request)}${request[GMAIL_CARD] ? "" : pendingItems(request)}
 ${request.purpose ? html`<p class="purpose">${request.purpose}</p>` : ""}
 ${items > 1 ? html`<p class="purpose">This approval covers ${items} items.</p>` : ""}
 ${request.unreadable ? html`<p class="purpose">This Warden cannot read the request. You can only deny it.</p>` : ""}
-<div class="hero-foot">${answers(request, csrf, sort, undefined, options.returnTo, options.hosted)}${detailsLink(request, sort)}
+${cut ? html`<p class="purpose">This card does not show the whole change. Open Details to read all of it and approve it there.</p>` : ""}
+<div class="hero-foot">${answers(request, csrf, sort, undefined, options.returnTo, options.hosted, cut)}${cut ? "" : detailsLink(request, sort)}
 ${total}</div>
 </section>`;
 }

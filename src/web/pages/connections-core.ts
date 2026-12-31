@@ -26,7 +26,7 @@ export interface ConnectionsView {
   notion: NotionStatus;
   /** local facts only. The page never calls Granola. Absent means not connected. */
   granola?: GranolaStatus;
-  /** local facts only. The page never calls Superlist. Absent, or a hosted page: there is no row. */
+  /** local facts only. The page never calls Superlist. Absent: this host does not offer Superlist, and there is no row. */
   superlist?: SuperlistStatus;
   /** one entry for each Google account. Local facts only: the stored token scopes. */
   calendar: CalendarAccess[];
@@ -396,7 +396,14 @@ const SUPERLIST_PROBLEM: Record<Exclude<SuperlistStatus["state"], "ok" | "not_co
   blocked: "Warden paused Superlist because one of its tools changed.",
 };
 
-function superlistService(s: SuperlistStatus): ServiceRow {
+/** `hosted`: Warden only reads Superlist there, and the page has no server command. A new sign-in checks and pins the tools again. */
+function superlistService(s: SuperlistStatus, hosted: boolean): ServiceRow {
+  if (hosted) {
+    const base = { id: "superlist" as const, iconFile: CONNECTOR_ICON.superlist, about: "Read lists and tasks. Read only.", access: "Read lists and tasks", account: null };
+    if (s.state === "not_connected") return { ...base, state: "new", count: null, problems: [] };
+    if (s.state === "ok") return { ...base, state: "ok", count: "1 account", problems: [], details: facts([["Tools", "Checked and pinned"]]) };
+    return { ...base, state: "error", count: null, problems: [{ name: "Superlist", text: SUPERLIST_PROBLEM[s.state], action: "Reconnect", reauth: true, fix: html`` }] };
+  }
   const base = { id: "superlist" as const, iconFile: CONNECTOR_ICON.superlist, about: "Read lists and tasks. Each new task asks you, unless a custom rule allows it.", connect: upstreamConnect("superlist"),
     disconnect: html`<p>Run this on the server:</p><p>${command("warden superlist disconnect")}</p>
 <p class="hint">This deletes the sign-in that Warden stored, and every rule that allows Superlist. Your Deny and Ask rules stay.</p>`,
@@ -458,7 +465,7 @@ function beeperService(b: BeeperStatus, now: number): ServiceRow {
 /** Rules needs only the local account and credential state of these services. */
 export function cloudConnectors(view: Omit<ConnectionsView, "agents" | "whatsapp">, now: number, hosted = false): ServiceRow[] {
   return [...googleServices(googleAccounts(view), now, view.gmail !== undefined, hosted), notionService(view.notion, now), granolaService(view.granola ?? { state: "not_connected" }),
-    ...(view.superlist && !hosted ? [superlistService(view.superlist)] : []), ...(view.beeper ? [beeperService(view.beeper, now)] : [])];
+    ...(view.superlist ? [superlistService(view.superlist, hosted)] : []), ...(view.beeper ? [beeperService(view.beeper, now)] : [])];
 }
 
 /** the connectors of this host, in a fixed order. Beeper only when this Warden has it. */
@@ -514,7 +521,7 @@ export function connectInfo(id: ConnectorId, hosted: boolean) {
   if (hosted && id === "whatsapp") return info(`connect-info-${id}`, CONNECTOR_NAME[id], html`${BRIDGE_ABOUT}`);
   const readOnly = ["granola", "whatsapp"].includes(id) || (id === "gmail" && hosted);
   if (id === "beeper") return info(`connect-info-${id}`, CONNECTOR_NAME[id], html`Chats on this Mac. Agents see only the accounts that you choose. Every send asks you.`);
-  const scope = id === "superlist" ? "Superlist gives access to your full account. Warden only reads lists and tasks, and adds a task when you or a custom rule allow it." : readOnly ? "Warden requests read-only access." : hosted
+  const scope = id === "superlist" ? `Superlist gives access to your full account. Warden only reads lists and tasks${hosted ? "." : ", and adds a task when you or a custom rule allow it."}` : readOnly ? "Warden requests read-only access." : hosted
     ? "Check the permissions before you connect. Choose read-only access if you do not want changes."
     : "Check the read and write permissions before you connect.";
   return info(`connect-info-${id}`, CONNECTOR_NAME[id], html`${resource[id]}. ${scope}`);

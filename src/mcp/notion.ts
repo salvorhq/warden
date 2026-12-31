@@ -70,7 +70,7 @@ export function registerNotionTools(server: McpServer, app: App, context: Contex
   add("notion_create_pages", `Add new pages (up to 10) under one page or database. Without a parent, the pages go to the top level. Content is Notion-flavored Markdown. ${WRITE} ${PENDING}`,
     () => ({ parent: parent.optional(), pages: z.array(z.object({ title: z.string().trim().min(1).max(2000), properties: properties.optional(), content: z.string().max(2_000_000).optional() })).min(1).max(10) }),
     (a) => ({ tool: "notion_create_pages", parent: toParent(a.parent), pages: a.pages.map((p) => ({ title: p.title, properties: p.properties ?? null, content: p.content ?? null })) }));
-  add("notion_update_page", `Change one Notion page: its properties, or its text (replace all, replace a part, or add after a part). ${WRITE} ${PENDING}`,
+  add("notion_update_page", `Change one Notion page: its properties, or its text (replace all, replace a part, or add after a part). A replacement of text always asks the owner. ${WRITE} ${PENDING}`,
     () => ({
       id, command: z.enum(["update_properties", "replace_content", "replace_content_range", "insert_content_after"]),
       properties: properties.optional(), new_str: z.string().max(2_000_000).optional().describe("The new text, for the text commands."),
@@ -86,7 +86,7 @@ export function registerNotionTools(server: McpServer, app: App, context: Contex
   add("notion_create_database", `Add a new database under one page. Without a parent, it goes to the top level. ${WRITE} ${PENDING}`,
     () => ({ parent: z.object({ type: z.literal("page"), id }).optional(), title: z.string().trim().min(1).max(2000), properties }),
     (a) => ({ tool: "notion_create_database", parent: toParent(a.parent), title: a.title, properties: a.properties }));
-  add("notion_update_database", `Change the name or the properties (columns) of one Notion database. ${WRITE} ${PENDING}`,
+  add("notion_update_database", `Change the name or the properties (columns) of one Notion database. A change of the columns always asks the owner, except a new name for one. ${WRITE} ${PENDING}`,
     () => ({ id, title: z.string().trim().min(1).max(2000).optional(), properties: properties.optional() }),
     (a) => ({ tool: "notion_update_database", id: a.id, title: a.title ?? null, properties: a.properties ?? null }));
   add("notion_delete_page", `Delete one Notion page (Notion moves it to the trash). ${WRITE} ${PENDING}`,

@@ -213,6 +213,12 @@ describe("writes", () => {
       [{ tool: "notion_create_comment", id: ROADMAP, text: "Looks good" }, "Add a comment of 10 characters of text to the page “Roadmap”, in the page “Team wiki”"],
       [{ tool: "notion_create_database", parent: { kind: "page", id: WIKI }, title: "Bugs", properties: { Severity: {} } }, "Add a new database “Bugs” in the page “Team wiki” (at the top level), with 1 property: “Severity”"],
       [{ tool: "notion_update_database", id: TASKS, title: "Todo", properties: null }, "Change the name to “Todo” of the database “Tasks”, in the page “Team wiki”"],
+      [{ tool: "notion_update_database", id: TASKS, title: null, properties: { Status: null } }, "Delete 1 property and its values: “Status”, in the database “Tasks”, in the page “Team wiki”"],
+      [{ tool: "notion_update_database", id: TASKS, title: "Todo", properties: { State: { name: "Stage" }, Old: null, Size: { type: "number", number: {} }, Kind: { select: { options: [] } } } },
+        "Delete 1 property and its values: “Old”; set the type or the options of 2 properties, which can remove values: “Size”, “Kind”; rename 1 property: “State” to “Stage”; change the name to “Todo”, in the database “Tasks”, in the page “Team wiki”"],
+      // Each deleted column is in the text, also after the fifth one, and also one with the name "title".
+      [{ tool: "notion_update_database", id: TASKS, title: null, properties: { title: null, B: null, C: null, D: null, E: null, F: null } },
+        "Delete 6 properties and their values: “title”, “B”, “C”, “D”, “E”, “F”, in the database “Tasks”, in the page “Team wiki”"],
       [{ tool: "notion_delete_page", id: DIARY }, "Delete the page “Private diary”, at the top level"],
     ];
     for (const [call, words] of calls) {
@@ -225,6 +231,30 @@ describe("writes", () => {
     }
     expect(approver.prompts).toHaveLength(calls.length);
     expect(source.writes).toHaveLength(calls.length);
+  });
+
+  it("a change of the columns shows each complete name, and two names never look the same (Codex review 3, M4)", async () => {
+    const { ctxFor, run } = setup();
+    const approver = new FakeApprover("elicitation", allow);
+    const ctx = ctxFor("bot", "client", approver);
+    const words = async (properties: Record<string, unknown>) => {
+      await run(ctx, { tool: "notion_update_database", id: TASKS, title: null, properties });
+      return approver.prompts.at(-1)!.items[0]!.description;
+    };
+    const place = "in the database “Tasks”, in the page “Team wiki”";
+    const [one, two] = [`${"x".repeat(199)}1`, `${"x".repeat(199)}2`];
+    expect(await words({ [one]: null, [two]: { type: "number", number: {} } })).toBe(
+      `Delete 1 property and its values: “${one}”; set the type or the options of 1 property, which can remove values: “${two}”, ${place}`);
+    // A new name together with another type.
+    expect(await words({ State: { name: one, type: "number", number: {} } })).toBe(
+      `Set the type or the options of 1 property, which can remove values: “State” with the new name “${one}”, ${place}`);
+    expect(await words({ State: { name: two } })).toBe(`Rename 1 property: “State” to “${two}”, ${place}`);
+    // Names that are the same text on one line get a code of the exact name.
+    const same = /^Delete 2 properties and their values: “Status” \(name code ([0-9a-f]{20})\), “Status” \(name code ([0-9a-f]{20})\), in/.exec(await words({ Status: null, "Status\u200b": null }))!;
+    expect(same[1]).not.toBe(same[2]);
+    // A new name has no limit in the input. A very long one is cut, with its length and its code.
+    const long = async (end: string) => /to “y{999}…” \(5001 characters, name code ([0-9a-f]{20})\), in/.exec(await words({ State: { name: "y".repeat(5000) + end } }))![1];
+    expect(await long("1")).not.toBe(await long("2"));
   });
 
   it("a broad allow never covers a write", async () => {
@@ -245,11 +275,13 @@ describe("writes", () => {
     app.rules.setOwnerRule("bot", page(ROADMAP), "allow", "update");
     const approver = new FakeApprover("elicitation", deny);
     const ctx = ctxFor("bot", "client", approver);
-    expect((await run(ctx, update(ROADMAP))).write?.done).toBe(true);
+    // An addition. A replacement of the text always asks (notion-destructive.test.ts).
+    const add = (id: string): NotionCall => ({ ...update(id), command: "insert_content_after" } as NotionCall);
+    expect((await run(ctx, add(ROADMAP))).write?.done).toBe(true);
     expect(approver.prompts).toHaveLength(0);
     expect(source.writes).toHaveLength(1);
     // Not for a page below it, and not for another operation.
-    await run(ctx, update(Q4));
+    await run(ctx, add(Q4));
     await run(ctx, { tool: "notion_delete_page", id: ROADMAP });
     expect(approver.prompts).toHaveLength(2);
     expect(source.writes).toHaveLength(1);

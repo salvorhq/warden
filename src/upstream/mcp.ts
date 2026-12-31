@@ -9,6 +9,13 @@ import { canonicalJson } from "../audit.js";
 export class UpstreamError extends Error {
   constructor(message: string, readonly status?: number, options?: ErrorOptions, readonly retryAfterMs = 1000) { super(message, options); this.name = "UpstreamError"; }
 }
+/**
+ * A `fetchImpl` throws this in place of a request that it does not send, such as one that the owner turned off meanwhile. It
+ * proves that the server got nothing, so a write gives its approval back. The global fetch never throws it.
+ */
+export class NotSentError extends UpstreamError {
+  constructor(message: string) { super(message); this.name = "NotSentError"; }
+}
 export interface UpstreamResourceInfo { resourceType: string; resourceName: string }
 /** A typed error from this tool call, never an HTTP or MCP session status. */
 export class UpstreamToolNotFoundError extends UpstreamError {

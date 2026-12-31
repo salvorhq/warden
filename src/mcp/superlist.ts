@@ -2,9 +2,8 @@ import type { McpServer, RegisteredTool } from "@modelcontextprotocol/sdk/server
 import { z } from "zod";
 import type { CallContext } from "../core.js";
 import { MAX_NOTES, MAX_QUERY, MAX_TITLE } from "../superlist/summary.js";
-import type { SuperlistRequest } from "../superlist/flow.js";
+import type { SuperlistFlow, SuperlistRequest } from "../superlist/flow.js";
 import type { SuperlistTool } from "../superlist/types.js";
-import type { AnyTenantContext as App } from "../tenant-context.js";
 import { pendingObject } from "./pending.js";
 import { toolReply as reply } from "./reply.js";
 import { shared, sharedStrict } from "./tools.js";
@@ -51,14 +50,14 @@ const listId = uuid.describe("A list uuid from superlist_list_lists.");
 type Context = (extra: { signal: AbortSignal; requestId: string | number }) => CallContext | Promise<CallContext>;
 
 /** Every session registers the Superlist tools. The tool set enables them while Superlist is connected and its tools are pinned. */
-export function registerSuperlistTools(server: McpServer, app: App, context: Context): RegisteredTool[] {
+export function registerSuperlistTools(server: McpServer, superlist: SuperlistFlow, context: Context): RegisteredTool[] {
   const registered: RegisteredTool[] = [];
   const add = <S extends z.ZodRawShape>(name: SuperlistTool, description: string, shape: () => S, toRequest: (args: z.infer<z.ZodObject<S>>) => SuperlistRequest) => {
     // Strict: a field that Warden does not offer, such as an assignee or a reminder, is an error and never disappears silently.
     const inputSchema = sharedStrict(`${name}.in`, () => ({ ...shape(), purpose, task_id: taskId }));
     registered.push(server.registerTool(name, { description, inputSchema, outputSchema: shared("superlistOutput", () => superlistOutput) },
       (async (args: z.infer<z.ZodObject<S>> & { purpose: string; task_id?: string }, extra: { signal: AbortSignal; requestId: string | number }) =>
-        reply(await app.superlist.run(await context(extra), { purpose: args.purpose, task_id: args.task_id ?? null }, toRequest(args)))) as never));
+        reply(await superlist.run(await context(extra), { purpose: args.purpose, task_id: args.task_id ?? null }, toRequest(args)))) as never));
   };
 
   add("superlist_list_lists", `List the owner's Superlist lists (up to 100): names and dates only, no tasks. ${PARTIAL} ${PENDING} ${UNTRUSTED}`,

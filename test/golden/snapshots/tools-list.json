@@ -15001,7 +15001,7 @@
   },
   {
     "name": "notion_update_page",
-    "description": "Change one Notion page: its properties, or its text (replace all, replace a part, or add after a part). Every change asks the owner, unless the owner has an exact rule for this change on this page. Show the owner what you will change in your purpose. Warden can ask the owner first. If the result has 'pending', follow its message. 'not_available' does not prove that a page is absent. A rule or a failure can cause it. If the status is rate_limited, wait retry_after_s seconds.",
+    "description": "Change one Notion page: its properties, or its text (replace all, replace a part, or add after a part). A replacement of text always asks the owner. Every change asks the owner, unless the owner has an exact rule for this change on this page. Show the owner what you will change in your purpose. Warden can ask the owner first. If the result has 'pending', follow its message. 'not_available' does not prove that a page is absent. A rule or a failure can cause it. If the status is rate_limited, wait retry_after_s seconds.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -16477,7 +16477,7 @@
   },
   {
     "name": "notion_update_database",
-    "description": "Change the name or the properties (columns) of one Notion database. Every change asks the owner, unless the owner has an exact rule for this change on this page. Show the owner what you will change in your purpose. Warden can ask the owner first. If the result has 'pending', follow its message. 'not_available' does not prove that a page is absent. A rule or a failure can cause it. If the status is rate_limited, wait retry_after_s seconds.",
+    "description": "Change the name or the properties (columns) of one Notion database. A change of the columns always asks the owner, except a new name for one. Every change asks the owner, unless the owner has an exact rule for this change on this page. Show the owner what you will change in your purpose. Warden can ask the owner first. If the result has 'pending', follow its message. 'not_available' does not prove that a page is absent. A rule or a failure can cause it. If the status is rate_limited, wait retry_after_s seconds.",
     "inputSchema": {
       "type": "object",
       "properties": {

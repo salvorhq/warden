@@ -246,7 +246,7 @@ describe("the Drive default without a rule for any kind of request (m1)", () => 
     const saved = drive([["codex", ALL, "ask"], ["codex", ALL, "allow", "read"]]);
     expect(saved).toContain('<option value="ask" selected>Ask me</option>');
     expect(saved).toContain('<option value="remove">No default</option>');
-    expect(saved).not.toContain("Folders only");
+    expect(saved).not.toMatch(/selected[^>]*>No default|Folders only/);
   });
 });
 

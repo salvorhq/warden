@@ -9,6 +9,7 @@ import { GMAIL_CARD, type GmailCard } from "../../gmail/text.js";
 import { BEEPER_REQUEST_ITEM } from "../../beeper/uri.js";
 import { EVENT_URI } from "../../calendar/uri.js";
 import { approvalList, listReadScope, previewQuestion } from "../../superlist/summary.js";
+import { listIdOf } from "../../superlist/types.js";
 import { CALENDAR_REQUEST_ITEM } from "../../messages/types.js";
 import { fullLine, oneLine } from "../../text.js";
 import { checkRuleInput, isWriteOperation, RuleInputError, SELF_HOSTED_WRITES, SOURCE_WRITES } from "../rule-changes.js";
@@ -292,6 +293,12 @@ ${count ? html`<span class="count">${count}</span>` : ""}${chat && !review ? cha
 </tr>`;
 }
 
+/** Hosted only: the item text already shows the full ID of the list, so the line under it does not repeat the ID. */
+function showsListId(item: OwnerSummary["items"][number], hosted: boolean): boolean {
+  const id = hosted && listIdOf(item.resource);
+  return !!id && (item.description || item.resource).includes(id);
+}
+
 /** The first request is the large card. The table has the others, and its header selects all of them, also the card. `known`: the agents of this Warden, for the names. */
 export function approvalsPage(requests: OwnerSummary[], now: number, undelivered: OwnerSummary[], csrf: string, maxBulk: number, sort: ApprovalSort = "newest", known: readonly (string | AgentIdentity)[] = [], hosted = false, history: AuditRow[] | null = []): Raw {
   const decided = (history ?? []).filter(({ entry }) => majorEvent(entry) && ["approved", "refused", "mixed", "chat", "chat_denied", "withdrawn"].includes(activityDecision(entry) ?? ""));
@@ -362,7 +369,7 @@ ${request[GMAIL_CARD] ? html`<h2>Email</h2>${gmailFacts(request[GMAIL_CARD])}` :
 ${request.unreadable ? html`<p class="flash error">This Warden cannot read the request. You can only deny it.</p>` : ""}
 <h2>What it covers</h2>
 <ul class="rules">${request.items.map((item) => html`<li><span class="rule-text">${item.description || item.resource}${item.count !== null ? ` (${item.count})` : ""}</span>
-<span class="meta">${calendarFallback ? "" : html`${listText(request, undefined, item.resource)} · `}${itemState(item.state)}${item.reason ? ` · ${item.reason}` : ""}</span></li>`)}</ul>
+<span class="meta">${calendarFallback || showsListId(item, hosted) ? "" : html`${listText(request, undefined, item.resource)} · `}${itemState(item.state)}${item.reason ? ` · ${item.reason}` : ""}</span></li>`)}</ul>
 ${open ? answers(request, csrf, sort, undefined, undefined, hosted) : ""}
 ${canWithdraw ? html`<div class="form-actions">${withdraw(request, csrf, sort, nameOf)}</div>` : ""}
 </section>`;

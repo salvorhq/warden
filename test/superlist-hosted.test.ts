@@ -21,7 +21,7 @@ import { WebOriginPolicy } from "../src/transports/origin.js";
 import type { ApprovalPrompt, ApprovalResult } from "../src/types.js";
 import type { Fingerprint } from "../src/upstream/mcp.js";
 import { DiskAssetManifest } from "../src/web/assets.js";
-import { approvalPage, heroCard } from "../src/web/pages/approvals.js";
+import { approvalPage, approvalsPage, heroCard } from "../src/web/pages/approvals.js";
 import { RuleChanges } from "../src/web/rule-changes.js";
 import { calendarAccess } from "../src/calendar/accounts.js";
 import { driveAccess } from "../src/drive/accounts.js";
@@ -270,7 +270,7 @@ describe("hosted Superlist: what Warden stores", () => {
   it("the owner sees what the request reads, in plain words", async () => {
     const h = setup();
     const id = await h.ask({ tool: "superlist_get_list", list_uuid: HOME });
-    expect(h.app.owner.show(id)!.question).toBe("Read the Superlist list “Home”: its tasks, due dates and the names of the lists in it");
+    expect(h.app.owner.show(id)!.question).toBe(`Read the Superlist list “Home” (${HOME}): its tasks, due dates and the names of the lists in it`);
     const g = setup({ approvalMode: "client" });
     const approver = new FakeApprover("elicitation", allow);
     expect((await g.run({ tool: "superlist_search", query: "logo" }, approver)).superlist).not.toBeNull();
@@ -295,7 +295,7 @@ describe("Superlist list names on owner approvals", () => {
     fake.state.titles[ACME] = "New name";
     const view = h.app.owner.show(id);
     expect(view.items[0]!.resource).toBe(list(ACME));
-    expect(view.items[0]!.description).toContain("“Acme launch”");
+    expect(view.items[0]!.description).toContain(`“Acme launch” (${ACME})`);
     expect(await h.app.owner.display(id)).toBeNull();
     h.app.owner.decide(id, "allow_once", list(ACME));
     expect(fake.calls).toHaveLength(1);
@@ -312,6 +312,49 @@ describe("Superlist list names on owner approvals", () => {
     const page = approvalPage(view, "csrf", 0).html;
     expect(page).toContain("&#60;b&#62;");
     expect(page).not.toContain("<b>");
+  });
+
+  it("two lists with the same name stay distinct for the owner, and only the owner sees the name", async () => {
+    const h = setup({ approvalMode: "client" });
+    fake.state.titles[ACME] = fake.state.titles[HOME] = "Same name";
+    const text = (page: string) => page.replace(/<[^>]*>/g, "");
+    const views = [];
+    for (const [id, other] of [[ACME, HOME], [HOME, ACME]] as const) {
+      const form = new FakeApprover("elicitation");
+      const result = await h.run({ tool: "superlist_get_list", list_uuid: id }, form);
+      const request = result.pending!.request_id;
+      expect(JSON.stringify([result, form.prompts, await h.resume(request), h.audit()])).not.toContain("Same name");
+      expect(result.pending!.items[0]).toContain(id);
+      expect(h.app.pending.peek(request)!.items[0]!.description).toBe(`Read the Superlist list ${id}: its tasks, due dates and the names of the lists in it`);
+      const view = h.app.owner.show(request);
+      views.push(view);
+      const label = `“Same name” (${id})`;
+      const card = heroCard(view, "csrf", 0, { hosted: true }).html;
+      expect(text(card.split("<h2>")[1]!.split("</h2>")[0]!)).toContain(label);
+      const page = approvalPage(view, "csrf", 0, null, "newest", [], true).html;
+      expect(text(page)).toContain(label);
+      expect(card + page).not.toContain(other);
+    }
+    // One request is the large card, and the other one is a row. Each shows its own ID.
+    const queue = approvalsPage(views, 0, [], "csrf", 20, "newest", [], true).html;
+    const [large, row] = queue.split('<section class="panel queue">');
+    const ids = [large!, row!].map((part) => [ACME, HOME].filter((id) => part.includes(id)));
+    expect(ids.map((found) => found.length)).toEqual([1, 1]);
+    expect(ids.flat().sort()).toEqual([ACME, HOME].sort());
+    for (const view of views) h.app.owner.decide(view.id, "deny");
+    expect(JSON.stringify([dumpAll(h.db), h.audit()])).not.toContain("Same name");
+  });
+
+  it("the hosted item metadata omits the list ID only when the item text shows it", async () => {
+    const h = setup();
+    const view = h.app.owner.show(await h.ask(read));
+    const covers = (request: typeof view, hosted: boolean) => approvalPage(request, "csrf", 0, null, "newest", [], hosted).html.split("What it covers")[1]!.split("</ul>")[0]!;
+    const meta = (part: string) => part.split('<span class="meta">')[1]!;
+    expect(covers(view, true).split(ACME)).toHaveLength(2);
+    expect(meta(covers(view, true))).toMatch(/^Waits for you/);
+    expect(meta(covers(view, false))).toContain(ACME);
+    const nameOnly = { ...view, items: view.items.map((item) => ({ ...item, description: "Read the list “Acme launch”" })) };
+    expect(meta(covers(nameOnly, true))).toContain(ACME);
   });
 
   it("uses the ID if the name has no visible text", async () => {

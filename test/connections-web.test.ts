@@ -386,6 +386,41 @@ describe("Connections page connectors", () => {
   });
 });
 
+interface CssRule { scope: string[]; selectors: string[]; declarations: Record<string, string> }
+
+/** Every style rule of a stylesheet, with the at-rules around it. Optional spaces are removed, so formatting does not matter. */
+function cssRules(css: string): CssRule[] {
+  // Each token is one string or one character, so a brace or a semicolon inside a string is not a delimiter.
+  const tokens = css.replace(/\/\*[^]*?\*\//g, "").match(/"[^"]*"|'[^']*'|[^]/g) ?? [];
+  const rules: CssRule[] = [];
+  const open: Array<{ header: string; declarations: Record<string, string> }> = [];
+  let text = "";
+  const tidy = (value: string) => value.replace(/\s+/g, " ").replace(/ ?([<>=,]) ?/g, "$1").replace(/\( /g, "(").replace(/ \)/g, ")").trim();
+  const declare = () => {
+    const at = text.indexOf(":");
+    if (at > 0 && open.length) open.at(-1)!.declarations[text.slice(0, at).trim()] = tidy(text.slice(at + 1));
+    text = "";
+  };
+  for (const token of tokens) {
+    if (token === "{") {
+      const header = tidy(text);
+      open.push({ header: header.startsWith("@") ? header.replace(/^(@[\w-]+) ?\(/, "$1 (").replace(/ ?: ?/g, ":") : header, declarations: {} });
+      text = "";
+    } else if (token === "}") {
+      declare();
+      const { header, declarations } = open.pop()!;
+      if (!header.startsWith("@")) rules.push({ scope: open.map((block) => block.header), selectors: header.split(/,(?![^(]*\))/), declarations });
+    } else if (token === ";") declare();
+    else text += token;
+  }
+  expect(open).toEqual([]);
+  return rules;
+}
+
+/** The declarations for one exact selector, directly inside these at-rules and no others. A later rule wins. */
+const declarationsOf = (rules: CssRule[], scope: string[], selector: string): Record<string, string> =>
+  Object.assign({}, ...rules.filter((r) => r.scope.join() === scope.join() && r.selectors.includes(selector)).map((r) => r.declarations));
+
 describe("Integrations row click opens Details", () => {
   const rowMarkup = (page: string, id: string) => {
     const match = new RegExp(`<tr class="svc[^"]*" id="${id}"[^>]*>[\\s\\S]*?</tr>`).exec(page);
@@ -778,34 +813,43 @@ describe("Integrations row click opens Details", () => {
   });
 
   it("resets button.svc-open dimensions to preserve row height and styles focus-visible states in app.css", () => {
-    const css = readFileSync(new URL("../web/assets/app.css", import.meta.url), "utf8");
-    const buttonRule = /button\.svc-open\s*\{([^}]*)\}/.exec(css)?.[1];
-    expect(buttonRule).toMatch(/min-height:\s*0\b/);
-    expect(buttonRule).toMatch(/padding:\s*0\b/);
-    expect(buttonRule).toMatch(/border:\s*0\b/);
-    expect(buttonRule).toMatch(/background:\s*transparent\b/);
-    expect(css).toContain("tr.svc:has(.svc-open:focus-visible)");
-    expect(/tr\.svc:has\(\.svc-open:focus-visible\)\s*\{([^}]*)\}/.exec(css)?.[1]).toMatch(/box-shadow:\s*inset 0 0 0 2px var\(--light\)/);
+    const rules = cssRules(readFileSync(new URL("../web/assets/app.css", import.meta.url), "utf8"));
+    const everywhere = (selector: string) => declarationsOf(rules, [], selector);
+    const narrow = (selector: string) => declarationsOf(rules, ["@media (width<900px)"], selector);
+    const scopesOf = (selector: string) => [...new Set(rules.filter((r) => r.selectors.includes(selector)).map((r) => r.scope.join(" ")))];
+    const ring = "inset 0 0 0 2px var(--light)";
+
+    expect(everywhere("button.svc-open")).toMatchObject({ "min-height": "0", padding: "0", border: "0", background: "transparent" });
     // The h3 clips overflow, so a visible outline on the name shows as a stray line. The row ring marks the focus.
     // The transparent outline stays inside the button and becomes visible in forced-colors mode.
-    const focusRule = /button\.svc-open:focus-visible\s*\{([^}]*)\}/.exec(css)?.[1];
-    expect(focusRule).toMatch(/outline:\s*2px solid transparent\b/);
-    expect(focusRule).toMatch(/outline-offset:\s*-2px/);
+    expect(everywhere("button.svc-open:focus-visible")).toMatchObject({ outline: "2px solid transparent", "outline-offset": "-2px" });
+
     // Below 900px the opaque first cell covers the row ring, so the cell draws the ring across the scroll area.
-    const flat = css.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\s+/g, " ");
-    const narrow = flat.split("@media").find((block) => /^ \(width ?< ?900px\)/.test(block) && block.includes(".svc-open:focus-visible")) ?? "";
-    const narrowRule = (selector: string) => narrow.split("}").find((rule) => rule.split("{").at(-2)?.trim() === selector)?.split("{").at(-1);
+    const scroll = ".scroll:has(.svc-open:focus-visible)";
     const focusedRow = "tr.svc:has(.svc-open:focus-visible)";
-    expect(narrowRule(".scroll:has(.svc-open:focus-visible)")).toMatch(/container-type: ?inline-size/);
-    expect(narrowRule(focusedRow)).toMatch(/box-shadow: ?none/);
-    expect(narrowRule(`${focusedRow} > :first-child`)).toMatch(/position: ?sticky/);
-    const cellRing = narrowRule(`${focusedRow} > :first-child::after`);
-    for (const declaration of [/content: ?""/, /position: ?absolute/, /inset: ?0 auto 0 0/, /width: ?100cqi/, /box-shadow: ?inset 0 0 0 2px var\(--light\)/, /pointer-events: ?none/]) {
-      expect(cellRing).toMatch(declaration);
+    const cell = `${focusedRow}>:first-child`;
+    expect(everywhere(focusedRow)).toMatchObject({ "box-shadow": ring });
+    expect(narrow(focusedRow)).toEqual({ "box-shadow": "none" });
+    expect(narrow(scroll)).toEqual({ "container-type": "inline-size" });
+    expect(narrow(cell)).toEqual({ position: "sticky" });
+    expect(narrow(`${cell}::after`)).toEqual({
+      content: '""', position: "absolute", inset: "0 auto 0 0", width: "100cqi", "box-shadow": ring, "pointer-events": "none",
+    });
+    // At desktop widths the row draws the ring itself. None of the narrow rules may apply there.
+    expect(scopesOf(focusedRow)).toEqual(["", "@media (width<900px)"]);
+    for (const selector of [scroll, cell, `${cell}::after`]) expect(scopesOf(selector), selector).toEqual(["@media (width<900px)"]);
+
+    for (const selector of ["tr.svc:has(.svc-open)", "button.svc-open"]) {
+      expect(declarationsOf(rules, ["@media (scripting:none)"], selector), selector).toEqual({ cursor: "default" });
     }
-    const noScript = /@media \(scripting: none\)\s*\{([\s\S]*?)\n\}/.exec(css)?.[1];
-    expect(noScript).not.toContain("data-row-open");
-    expect(noScript).toContain("tr.svc:has(.svc-open), button.svc-open { cursor: default }");
+  });
+
+  it("reads CSS blocks to their matching brace, with complete property names and optional spaces", () => {
+    const rules = cssRules(`/* a { b: c } */ @media(width<900px){ .a>.b::after{content:"}";max-width:1px} @media (min-width: 1px) { .a { top: 0 } } }
+      .a > .b::after { color: red }`);
+    expect(declarationsOf(rules, ["@media (width<900px)"], ".a>.b::after")).toEqual({ content: '"}"', "max-width": "1px" });
+    expect(declarationsOf(rules, ["@media (width<900px)", "@media (min-width:1px)"], ".a")).toEqual({ top: "0" });
+    expect(declarationsOf(rules, [], ".a>.b::after")).toEqual({ color: "red" });
   });
 });
 

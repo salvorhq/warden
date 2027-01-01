@@ -3,7 +3,7 @@
 Hosted Warden cannot read WhatsApp or Beeper by itself. The bridge is a small program on your Mac. It reads these sources on your Mac and sends one answer for each approved request.
 
 - Your Mac opens the connection. You open no port on your network.
-- For WhatsApp, the bridge can only read. For Beeper, it can also write a draft and send a message that you approved. See [Beeper drafts and sends](#beeper-drafts-and-sends). It cannot change or delete a message.
+- For WhatsApp, the bridge can only read. For Beeper, it can also write a draft and send a message that you approved, but only after you turn this on. See [Beeper drafts and sends](#beeper-drafts-and-sends). It cannot change or delete a message.
 - Your rules and approvals in Hosted Warden apply to each request.
 - You can pause the bridge or revoke this Mac at any time.
 
@@ -144,7 +144,7 @@ Beeper joins networks such as Telegram, Signal and Slack in one app. The bridge 
 - The bridge calls the local API of Beeper on this Mac. It does not use the MCP server of Beeper.
 - It works with Beeper Desktop and with Beeper Server (the version without a window).
 - It works only with text in existing chats. It cannot open an attachment or start a chat.
-- It can write a draft and send a message only if Hosted Warden supports this. See [Beeper drafts and sends](#beeper-drafts-and-sends).
+- It can write a draft and send a message only if you turn the writes on, on this Mac, and Hosted Warden supports this. See [Beeper drafts and sends](#beeper-drafts-and-sends).
 - The Beeper token stays on this Mac. Hosted Warden never gets it.
 
 ### Set up Beeper
@@ -231,6 +231,28 @@ An earlier version of Warden does not know the `beeper` part and then blocks all
 | `beeper_send_draft` | Sends the text of a draft that Warden wrote | Always yours |
 | `beeper_send_message` | Sends a text message in one chat | Always yours |
 
+#### Turn the writes on
+
+Your Mac refuses every draft and every send until you turn the writes on. This is also true when the Beeper token can write. Reads do not need this switch.
+
+```sh
+warden bridge beeper writes on
+warden bridge beeper writes off
+warden bridge beeper writes status
+```
+
+- A change works at once. You do not have to start the bridge again. `warden bridge status` also shows the switch.
+- While the writes are off, the bridge offers only the reads to Hosted Warden. After a change, it connects again and tells the server.
+- Each write also reads the switch on this Mac. A write that arrives while the writes are off gives an error, and the bridge does not call Beeper. It does not keep the write, so nothing is sent when you turn the writes on later.
+- A refused write does not use its approval. If you turn the writes on before the approval ends, Hosted Warden can ask for that write again. The bridge then does all the checks below.
+- If you turn the writes off in the last moment before a write, the bridge does not write, but the approval can count as used.
+- If you turn the writes off while Beeper takes a message, the bridge cannot stop that message. The connection can end before Hosted Warden gets the result.
+- `warden bridge beeper disconnect` and `warden bridge beeper connect` turn the writes off.
+
+The switch is the file `beeper-local-writes.json` in the `bridge` folder, with mode 0600. Without the file, or if the file is damaged or open to others, the writes are off. The switch is not in `policy.json`, because an earlier version of Warden blocks all chats when that file has an unknown field. An earlier version ignores the separate file and can only read. If you uninstall with an earlier version, delete this file yourself.
+
+#### The checks before each write
+
 Your Mac does not rely on the checks of Hosted Warden. Before each write, it checks these things itself:
 
 1. The request has an approval that is not expired. The end time is strict: the approval ends at that exact time by the clock of your Mac, with no tolerance. A send needs your own approval. A new draft can have a grant of your draft rules instead.
@@ -256,7 +278,7 @@ Your Mac does not rely on the checks of Hosted Warden. Before each write, it che
 warden bridge beeper disconnect
 ```
 
-This removes the token from this Mac and turns all accounts off. Your chat limits stay. Then remove the token in Beeper too.
+This removes the token from this Mac and turns all accounts and the writes off. Your chat limits stay. Then remove the token in Beeper too.
 
 `warden bridge disconnect` revokes this Mac in Hosted Warden. It keeps the Beeper token on this Mac for the next pair. `warden uninstall` removes the Beeper token with the `bridge` folder. If it keeps your data, for example with `--keep-data`, the token stays. Then run `warden bridge beeper disconnect` before you uninstall.
 
@@ -265,7 +287,7 @@ This removes the token from this Mac and turns all accounts off. Your chat limit
 Hosted Warden and the bridge can have different versions. The bridge learns what the server supports before it says what it can serve.
 
 1. The server names its providers in the header `warden-bridge-providers` of the WebSocket upgrade, for example `whatsapp/1,beeper/2,beeper/3`. `beeper/2` can only read. `beeper/3` also has the drafts and the sends.
-2. The bridge announces Beeper in `hello` only if the header names it, Beeper is connected and an account is on. It announces `beeper/3` if the header names it. If the header names only `beeper/2`, it announces that version and refuses each write.
+2. The bridge announces Beeper in `hello` only if the header names it, Beeper is connected and an account is on. It announces `beeper/3` only if the header names it and the writes are on, on this Mac. If not, it announces `beeper/2` and refuses each write.
 3. The bridge announces WhatsApp to every server. On a Mac without the WhatsApp reader, it does not announce WhatsApp after you connected Beeper one time.
 4. With Beeper, the bridge also sends a random connection ID. The ID stays the same during a pause, an outage and a restart. It changes when you connect Beeper again, or when you choose an account after all accounts were off. So Hosted Warden sees each removal, also one from a time when the bridge did not run.
 5. If nothing is left to serve, the bridge sends a `hello` without a provider to a server that supports Beeper. It then stays connected and gives no data.
@@ -275,7 +297,8 @@ Hosted Warden and the bridge can have different versions. The bridge learns what
 | Earlier version | New | WhatsApp, as before. The Mac ignores the header. |
 | New, no Beeper | Each one | WhatsApp, as before |
 | New, WhatsApp and Beeper | Earlier version | WhatsApp only. Beeper starts at the first connection after the server gets its new version. |
-| New, WhatsApp and Beeper | New | Both |
+| New, WhatsApp and Beeper, writes on | New | Both, with drafts and sends |
+| New, WhatsApp and Beeper, writes off | New | Both. Beeper can only read. |
 | New, with Beeper | Only `beeper/2` | Beeper reads, as before. No drafts and no sends. |
 | Only `beeper/2` | New | Beeper reads, as before. No drafts and no sends. |
 | New, only Beeper | Earlier version | No `hello`. The bridge tries again until the server supports Beeper. `pair` stops with a message. |

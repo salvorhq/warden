@@ -420,7 +420,7 @@ async function status(io: IO, files: BridgeFiles, staging: boolean, options: { d
   if (beeper) s.beeper = beeper;
   if (options.json) { io.out(JSON.stringify(s, null, 2)); return 0; }
   const rows: [string, string][] = [["State", STATES[s.state]], ...(s.paired ? [["Device", s.device!], ["Server", s.origin!]] as [string, string][] : []), ["WhatsApp reader", s.reader],
-    ...(s.beeper ? [["Beeper", `${s.beeper.state}, ${s.beeper.accounts} ${s.beeper.accounts === 1 ? "account" : "accounts"} chosen`]] as [string, string][] : [])];
+    ...(s.beeper ? [["Beeper", `${s.beeper.state}, ${s.beeper.accounts} ${s.beeper.accounts === 1 ? "account" : "accounts"} chosen, writes ${s.beeper.writes ? "on" : "off"}`]] as [string, string][] : [])];
   if (s.paired) rows.push(["Last connected", s.lastConnectedAt ? localTime(new Date(s.lastConnectedAt)) : unread ? "unknown" : "never"], ["Last error", s.lastError ? problem(s.lastError) : unread ? "unknown" : "none"]);
   io.out(rows.map(([name, value]) => `${`${name}:`.padEnd(17)}${value}`).join("\n"));
   if (options.mac && !s.paired && daemon) { io.out(DAEMON_UNPAIRED); return 0; }

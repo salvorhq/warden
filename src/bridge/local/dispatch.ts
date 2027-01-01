@@ -43,12 +43,12 @@ export function errorMessage(id: string, code: BridgeErrorCode): string {
 export class Dispatcher {
   constructor(private readonly deps: DispatchDeps) {}
 
-  /** What this Mac can serve now, with the newest version of Beeper (announcedCapabilities in ../validate.ts). A Mac without the WhatsApp reader whose owner connected Beeper, now or before, never serves WhatsApp. */
+  /** What this Mac can serve now, with the newest version of Beeper (announcedCapabilities in ../validate.ts). A Mac without the WhatsApp reader whose owner connected Beeper, now or before, never serves WhatsApp. While the owner has the Beeper writes off on this Mac, Beeper is the read-only version, which every server with Beeper knows. */
   get capabilities(): readonly ProviderCapability[] {
     const { whatsapp, beeper } = this.deps;
     const beeperOnly = beeper?.used() === true && whatsapp.setUp?.() === false;
     const connection = beeper?.serving() ?? null;
-    return [...(beeperOnly ? [] : [WHATSAPP_CAPABILITY]), ...(connection === null ? [] : [{ ...BEEPER_WRITE_CAPABILITY, connection }])];
+    return [...(beeperOnly ? [] : [WHATSAPP_CAPABILITY]), ...(connection === null ? [] : [{ ...(beeper!.writesOn() ? BEEPER_WRITE_CAPABILITY : BEEPER_CAPABILITY), connection }])];
   }
 
   /** The encoded answer to one request. It never throws. The caller stops it with `stop`. `limits`: those of the handshake. `beeperVersion`: the version of Beeper in the hello. Without it, Beeper is read-only. */

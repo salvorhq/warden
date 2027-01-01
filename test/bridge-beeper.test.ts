@@ -15,7 +15,7 @@ import { loadBeeperConnection } from "../src/bridge/local/beeper-credentials.js"
 import { runDaemon } from "../src/bridge/local/daemon.js";
 import { bridgeFiles, isBridgeFile, saveDevice, type BridgeFiles } from "../src/bridge/local/device.js";
 import { Dispatcher } from "../src/bridge/local/dispatch.js";
-import { loadBeeperPolicy, loadPolicy, localAccess, permitsBeeper, setPaused } from "../src/bridge/local/policy.js";
+import { beeperWritesOn, loadBeeperPolicy, loadPolicy, localAccess, permitsBeeper, setBeeperWrites, setPaused } from "../src/bridge/local/policy.js";
 import { validateBeeperResult } from "../src/bridge/validate.js";
 import { WHATSAPP_CAPABILITY } from "../src/bridge/whatsapp-contract.js";
 import { bridgeCommand, type BridgeCommandDeps } from "../src/cli/bridge.js";
@@ -62,6 +62,8 @@ async function connect(...accounts: string[]) {
   if (accounts.length) expect(await command().run("beeper", "accounts", ...accounts)).toBe(0);
   beeper.calls.length = 0;
 }
+/** The switch for the writes, as the owner uses it. */
+const writes = async (...words: string[]) => { const t = command(); return { code: await t.run("beeper", "writes", ...words), text: t.text() }; };
 
 function dispatch() {
   const whatsapp = fakeWhatsApp();
@@ -454,7 +456,101 @@ describe("the Beeper writes", () => {
   };
   const chat = () => beeper.chat("!sam:local");
   const ledger = () => JSON.parse(readFileSync(files.beeperWrites, "utf8")) as { version: 1; entries: Array<{ ids: string[]; at: number; until: number; open: boolean }> };
-  beforeEach(async () => { await connect("telegram"); chat().draft = null; });
+  beforeEach(async () => { await connect("telegram"); await writes("on"); chat().draft = null; });
+
+  describe("the local switch", () => {
+    const each = (): BeeperWriteOperation[] => [draft(), message(), sendDraft()];
+    /** Each refusal comes before any call to Beeper, and no approval counts as used. */
+    const refuseAll = async (args = each()) => {
+      beeper.calls.length = 0;
+      for (const write of args) await expect(mac().ask(write), write.op).rejects.toThrow("LOCAL_POLICY_DENIED");
+      expect(beeper.calls).toEqual([]);
+      expect(existsSync(files.beeperWrites)).toBe(false);
+    };
+
+    it("refuses each write without the setting, permits it when it is on, and refuses it again when it is off", async () => {
+      rmSync(files.beeperLocalWrites);
+      await refuseAll();
+      await writes("on");
+      // The order of `each` writes the draft before it sends it.
+      for (const args of each()) expect(await mac().ask(args), args.op).toBeTruthy();
+      expect(beeper.writes()).toHaveLength(3);
+      await writes("off");
+      rmSync(files.beeperWrites);
+      await refuseAll();
+    });
+
+    it("sends nothing later: after a refusal, only a new request of the server can write", async () => {
+      await writes("off");
+      const args = message();
+      await refuseAll([args]);
+      await writes("on");
+      const t = mac();
+      await t.ask(read());
+      expect(beeper.writes()).toEqual([]);
+      // The approval is not used and has not ended, so the same checks decide about the new request.
+      await expect(t.ask({ ...args, text: "Other" })).rejects.toThrow("CONTENT_HASH_MISMATCH");
+      expect(await t.ask(args)).toMatchObject({ sent: true });
+      await expect(t.ask(args)).rejects.toThrow("REPLAY_DETECTED");
+    });
+
+    it("does not replace the other checks when it is on", async () => {
+      await expect(mac().ask(message({}, { expiresAt: inMs(-1_000) }))).rejects.toThrow("APPROVAL_EXPIRED");
+      limit({ denyChats: [SAM] });
+      await expect(mac().ask(message())).rejects.toThrow("LOCAL_POLICY_DENIED");
+      expect(beeper.writes()).toEqual([]);
+    });
+
+    it("refuses a write when the owner turns it off during the checks, and leaves the approval unused", async () => {
+      beeper.before = (call) => { if (call.path === "/v1/chats/!sam:local") setBeeperWrites(files, false); };
+      await expect(mac().ask(message())).rejects.toThrow("LOCAL_POLICY_DENIED");
+      expect([beeper.writes(), existsSync(files.beeperWrites)]).toEqual([[], false]);
+    });
+
+    it("closes the used approval without a call to Beeper when the owner turns it off while the claim goes to the disk", async () => {
+      class OffDuringClaim extends BeeperWrites {
+        override claim(...given: Parameters<BeeperWrites["claim"]>): void { super.claim(...given); setBeeperWrites(files, false); }
+      }
+      const args = message();
+      await expect(mac(undefined, never, undefined, { ...localBeeper(files), writes: new OffDuringClaim(files) }).ask(args)).rejects.toThrow("LOCAL_POLICY_DENIED");
+      expect(beeper.writes()).toEqual([]);
+      expect(ledger().entries).toMatchObject([{ open: false }]);
+      await writes("on");
+      await expect(mac().ask(args)).rejects.toThrow("REPLAY_DETECTED");
+    });
+
+    it("reads as before while the writes are off", async () => {
+      await writes("off");
+      const t = dispatch();
+      expect((await t.ask(list())).chats.map((c) => c.uri)).toEqual([SAM, TEAM]);
+      expect((await t.ask(search())).messages).toHaveLength(2);
+      expect((await t.ask(read())).messages).toHaveLength(1);
+      expect(await mac().ask({ op: "getChat", chat: SAM })).toMatchObject({ uri: SAM });
+    });
+
+    it.each(["", "{", "{}", '{"version":1,"writes":"off"}', '{"version":1,"writes":true}', '{"version":2,"writes":"on"}', '{"version":1,"writes":"on","x":1}'])("is off with the content %j", async (content) => {
+      writeFileSync(files.beeperLocalWrites, content, { mode: 0o600 });
+      await refuseAll();
+    });
+
+    it("is off when others can open its file", async () => {
+      chmodSync(files.beeperLocalWrites, 0o644);
+      await refuseAll();
+    });
+
+    it("has its own private file, so policy.json stays as an earlier version knows it", async () => {
+      await writes("off");
+      const before = readFileSync(files.policy, "utf8");
+      // This policy has no word about the writes, and it stays readable.
+      expect(JSON.parse(before)).toEqual({ version: 1, beeper: { accounts: [{ id: "telegram", user: "@me" }] } });
+      expect(permitsBeeper(loadBeeperPolicy(files), SAM)).toBe(true);
+      await writes("on");
+      expect(readFileSync(files.policy, "utf8")).toBe(before);
+      expect(statSync(files.beeperLocalWrites).mode & 0o777).toBe(0o600);
+      // An uninstall knows the file.
+      expect(isBridgeFile("beeper-local-writes.json")).toBe(true);
+    });
+  });
 
   describe("getChat with beeper/3", () => {
     it("gives the facts for an approval, and never the text of the draft", async () => {
@@ -882,6 +978,7 @@ describe("the announcement to the server", () => {
 
   it("serves both providers on one connection to a new server", async () => {
     await connect("telegram");
+    await writes("on");
     const { server } = await online();
     await server.until(() => server.peers.length === 1);
     expect(server.peers[0]!.hello.capabilities).toEqual([WHATSAPP_CAPABILITY, { ...BEEPER_WRITE_CAPABILITY, connection: loadBeeperConnection(files)!.id }]);
@@ -895,6 +992,7 @@ describe("the announcement to the server", () => {
 
   it("serves a server that knows only beeper/2 as before, and refuses its writes", async () => {
     await connect("telegram");
+    await writes("on");
     const { server, states } = await online({ providers: "whatsapp/1,beeper/2" });
     await server.until(() => server.peers.length === 1);
     expect(server.peers[0]!.hello.capabilities).toEqual([WHATSAPP_CAPABILITY, { ...BEEPER_CAPABILITY, connection: loadBeeperConnection(files)!.id }]);
@@ -909,6 +1007,7 @@ describe("the announcement to the server", () => {
 
   it("writes over one connection to a server that knows beeper/3", async () => {
     await connect("telegram");
+    await writes("on");
     beeper.chat("!sam:local").draft = null;
     const { server } = await online();
     await server.until(() => server.peers.length === 1);
@@ -918,8 +1017,31 @@ describe("the announcement to the server", () => {
     expect(beeper.sent.map((m) => m.text)).toEqual(["See you at noon", "Second"]);
   });
 
+  it("offers only the reads while the writes are off, and connects again after each change of the switch", async () => {
+    await connect("telegram");
+    beeper.chat("!sam:local").draft = null;
+    const { server } = await online();
+    const connection = loadBeeperConnection(files)!.id;
+    await server.until(() => server.peers.length === 1);
+    expect(server.peers[0]!.hello.capabilities).toEqual([WHATSAPP_CAPABILITY, { ...BEEPER_CAPABILITY, connection }]);
+    expect((await server.beeper("beeper_read_messages", read())).messages).toHaveLength(1);
+    beeper.calls.length = 0;
+    for (const args of [draft(), sendDraft(), message()]) await expect(server.beeper(TOOL[args.op], args)).rejects.toThrow("FORBIDDEN_OPERATION");
+    expect(beeper.calls).toEqual([]);
+    await writes("on");
+    await server.until(() => server.peers.length === 2);
+    // The connection is the same one, so the rules of the server stay.
+    expect(server.peers[1]!.hello.capabilities).toEqual([WHATSAPP_CAPABILITY, { ...BEEPER_WRITE_CAPABILITY, connection }]);
+    expect(await server.beeper("beeper_create_draft", draft())).toMatchObject({ hasDraft: true });
+    await writes("off");
+    await server.until(() => server.peers.length === 3);
+    expect(server.peers[2]!.hello.capabilities).toEqual([WHATSAPP_CAPABILITY, { ...BEEPER_CAPABILITY, connection }]);
+    expect((await server.beeper("beeper_read_messages", read())).messages).toHaveLength(1);
+  });
+
   it("gives the result of a send, not an error to try again, when the owner disconnects Beeper during it", async () => {
     await connect("telegram");
+    await writes("on");
     const { server } = await online();
     await server.until(() => server.peers.length === 1);
     beeper.before = async (call) => { if (call.method === "POST") await command().run("beeper", "disconnect"); };
@@ -1168,6 +1290,34 @@ describe("warden bridge beeper", () => {
     expect(existsSync(files.device)).toBe(false);
     expect(await (await pair(false)).done).toBe(0);
     expect(existsSync(files.device)).toBe(true);
+  });
+
+  it("turns the writes on and off, and shows the switch", async () => {
+    await expect(writes("on")).rejects.toThrow("Beeper is not connected.");
+    expect(beeperWritesOn(files)).toBe(false);
+    await connect("telegram");
+    const shown = async () => { const t = command(); await t.run("status"); const json = command(); await json.run("status", "--json"); return [/Beeper: +(.*)/.exec(t.text())![1], (JSON.parse(json.text()) as { beeper: object }).beeper]; };
+    expect((await writes("status")).text).toBe("Beeper writes on this Mac: off");
+    expect(await shown()).toEqual(["available, 1 account chosen, writes off", { state: "available", accounts: 1, writes: false }]);
+    expect(await writes("on")).toMatchObject({ code: 0, text: expect.stringContaining("Beeper writes are on.") });
+    expect((await writes("status")).text).toBe("Beeper writes on this Mac: on");
+    expect(await shown()).toEqual(["available, 1 account chosen, writes on", { state: "available", accounts: 1, writes: true }]);
+    for (let i = 0; i < 2; i++) expect(await writes("off")).toMatchObject({ code: 0, text: expect.stringContaining("Beeper writes are off.") });
+    expect(beeperWritesOn(files)).toBe(false);
+    for (const words of [[], ["maybe"], ["on", "off"]]) expect(typeof (await writes(...words)).code).toBe("symbol");
+  });
+
+  it("turns the writes off with a disconnect and with a new connection", async () => {
+    await connect("telegram");
+    await writes("on");
+    await command().run("beeper", "disconnect");
+    expect(beeperWritesOn(files)).toBe(false);
+    // An earlier version removes the connection and does not know the switch.
+    await connect("telegram");
+    await writes("on");
+    rmSync(files.beeper);
+    await connect("telegram");
+    expect(beeperWritesOn(files)).toBe(false);
   });
 
   it("shows Beeper in the status only after a connection", async () => {

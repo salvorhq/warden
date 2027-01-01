@@ -37,7 +37,7 @@ export const BEEPER_TOOL_OPERATIONS = Object.freeze({
 export const BEEPER_CAPABILITY: ProviderCapability = Object.freeze({
   provider: "beeper", version: 2, readOnly: true, tools: BEEPER_READ_TOOLS,
 });
-/** The same with the writes. A Mac announces it in place of version 2 to a server that names version 3. */
+/** The same with the writes. A Mac whose owner turned the writes on there announces it in place of version 2 to a server that names version 3. */
 export const BEEPER_WRITE_CAPABILITY: ProviderCapability = Object.freeze({
   provider: "beeper", version: 3, readOnly: false, tools: BEEPER_TOOLS,
 });

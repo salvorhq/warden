@@ -247,7 +247,7 @@ export class BridgeClient {
         finish({ error: "BRIDGE_PAUSED" }, BRIDGE_CLOSE.paused);
         return true;
       };
-      /** The owner connected or disconnected Beeper, or changed the accounts from none to some or from some to none. Only a new hello can tell the server. */
+      /** The owner connected or disconnected Beeper, changed the accounts from none to some or from some to none, or turned the Beeper writes on or off. Only a new hello can tell the server. */
       const checkOwner = () => {
         if (!checkPause() && limits && JSON.stringify(capabilities()) !== JSON.stringify(announced)) finish({}, BRIDGE_CLOSE.normal);
       };

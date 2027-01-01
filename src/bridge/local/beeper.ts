@@ -6,7 +6,7 @@
  * Each call to Beeper is between two checks: the pause, the policy and the connection must be the ones from the start of the
  * request. The person in each account is checked before the read and after it. So a change by the owner during a read gives no data.
  *
- * A write (writeBeeper) trusts no check of Hosted Warden. It checks the authorization, the policy, the person, the people in the chat
+ * A write (writeBeeper) trusts no check of Hosted Warden. It needs the local switch of the owner, which is off by default. It checks the authorization, the policy, the person, the people in the chat
  * and the draft itself, marks the approval as used, and then calls Beeper one time. It never repeats that call.
  */
 import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes } from "node:crypto";
@@ -20,7 +20,7 @@ import { BeeperClient, BeeperError, type BeeperChat, type BeeperChatFacts, type 
 import { loadBeeperConnection, type BeeperConnection } from "./beeper-credentials.js";
 import { BeeperWrites } from "./beeper-writes.js";
 import type { BridgeFiles } from "./device.js";
-import { hasBeeperChoice, loadBeeperPolicy, permitsBeeper, type BeeperPolicy } from "./policy.js";
+import { beeperWritesOn, hasBeeperChoice, loadBeeperPolicy, permitsBeeper, type BeeperPolicy } from "./policy.js";
 
 export { loopbackOrigin } from "./beeper-api.js";
 
@@ -32,6 +32,8 @@ export interface BeeperLocal {
   /** The ID of the connection when Beeper is connected and an account is on, or null. Local files only. With null, the bridge does not announce Beeper. */
   serving(): string | null;
   ready(): boolean;
+  /** The owner turned the writes on, on this Mac. Each call reads the file again. */
+  writesOn(): boolean;
   /** The used approvals. */
   readonly writes: BeeperWrites;
 }
@@ -40,7 +42,7 @@ export function localBeeper(files: BridgeFiles): BeeperLocal {
   const connection = () => loadBeeperConnection(files);
   const policy = () => loadBeeperPolicy(files);
   const serving = () => { try { return policy().accounts.size > 0 ? connection()?.id ?? null : null; } catch { return null; } };
-  return { connection, policy, used: () => existsSync(files.beeper) || hasBeeperChoice(files), serving, ready: () => serving() !== null, writes: new BeeperWrites(files) };
+  return { connection, policy, used: () => existsSync(files.beeper) || hasBeeperChoice(files), serving, ready: () => serving() !== null, writesOn: () => beeperWritesOn(files), writes: new BeeperWrites(files) };
 }
 
 /** `check` throws after a stop, after the deadline and after a pause since the request arrived. */
@@ -207,18 +209,23 @@ function checkChat(args: BeeperWriteOperation, chat: BeeperChatFacts): void {
 }
 
 export async function writeBeeper(local: BeeperLocal, args: BeeperWriteOperation, run: BeeperWriteRun): Promise<BeeperDraftReceipt | BeeperSent> {
+  const permitted = () => { if (!local.writesOn()) throw denied(); };
   run.check();
+  permitted();
   checkBeeperAuthorization(args, run.now());
   local.writes.check(args);
   return local.writes.inOrder(args.chat, async () => {
+    // The owner can turn the writes off while this one waits for another write.
+    permitted();
     const { client, unchanged, ask, openChat } = session(local, run);
     // It checks the person in the account before the chat and again after it, as the last question to Beeper before the write.
     const chat = await openChat(args.chat, (c, id) => c.facts(id), async (found) => { checkChat(args, found); return found; });
     // Nothing waits from here to the call. The approval can end while Beeper answers, and also while the files are read and saved.
     unchanged();
+    permitted();
     checkBeeperAuthorization(args, run.now());
     local.writes.claim(args, run.now);
-    try { checkBeeperAuthorization(args, run.now); } catch (error) {
+    try { permitted(); checkBeeperAuthorization(args, run.now); } catch (error) {
       // Beeper got no call, so the result is known. The approval stays used.
       local.writes.close(args);
       throw error;

@@ -30,6 +30,7 @@ const NEW_SYNTAX = `
   bridge beeper chats [<words>]
   bridge beeper connect [--url <origin>]
   bridge beeper disconnect
+  bridge beeper writes <on | off | status>
   bridge disconnect [--local-only] | pause | resume | start | status [--json]
   bridge pair [--url <origin>] [--label <name>]
   mcp stdio --url <address>

@@ -26,6 +26,8 @@ import { localBeeper } from "./runtime/beeper.js";
 import { localCalendarEdit } from "./runtime/calendar-edit.js";
 import { localDriveEdit } from "./runtime/drive-edit.js";
 import { localConnectorFiles } from "./runtime/connector-files.js";
+import { selfHostedPush } from "./runtime/self-hosted-push.js";
+import { readWebToken } from "./web/auth.js";
 import { connectionMark, disconnectIntegration, replaceCredentials } from "./runtime/disconnect.js";
 import { RequestOutcomes } from "./request-outcomes.js";
 import { WebhookStore } from "./runtime/webhooks.js";
@@ -98,6 +100,7 @@ export function buildApp(config: Config, db: Database.Database, resolver: Resolv
     ...(profile.hosted ? {} : { gmailWriteFetch: googleFetch ?? ((input, init) => fetch(input, init)) }),
     connectors: connectors.credentials,
     ...(outcomes ? { outcomes } : {}),
+    ...(profile.hosted ? {} : { requestCreated: selfHostedPush({ db, ownerToken: () => readWebToken(local.paths.web.token), fetchImpl: options.pushFetch ?? ((input, init) => fetch(input, init)) }) }),
     ...(profile.hosted ? {} : { beeper: localBeeper({ dir: options.beeperHome ?? local.paths.upstreamDir("beeper"), db, now: clock.now, logger: local.logger, fetchImpl: options.beeperFetch }) }),
     ...(profile.hosted ? {} : { connectionMark: () => connectionMark(db) }),
     credentialStore: (parts) => new LocalCredentialStore({ google: googleTokens, ...connectors.vaults, ...parts,

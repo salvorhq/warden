@@ -25,7 +25,12 @@ export interface DeviceCall {
   body(): Promise<unknown>;
 }
 export interface DeviceAnswer { status: number; body: object }
-export interface DeviceRoute { name: string; method: RouteMethod; path: string; handle(call: DeviceCall): Promise<DeviceAnswer> }
+export interface DeviceRoute {
+  name: string; method: RouteMethod; path: string;
+  /** A request with no body is the same as an empty object. */
+  bodyOptional?: true;
+  handle(call: DeviceCall): Promise<DeviceAnswer>;
+}
 type Work = (call: Omit<DeviceCall, "body"> & { body(): Promise<Record<string, unknown>> }) => Promise<object>;
 
 /** Every refusal is JSON with one word. */
@@ -78,6 +83,11 @@ const text = (body: Record<string, unknown>, name: string, max = 512): string =>
   return value;
 };
 
+/** The body has no field except these. */
+const only = (body: Record<string, unknown>, ...names: string[]): void => {
+  if (Object.keys(body).some((name) => !names.includes(name))) throw new DeviceError(400, "invalid_request");
+};
+
 export function deviceApi(app: App, store: DeviceStore, instanceName: string, now: () => number = Date.now): DeviceRoute[] {
   /**
    * Everything that the owner approves is in `summary` and `args`, so the hash covers it: the full question, the arguments of the
@@ -116,6 +126,14 @@ export function deviceApi(app: App, store: DeviceStore, instanceName: string, no
       const sent = await body();
       // The body can take long to arrive. The device must still be a paired one.
       return work(store.authenticate(authorization), sent, params);
+    });
+
+  /** As paired, but the last check of the device and the change are one transaction. A revocation in another process comes before both or after both. */
+  const changing = (name: string, path: string, work: (body: Record<string, unknown>) => object): DeviceRoute =>
+    route(name, "POST", path, async ({ authorization, body }) => {
+      store.authenticate(authorization);
+      const sent = await body();
+      return store.locked(() => { store.authenticate(authorization); return work(sent); });
     });
 
   function decide(device: ActiveDevice, body: Record<string, unknown>, id: string): object {
@@ -185,5 +203,15 @@ export function deviceApi(app: App, store: DeviceStore, instanceName: string, no
       if (result.refusal) throw result.refusal;
       return result.answer!;
     }),
+    changing("device.push", "/api/device/push", (body) => {
+      only(body, "instance_id", "push_credential");
+      store.setPush(text(body, "instance_id"), text(body, "push_credential"));
+      return { push_configured: true };
+    }),
+    { ...changing("device.push.remove", "/api/device/push/remove", (body) => {
+      only(body);
+      store.clearPush();
+      return { push_configured: false };
+    }), bodyOptional: true },
   ];
 }

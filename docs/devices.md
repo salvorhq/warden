@@ -40,6 +40,7 @@ Every path starts with `/api/device/`. Every body is JSON. The API never reads a
 | `GET approvals`, `GET approvals/:id` | The same |
 | `POST nonce` | The same |
 | `POST approvals/:id/decision` | The same, and a signature |
+| `POST push`, `POST push/remove` | `Authorization: Bearer warden_dev_...` |
 
 ### Confirm code
 
@@ -78,4 +79,31 @@ The audit log names the iPhone in `approved_by`: `{ "surface": "device", "user":
 
 ## Push messages
 
-Warden sends no push message now. `GET me` gives `"push_configured": false`. The columns `push_relay_url`, `push_instance_id` and `push_credential` of `device_instance_meta` are for a later version. When one is empty, nothing leaves this Mac.
+The push is off until an iPhone gives Warden a push credential. Without one, Warden makes no call for it.
+
+1. The iPhone is signed in to Warden Cloud. It asks Warden Cloud for a push credential for this instance.
+2. The iPhone sends the credential to this Warden over Tailscale, with `POST push`. This Warden never gets the Cloud token of the iPhone.
+3. For each new request, Warden sends one `POST` to `https://app.salvorsecurity.com/api/mobile/self-hosted/notify`.
+
+`POST push` takes these two fields and no other field:
+
+```json
+{ "instance_id": "inst_...", "push_credential": "warden_shpush_..." }
+```
+
+The answer is `{ "push_configured": true }`. A new credential replaces the old one. `POST push/remove` takes `{}` or no body. Its answer is `{ "push_configured": false }`. `GET me` gives the current value of `push_configured`.
+
+| Status | `error` |
+| --- | --- |
+| 400 | `invalid_request`, `instance_mismatch`, `invalid_push_credential` |
+| 401 | `unauthorized`, `device_revoked` |
+
+The call to Warden Cloud has the credential in its `Authorization` header. Its body has two IDs and no content of the request:
+
+```json
+{ "instance_id": "inst_...", "event_id": "req_..." }
+```
+
+Warden sends it after it stores the request, and only when an iPhone is paired. It waits 5 seconds at most, follows no redirect and does not try again. A failure does not change the request, and Warden writes no log line for it.
+
+Warden keeps the credential as text in `device_instance_meta`, because it must send it. Warden deletes the credential when you replace the web access token with a command, and when the last paired iPhone is revoked. No answer and no log has the credential.

@@ -17,6 +17,10 @@ const COLLECT_MS = 2 * 60_000;
 /** Old sessions and nonces go after this time. A used code or nonce is unknown after it, so it is still refused. */
 const KEEP_MS = 24 * 3_600_000;
 const SEEN_EVERY_MS = 30_000;
+/** The one address of Warden Cloud for the push. No request and no config can change it. */
+export const PUSH_RELAY_URL = "https://app.salvorsecurity.com";
+/** The same form as in Warden Cloud. */
+const PUSH_CREDENTIAL = /^warden_shpush_[A-Za-z0-9_-]{43}$/;
 
 export interface InstanceIdentity { instance_id: string; instance_fingerprint: string }
 export type PairingStatus = "open" | "awaiting_confirm" | "confirmed" | "rejected" | "expired";
@@ -83,6 +87,8 @@ export function deviceName(value: string): string | null {
   return name && [...name].length <= 80 && !UNSAFE_NAME.test(name) ? name : null;
 }
 
+const CLEAR_PUSH = "UPDATE device_instance_meta SET push_relay_url = NULL, push_instance_id = NULL, push_credential = NULL WHERE id = 1";
+
 const SESSION_VIEW = "session_id, status, device_id, device_name, confirm_code, created_at, expires_at";
 
 export class DeviceStore {
@@ -106,17 +112,38 @@ export class DeviceStore {
     return read()!;
   }
 
-  /** Stage B sets the three push values. Until then no push leaves this Mac. */
-  pushConfigured(): boolean {
-    return statement(this.db, `SELECT 1 FROM device_instance_meta WHERE id = 1 AND push_relay_url IS NOT NULL AND push_instance_id IS NOT NULL
-      AND push_credential IS NOT NULL`).get() !== undefined;
+  /** The credential for the push of this instance. undefined: no iPhone gave one, so no push leaves this Mac. Never log it and never return it to a client. */
+  push(): { instance_id: string; credential: string } | undefined {
+    return statement(this.db, `SELECT push_instance_id AS instance_id, push_credential AS credential FROM device_instance_meta
+      WHERE id = 1 AND push_relay_url = ? AND push_instance_id = instance_id AND push_credential IS NOT NULL`).get(PUSH_RELAY_URL) as { instance_id: string; credential: string } | undefined;
   }
+  pushConfigured(): boolean { return this.push() !== undefined; }
+
+  /** Stores the credential that the iPhone got from Warden Cloud. It replaces an earlier one. */
+  setPush(instanceId: string, credential: string): void {
+    if (instanceId !== this.instance().instance_id) throw new DeviceError(400, "instance_mismatch");
+    if (!PUSH_CREDENTIAL.test(credential)) throw new DeviceError(400, "invalid_push_credential");
+    statement(this.db, "UPDATE device_instance_meta SET push_relay_url = ?, push_instance_id = ?, push_credential = ? WHERE id = 1").run(PUSH_RELAY_URL, instanceId, credential);
+  }
+
+  clearPush(): void { statement(this.db, CLEAR_PUSH).run(); }
+
+  /** A device works now. An owner token that Warden cannot read stops every device. */
+  hasDevice(): boolean {
+    let owner: string;
+    try { owner = this.ownerHash(); } catch { return false; }
+    return statement(this.db, "SELECT 1 FROM paired_devices WHERE revoked_at IS NULL AND owner_token_hash = ? LIMIT 1").get(owner) !== undefined;
+  }
+
+  /** The credential does not stay after the last device. Call it in the transaction of the change. */
+  private clearUnusedPush(): void { if (!this.hasDevice()) this.clearPush(); }
 
   /** Ends the due sessions. A device whose token nobody collected in time can never work, so it goes too. Call it in a transaction. */
   private expireDue(): void {
     const now = this.at();
-    statement(this.db, `UPDATE paired_devices SET revoked_at = ? WHERE revoked_at IS NULL AND device_id IN
+    const { changes } = statement(this.db, `UPDATE paired_devices SET revoked_at = ? WHERE revoked_at IS NULL AND device_id IN
       (SELECT device_id FROM device_pairing_sessions WHERE pending_token_plaintext_once IS NOT NULL AND expires_at <= ?)`).run(now, now);
+    if (changes) this.clearUnusedPush();
     statement(this.db, `UPDATE device_pairing_sessions SET status = 'expired', pending_token_plaintext_once = NULL
       WHERE expires_at <= ? AND (status IN ('open','awaiting_confirm') OR pending_token_plaintext_once IS NOT NULL)`).run(now);
     statement(this.db, "DELETE FROM device_pairing_sessions WHERE expires_at <= ?").run(this.at(-KEEP_MS));
@@ -168,6 +195,8 @@ export class DeviceStore {
       const row = this.row(sessionId);
       const owner = this.ownerHash();
       if (!row || row.status !== "awaiting_confirm" || !sameSecret(row.owner_token_hash, owner)) return false;
+      // A new owner token file can stop the old devices with no change of the database. Their credential must not pass to the new device.
+      this.clearUnusedPush();
       const token = `warden_dev_${random(32)}`;
       statement(this.db, "INSERT INTO paired_devices (device_id, device_name, public_key_x963_b64, token_hash, owner_token_hash, paired_at) VALUES (?, ?, ?, ?, ?, ?)")
         .run(row.device_id, row.device_name, row.public_key_x963_b64, sha256Hex(token), owner, this.at());
@@ -190,7 +219,9 @@ export class DeviceStore {
   revoke(deviceId: string): boolean {
     return this.locked(() => {
       statement(this.db, "UPDATE device_pairing_sessions SET status = 'rejected', pending_token_plaintext_once = NULL WHERE device_id = ? AND pending_token_plaintext_once IS NOT NULL").run(deviceId);
-      return statement(this.db, "UPDATE paired_devices SET revoked_at = ? WHERE device_id = ? AND revoked_at IS NULL").run(this.at(), deviceId).changes === 1;
+      const revoked = statement(this.db, "UPDATE paired_devices SET revoked_at = ? WHERE device_id = ? AND revoked_at IS NULL").run(this.at(), deviceId).changes === 1;
+      if (revoked) this.clearUnusedPush();
+      return revoked;
     });
   }
 
@@ -267,11 +298,12 @@ export class DeviceStore {
   }
 }
 
-/** The rotation of the owner token calls it. The hash check already refuses each device, so this makes the end permanent. Returns the number of devices. */
+/** The rotation of the owner token calls it. The hash check already refuses each device, so this makes the end permanent. The credential for the push goes too. Returns the number of devices. */
 export function revokeAllDevices(db: SqlDatabase, now: () => number = Date.now): number {
   return db.transaction(() => {
     const { changes } = statement(db, "UPDATE paired_devices SET revoked_at = ? WHERE revoked_at IS NULL").run(new Date(now()).toISOString());
     statement(db, "UPDATE device_pairing_sessions SET status = CASE WHEN status IN ('open','awaiting_confirm') OR pending_token_plaintext_once IS NOT NULL THEN 'rejected' ELSE status END, pending_token_plaintext_once = NULL").run();
+    statement(db, CLEAR_PUSH).run();
     return changes;
   }).immediate();
 }

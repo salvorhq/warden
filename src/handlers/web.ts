@@ -531,6 +531,9 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     try { return JSON.parse(sent) as unknown; } catch { return undefined; }
   };
 
+  /** HTTP/1.1: a request with neither header, or with the length 0, has no body. */
+  const hasNoBody = ({ headers }: WebInput): boolean => headers["transfer-encoding"] === undefined && Number(first(headers["content-length"]) ?? 0) === 0;
+
   function checkCsrf(form: URLSearchParams, expected: string): void {
     const given = form.get("csrf") ?? "";
     if (!given || !sameSecret(given, expected)) throw new HttpError(403, FORM_EXPIRED);
@@ -1273,10 +1276,11 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
       if (!isConfirmed(c)) return askFirst(c, "settings", { question: revokeDeviceQuestion(device.device_name), label: "Revoke", fields: [], cancel: "/devices" });
       return devices.store.revoke(id!) ? redirect(c.res, "/devices?ok=revoked") : tooLate(c, "This iPhone is not paired.");
     });
-    for (const { name, method, path, handle } of devices.api) {
+    for (const { name, method, path, bodyOptional, handle } of devices.api) {
       add(name, method, path, "device", async ({ input, res }, params) => {
         try {
-          const { status, body } = await handle({ authorization: first(input.headers.authorization), params, body: () => readJson(input) });
+          const { status, body } = await handle({ authorization: first(input.headers.authorization), params,
+            body: async () => bodyOptional && hasNoBody(input) ? {} : readJson(input) });
           return json(res, status, body);
         } catch (error) {
           const word = error instanceof HttpError ? DEVICE_BODY_REFUSAL[error.status] : undefined;

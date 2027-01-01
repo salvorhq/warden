@@ -127,6 +127,8 @@ const TABLE: Array<[name: string, method: string, path: string, access: string]>
   ["device.approvals.show", "GET", "/api/device/approvals/:request", "device"],
   ["device.nonce", "POST", "/api/device/nonce", "device"],
   ["device.decide", "POST", "/api/device/approvals/:request/decision", "device"],
+  ["device.push", "POST", "/api/device/push", "device"],
+  ["device.push.remove", "POST", "/api/device/push/remove", "device"],
   ["settings", "GET", "/settings", "owner"],
   ["settings.verify-audit", "POST", "/settings/verify-audit", "owner"],
   ["settings.audit-export", "GET", "/settings/audit-export", "owner"],

@@ -231,6 +231,8 @@ export interface AppOptions {
   beeperHome?: string;
   /** buildApp: tests replace the transport to the Beeper API on this machine. */
   beeperFetch?: typeof fetch;
+  /** buildApp: tests replace the transport of the push to Warden Cloud. The hosted profile sends no such push. */
+  pushFetch?: typeof fetch;
   /** Tests replace the Notion MCP source. */
   notionSource?: NotionSource;
   notionFetch?: typeof fetch;
@@ -359,6 +361,8 @@ export interface TenantPorts<D extends SqlDatabase = SqlDatabase, G extends Goog
   connectionMark?: () => string;
   /** Gets the outcome of each request for the agent (src/request-outcomes.ts). The hosted profile ignores it. */
   outcomes?: OutcomeSink;
+  /** Gets the ID of each new approval request, before the commit (src/runtime/self-hosted-push.ts). The hosted profile ignores it. */
+  requestCreated?: (requestId: string) => void;
   /** Makes the CredentialStore of this context. close() stops it. Self-hosted: the local file store. */
   credentialStore(parts: TenantCredentialParts): CredentialStore & { close(): void };
 }
@@ -401,7 +405,7 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   const policy = new SqlitePolicy(rules, config.defaults, config.thresholds.purpose_fit_min);
   const audit = new SqliteAuditLog(db);
   const trust = new TrustGate({ read: options.readTrust ?? (() => trustOf(config)), ceiling: trustOf(config), audit, now, publishers: options.trustPublishers });
-  const pending = new PendingStore(db, now, audit, profile.hosted ? null : ports.outcomes ?? null);
+  const pending = new PendingStore(db, now, audit, profile.hosted ? null : ports.outcomes ?? null, profile.hosted ? null : ports.requestCreated ?? null);
   const executions = new WriteExecutionStore(db, now, audit, (requestId) => { pending.clearFinished(requestId); });
   const transaction = <T>(run: () => T): T => db.transaction(run).immediate();
   const origin = approvalOrigin(config.web);

@@ -242,11 +242,12 @@ warden bridge beeper writes status
 ```
 
 - A change works at once. You do not have to start the bridge again. `warden bridge status` also shows the switch.
-- While the writes are off, the bridge offers only the reads to Hosted Warden. After a change, it connects again and tells the server.
+- When you change the switch, the bridge immediately refuses new writes on the current connection.
+- The switch cannot cancel a write that the bridge already sent to Beeper. The bridge keeps the connection open until each active write returns a result or times out. If a write times out, the bridge records the result as unknown and never retries the write.
+- The bridge sends the results to Hosted Warden before it reconnects to announce the new capabilities. This also applies when the server offers only `beeper/3`.
 - Each write also reads the switch on this Mac. A write that arrives while the writes are off gives an error, and the bridge does not call Beeper. It does not keep the write, so nothing is sent when you turn the writes on later.
 - A refused write does not use its approval. If you turn the writes on before the approval ends, Hosted Warden can ask for that write again. The bridge then does all the checks below.
 - If you turn the writes off in the last moment before a write, the bridge does not write, but the approval can count as used.
-- If you turn the writes off while Beeper takes a message, the bridge cannot stop that message. The connection can end before Hosted Warden gets the result.
 - `warden bridge beeper disconnect` and `warden bridge beeper connect` turn the writes off.
 
 The switch is the file `beeper-local-writes.json` in the `bridge` folder, with mode 0600. Without the file, or if the file is damaged or open to others, the writes are off. The switch is not in `policy.json`, because an earlier version of Warden blocks all chats when that file has an unknown field. An earlier version ignores the separate file and can only read. If you uninstall with an earlier version, delete this file yourself.
@@ -288,7 +289,7 @@ This removes the token from this Mac and turns all accounts and the writes off. 
 Hosted Warden and the bridge can have different versions. The bridge learns what the server supports before it says what it can serve.
 
 1. The server names its providers in the header `warden-bridge-providers` of the WebSocket upgrade, for example `whatsapp/1,beeper/2,beeper/3`. `beeper/2` can only read. `beeper/3` also has the drafts and the sends.
-2. The bridge announces Beeper in `hello` only if the header names it, Beeper is connected and an account is on. It announces `beeper/3` only if the header names it and the writes are on, on this Mac. If not, it announces `beeper/2` and refuses each write.
+2. The bridge announces Beeper in `hello` only if the header names it, Beeper is connected and an account is on. If writes are on and the server offers `beeper/3`, the bridge announces `beeper/3`. Otherwise, the bridge announces `beeper/2` only if the server offers it. With `beeper/2`, the bridge refuses all writes. If writes are off and the server offers only `beeper/3`, the bridge omits Beeper from the next `hello`.
 3. The bridge announces WhatsApp to every server. On a Mac without the WhatsApp reader, it does not announce WhatsApp after you connected Beeper one time.
 4. With Beeper, the bridge also sends a random connection ID. The ID stays the same during a pause, an outage and a restart. It changes when you connect Beeper again, or when you choose an account after all accounts were off. So Hosted Warden sees each removal, also one from a time when the bridge did not run.
 5. If nothing is left to serve, the bridge sends a `hello` without a provider to a server that supports Beeper. It then stays connected and gives no data.

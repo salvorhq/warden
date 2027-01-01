@@ -1895,3 +1895,40 @@ it("redacts secrets in scan output", () => {
   expect(redactSecrets("a".repeat(200_000))).toHaveLength(200_000);
   expect(performance.now() - start).toBeLessThan(2000);
 });
+
+describe.each(["darwin", "linux"])("the webhook key on %s", platform => {
+  const key = "webhooks/key";
+  const start = () => {
+    const f = fixture(platform);
+    put(join(f.data, "config.yaml"), configText());
+    put(join(f.data, key), "fictional");
+    return f;
+  };
+
+  it("removes the folder with the key and its temporary files", async () => {
+    const f = start();
+    put(join(f.data, "webhooks/key.0123456789abcdef.tmp"), "x");
+    expect((await f.run()).code).toBe(0);
+    expect(existsSync(f.data)).toBe(false);
+  });
+
+  it.each(["notes.txt", "key.bak", "key/mine", "sub/a"])("refuses the data folder when the folder has %s, and names it", async name => {
+    const f = start();
+    if (name.startsWith("key/")) unlinkSync(join(f.data, key));
+    put(join(f.data, "webhooks", name), "mine");
+    const before = snapshot(f.data);
+    const result = await f.run();
+    expect(result.code).toBe(1);
+    expect(result.text).toContain("webhooks/" + name.split("/")[0]);
+    expect(snapshot(f.data)).toEqual(before);
+  });
+
+  it("the last inspection never approves a new key that is not in the plan", () => {
+    const f = start();
+    const plan = inspectData(f.s, false);
+    writeFileSync(join(f.data, "webhooks/next"), "new", { mode: 0o600 });
+    renameSync(join(f.data, "webhooks/next"), join(f.data, key));
+    expect(() => removeData(f.s, plan)).toThrow(DataChangedError);
+    expect(read(join(f.data, key))).toBe("new");
+  });
+});

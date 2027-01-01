@@ -141,6 +141,11 @@ export interface AskInput {
   question: string | null; items: ApprovalItem[]; payload: unknown;
   /** Only Call.ask reads it. */
   reuse?: boolean | ((payload: unknown) => unknown);
+  /**
+   * The request is for a read. Only Call.ask reads it. A function gives the parts of a payload, besides the arguments of the agent, that must
+   * be equal for a reuse, such as the account and the scope that the approval covers.
+   */
+  sameRead?: true | ((payload: any) => unknown) | undefined;
   /** Hours until an unanswered request expires. Default: approval_ttl_hours. `approvedMinutes`: minutes from the approval to the expiry. */
   ttlHours?: number | undefined; approvedMinutes?: number | undefined;
 }
@@ -196,6 +201,10 @@ export class Call {
   private readonly connections?: string;
   /** This call asked the owner about a change, and it did not wait (CallContext.changesWait). */
   private asked = false;
+  /** ask() found the waiting request of an identical read. The call must go on with the stored payload. */
+  reused = false;
+  /** The request is one of an earlier call (adopt). check_request and approve_request do not hold. */
+  private adopted = false;
   /**
    * open: no entry yet. audited: the entry of this call is committed.
    * closed: the entry could not be written, and the call ends with the fixed answer of result() or close() (it holds no data).
@@ -281,6 +290,7 @@ export class Call {
   adopt(request: PendingRequest): void {
     if (request.agent !== this.agent || this.life.payloadFor(this.connector, request) === null) throw new Error("This call cannot use the request.");
     this.bind(request);
+    this.adopted = true;
   }
 
   private bind(request: PendingRequest): void {
@@ -295,17 +305,48 @@ export class Call {
    * its own purpose, payload and expiry, so a repeated call does not ask the owner again. The caller must read the payload from the answer
    * (payloadOf), because its purpose fit can differ. A function gives the part of a payload that names the change.
    * A call that can wait (CallContext.changesWait) always makes a new request.
+   * `sameRead`: the payload is a read. The same tool with the same arguments and the same purpose then keeps the request that still waits.
+   * The caller must read the payload from the answer too: its scope and its times are the ones that the owner sees.
    */
   ask(input: AskInput): PendingRequest {
     const { reuse } = input;
+    const readKey = input.sameRead ? this.readKey() : undefined;
     // One transaction finds or stores the request, so two processes that share the database cannot both store it.
-    const request = reuse && this.ctx.changesWait === false
-      ? this.deps.transaction(() => this.waitingFor(input.payload, reuse === true ? undefined : reuse) ?? this.create(input)) : this.create(input);
+    let request: PendingRequest;
+    if (reuse && this.ctx.changesWait === false) {
+      request = this.deps.transaction(() => this.waitingFor(input.payload, reuse === true ? undefined : reuse) ?? this.create(input));
+    } else if (readKey !== undefined) {
+      const { found, made } = this.deps.transaction(() => {
+        const found = this.waitingRead(readKey, input);
+        return { found, made: found ?? this.create(input, readKey) };
+      });
+      request = made;
+      this.reused = found !== undefined;
+    } else request = this.create(input);
     this.bind(request);
     return request;
   }
 
-  private create(input: AskInput): PendingRequest {
+  /** What makes two reads the same. undefined: the transport gave no identity (hosted Warden, or a caller without MCP). */
+  private readKey(): string | undefined {
+    const { readIdentity } = this.ctx;
+    if (readIdentity === undefined || this.deps.hosted) return undefined;
+    return createHash("sha256").update(canonicalJson([this.connector.id, readIdentity, this.entry.purpose?.trim() ?? null, this.ctx.agent.approval_mode, this.connections ?? null])).digest("hex");
+  }
+
+  /** The first waiting request of an identical read. It must ask for the same items, and this connector must still read it. */
+  private waitingRead(readKey: string, input: AskInput): PendingRequest | undefined {
+    const part = typeof input.sameRead === "function" ? input.sameRead : () => null;
+    const uris = (all: string[]) => JSON.stringify([...all].sort());
+    const [scope, items] = [canonicalJson(part(input.payload)), uris(input.items.map((item) => item.uri))];
+    // The same arguments can give other items later, such as another search result. So more than one request can wait for one key.
+    return this.deps.pending.waitingReads(this.agent, readKey, this.ctx.agent.created_at).find((found) => {
+      const stored = this.life.payloadFor(this.connector, found);
+      return stored !== null && canonicalJson(part(stored)) === scope && uris(found.items.map((item) => item.resource)) === items;
+    });
+  }
+
+  private create(input: AskInput, readKey?: string): PendingRequest {
     if (input.payload !== undefined) this.connector.payload.check?.(input.payload, input.items);
     return this.deps.pending.create({
       agent: this.agent, question: input.question, purpose: this.entry.purpose!, taskId: this.entry.task_id, items: input.items,
@@ -314,7 +355,8 @@ export class Call {
         ...(this.connector.payload.finished ? { finished: this.connector.payload.finished(input.payload) } : {}) },
       ...(this.connections !== undefined ? { connections: this.connections } : {}),
       // The creation time of an agent can be ahead of the clock (AgentStore.add). Its own request must not look older than the agent.
-      ...(input.reuse ? { notBefore: this.ctx.agent.created_at } : {}),
+      ...(input.reuse || !this.deps.hosted ? { notBefore: this.ctx.agent.created_at } : {}),
+      ...(readKey !== undefined ? { readKey } : {}),
     }, input.ttlHours ?? this.deps.approvalTtlHours);
   }
 
@@ -362,11 +404,11 @@ export class Call {
     const asked = new Set(prompt.items.map((item) => item.uri));
     const start = request.items.filter((item) => item.state === "pending" || asked.has(item.resource)).map((item) => item.resource);
     if (!request.items.some((item) => item.state === "pending")) return pending;
-    // The request is stored, and the owner can answer it now. The agent gets its ID at once and calls check_request later.
-    if (this.ctx.changesWait === false && changes(prompt)) { this.asked = true; return pending; }
+    // The request is stored, and the owner can answer it now. The agent gets its ID after the short hold and calls check_request later.
+    if (this.ctx.changesWait === false && changes(prompt)) { this.asked = true; await this.shortHold(request, start); return pending; }
     const path = ownerOnly ? "owner" : this.path();
-    // The agent asks in its chat, so it needs the pending answer now. Chat cannot approve a change, so a change waits as usual.
-    if (path === "chat" && !changes(prompt)) return pending;
+    // The agent asks in its chat, so it needs the pending answer soon. Chat cannot approve a change, so a change waits as usual.
+    if (path === "chat" && !changes(prompt)) { await this.shortHold(request, start); return pending; }
     const { signal } = this.ctx;
     const { syncWaitMs = 0, hosted } = this.deps;
     const now = () => (this.deps.now ?? (() => new Date()))().getTime();
@@ -390,9 +432,10 @@ export class Call {
           logLateElicitation();
         }
       }
-      // The client declined the form of a read, and the agent has chat approval. It now asks in its chat, so the call does not wait.
+      // The client declined the form of a read, and the agent has chat approval. It now asks in its chat, so only the rest of the short hold is left.
       if (path === "elicitation" && this.path() === "chat") {
         assertAuthorized(this.ctx);
+        await this.shortHold(request, start);
         return pending;
       }
       // Without a signal, nobody can end the wait early, so the call does not wait.
@@ -403,6 +446,23 @@ export class Call {
     } finally { watch.close(); }
     assertAuthorized(this.ctx);
     return pending;
+  }
+
+  /**
+   * The short hold (HAR-144): a call that would return its pending request at once stays open until CallContext.holdUntil, so an answer
+   * of the owner in that time comes back with this call. It opens no form and claims nothing. The caller then reads the stored items.
+   * It throws when the caller is gone. The request stays in the queue. sync_wait_seconds: 0 turns this hold off too.
+   */
+  private async shortHold(request: PendingRequest, start: readonly string[]): Promise<void> {
+    const { signal, holdUntil, hold } = this.ctx;
+    const { syncWaitMs = 0, hosted } = this.deps;
+    if (hosted || this.adopted || holdUntil === undefined || !signal || hold === false) return;
+    const now = (this.deps.now ?? (() => new Date()))().getTime();
+    const ms = Math.min(holdUntil - performance.now(), syncWaitMs, Date.parse(request.expires_at) - now);
+    if (!(ms > 0)) return;
+    const watch = this.life.watch(request.id, start);
+    try { if (!watch.check()) await untilAborted([watch.signal, signal], { ms }); } finally { watch.close(); }
+    assertAuthorized(this.ctx);
   }
 
   /** Notes that an answer of this call changed an item. approve_request holds the answer of the chat. */

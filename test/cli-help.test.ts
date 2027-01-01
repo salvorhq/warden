@@ -15,6 +15,7 @@ const NEW_SYNTAX = `
   agent add <id> [--owner-approval | --chat-approval] [--save-token] [--prompt-wait <seconds>]
   agent approval <id> <owner|client>
   agent list | remove <id> | rename <old-id> <new-id>
+  agent settings <id> [--approval-hold <0-55|default>] [--webhook-url <url>] [--webhook-secret-stdin | --new-webhook-secret] [--webhook-allow-private <yes|no>] [--remove-webhook]
   approve
   approval
   connect [google|granola|notion|superlist|beeper|whatsapp] [args...]

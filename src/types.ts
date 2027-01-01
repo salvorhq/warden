@@ -35,7 +35,9 @@ export type ToolName = keyof ConnectorToolNames
   /** the owner granted or revoked trust for an upstream. No agent call. */
   | "trust"
   /** a pending request expired with no answer. Warden writes it when it applies the expiry. No agent call. */
-  | "request_expired";
+  | "request_expired"
+  /** One attempt to send a request outcome to the webhook of the agent. No agent call. */
+  | "webhook_delivery";
 
 export interface ResourceMeta {
   key: string;

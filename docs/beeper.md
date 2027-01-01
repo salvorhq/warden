@@ -129,7 +129,7 @@ You can also copy the chat target: open a request for the chat in **Activity**, 
 ## Sends
 
 - Only you can approve a send: in the web app or with `warden approval`. Gmail sends work the same way.
-- A draft that needs your approval, or a send, does not wait for your answer, and the agent's own app shows no approval form for it. See [Approve a request](reference.md#approve-a-request).
+- A draft that needs your approval, or a send, waits only a short time for your answer, and the agent's own app shows no approval form for it. See [Approve a request](reference.md#approve-a-request).
 - If the agent repeats the same draft or send while its request still waits, it gets the same request. The request still ends at its first time.
 - An agent with chat approval cannot approve a send or a draft with `approve_request`. It can only pass on a denial.
 - The approval shows the account, the chat, all its participants and the exact text. The web app also shows the chat type and the last activity.

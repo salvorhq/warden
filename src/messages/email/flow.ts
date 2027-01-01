@@ -291,7 +291,10 @@ export class EmailFlow {
       // Only an answer that WhatsApp shares has a limit.
       const waiting = this.waiting(frame);
       if (this.overLimit(frame, waiting) || this.overLimit(frame, { ...longestRefusal("email"), pending: compactPending(waiting.pending!) })) return this.refuse(frame);
-      frame.call.ask({ question: describeOperation(op), items: [genericItem(op)], payload: op });
+      const request = frame.call.ask({ question: describeOperation(op), items: [genericItem(op)], payload: op,
+        sameRead: (stored: EmailOperation) => [stored.scope, stored.selector, stored.accountIdentities ?? null] });
+      // An identical read that still waits. Its approval is for the stored query, with the times of that call.
+      if (frame.call.reused) { frame.op = frame.call.payloadOf<EmailOperation>(request)!; frame.entry.args = auditArgsOf(frame.op); }
       await this.prompt(frame);
     }
     return this.complete(frame);

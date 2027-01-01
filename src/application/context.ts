@@ -18,6 +18,13 @@ export interface CallContext {
    * one sync_wait_seconds. Absent: the call asks one source.
    */
   startedAt?: number;
+  /**
+   * The end of the short hold (src/approval-hold.ts), in milliseconds on performance.now(). A call that would return its pending request
+   * at once waits for the owner until then. All sources of one call share it. Absent: such a call returns at once. Self-hosted MCP sessions set it.
+   */
+  holdUntil?: number;
+  /** The tool and the arguments of a read as the agent gave them, without the purpose and the task ID (Call.ask). Absent: no reuse of a waiting read. */
+  readIdentity?: string;
   isAuthorized?: () => boolean;
   /**
    * The size in bytes of the final MCP response with this answer: the request ID of the call and the transport frame

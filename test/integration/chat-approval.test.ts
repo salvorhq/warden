@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ChatApprover } from "../../src/approvals/chat.js";
 import { CALENDAR_EVENTS, CALENDAR_READONLY, GMAIL_READONLY } from "../../src/google/oauth.js";
 import { startHttp } from "../../src/http.js";
-import { makeApp, testConfig } from "../helpers.js";
+import { makeApp, testConfig, withoutHold } from "../helpers.js";
 import { FakeCalendarApi } from "../helpers/fake-calendar.js";
 
 /**
@@ -25,7 +25,7 @@ const clients: Client[] = [];
 beforeEach(async () => {
   api = new FakeCalendarApi();
   // A long wait: a call that returns at once did not wait for the owner.
-  app = makeApp({}, undefined, { calendarApiFor: () => api }, CONFIG);
+  app = withoutHold(makeApp({}, undefined, { calendarApiFor: () => api }, CONFIG));
   app.emailAccounts.add("work", "alex@salvor.example", "api");
   app.emailAccounts.setStatus("work", "ok");
   app.googleTokens.save("work", { access_token: "at-x", refresh_token: "rt-x", expires_at: Date.now() + 86_400_000,

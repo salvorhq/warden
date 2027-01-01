@@ -149,7 +149,10 @@ document.addEventListener("focusin", (e) => {
   if (activeInfo && e.target !== activeInfo.button && !activeInfo.panel.contains(e.target)) closeInfo(false);
 });
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape") closeInfo(true);
+  if (e.key !== "Escape") return;
+  // In a dialog, the first Escape closes only the panel. The typed values stay.
+  if (activeInfo?.button.closest?.("dialog[open]")) e.preventDefault();
+  closeInfo(true);
 });
 
 // a button with aria-expanded opens and closes the panel that aria-controls names. A button gets Enter and Space from the browser.
@@ -437,6 +440,12 @@ for (const opener of document.querySelectorAll("[data-open]")) {
   opener.addEventListener("click", (e) => {
     if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || (e.button != null && e.button !== 0)) return;
     e.preventDefault();
+    // A closed menu cannot take the focus back. Close it first and leave the focus on its button.
+    const menu = opener.closest?.("details.overflow");
+    if (menu) {
+      menu.open = false;
+      menu.querySelector("summary").focus();
+    }
     modal.showModal();
   });
   modals.add(modal);
@@ -472,8 +481,12 @@ for (const modal of modals) {
     if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) modal.close();
   });
   if (modal.hasAttribute("data-retry")) {
-    const error = document.querySelector("main .flash.error");
+    // The settings of an agent have their message in the dialog. Other forms have it on the page.
+    const own = modal.querySelector?.(".flash.error");
+    const error = own ? null : document.querySelector("main .flash.error");
     if (error) modal.querySelector("form").before(error.cloneNode(true));
+    // The browser gives the focus back to this button when the dialog closes.
+    if (own) document.querySelector(`[data-open="${modal.id}"]`)?.closest("details.overflow")?.querySelector("summary").focus();
     modal.showModal();
   } else if (modal.id === "add-rule" && location.pathname.replace(/^\/app\//, "/") === "/rules" && new URLSearchParams(location.search).get("open") === "add") {
     modal.showModal();

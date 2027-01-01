@@ -15,7 +15,7 @@ import type { Logger } from "./logger.js";
 
 export type SecretFileKind =
   | "agent_token" | "web_token" | "web_session_key" | "web_sessions" | "funnel_token"
-  | "google_token" | "upstream_key" | "upstream_credentials" | "beeper_credentials" | "env";
+  | "google_token" | "upstream_key" | "upstream_credentials" | "beeper_credentials" | "webhook_key" | "env";
 
 export const SECRET_FILE_MODE = 0o600;
 

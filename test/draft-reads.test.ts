@@ -40,6 +40,19 @@ const shown = (r: Awaited<ReturnType<Read>>) => r.chats.flatMap((c) => c.message
 const hidden = (r: Awaited<ReturnType<Read>>) => { expect(shown(r)).toEqual([]); expect(JSON.stringify(r)).not.toMatch(COPIED); };
 
 describe("a later read of a reply or forward draft", () => {
+  it.each(READS)("%s never asks one more question for the held draft: that question is only in hosted Warden (HAR-144)", async (_name, run) => {
+    const s = setup();
+    s.rule("email:work:*", "allow", "*");
+    await save(s);
+    s.rule(PARTNER, "ask", "*");
+    for (const readIdentity of [undefined, "one", "one"]) {
+      const ctx = s.ctx.bind(s);
+      hidden(await run({ ...s, ctx: (a) => ({ ...ctx(a), ...(readIdentity ? { readIdentity } : {}) }) } as Setup));
+    }
+    const [drafts] = [s.app.db.prepare("SELECT operation FROM pending_requests").all() as Array<{ operation: string }>];
+    expect(drafts.filter((row) => /"drafts":/.test(row.operation))).toEqual([]);
+  });
+
   it.each(READS)("%s gives the draft while the agent can read the original", async (_name, run) => {
     for (const [, source] of SOURCES) {
       const s = setup();

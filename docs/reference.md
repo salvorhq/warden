@@ -162,6 +162,7 @@ Warden recognizes these entries.
 
 - `config.yaml`, `.env`, `warden.db`, `warden.db-wal`, `warden.db-shm` and `warden.db-journal`
 - The folders `tokens/`, `google/`, `granola/`, `notion/`, `superlist/`, `beeper/`, `bin/`, `build/`, `logs/`, `tmp/` and `run/`, with their contents
+- The folder `webhooks/`, only if each entry in it is the webhook key or a temporary key file of Warden. One other entry makes the data folder shared.
 - On macOS, the folder `bridge/`, only if each entry in it is a file that Warden knows. See [Files](bridge.md#files). One other entry makes the data folder shared.
 - `web-token`, `web-session-key` and `web-sessions.json`
 - `funnel.json`, `funnel-token`, `funnel-upstream-token` and `funnel-watchdog.json`
@@ -400,7 +401,7 @@ http_headers = { Authorization = "Bearer <codex-agent-token>" }
 
 Run the [Codex setup command](install.md#codex-setup-command) to update `~/.codex/config.toml` safely.
 
-If Warden has no tool timeout, the command sets it to 150 seconds. This permits a resolver retry and the 120-second approval wait of a read. A change does not wait.
+If Warden has no tool timeout, the command sets it to 150 seconds. This permits a resolver retry and the 120-second approval wait of a read. A change waits only for the [short wait](#approval-settings-of-an-agent).
 When the timeout of your client is shorter, set `sync_wait_seconds` below it. The client then gets the request ID before it stops.
 See the [official OpenAI documentation](https://learn.chatgpt.com/docs/extend/mcp#streamable-http-servers).
 
@@ -412,7 +413,7 @@ WARDEN_MCP_TOKEN=<agent-token> warden mcp stdio --url http://<tailscale-ip>:7410
 
 - The relay reads the token only from `WARDEN_MCP_TOKEN`. It never prints the token, and it opens no port.
 - It accepts HTTPS. It accepts HTTP only for this computer or a Tailscale address.
-- It passes each message on, with `notifications/tools/list_changed` from the standalone GET stream.
+- It passes each message on, with `notifications/tools/list_changed` and `notifications/warden/request_resolved` from the standalone GET stream.
 - It gives each request of Warden, such as a form, its own ID. An answer goes only to the session that asked. When that session ends, the relay cancels the form, and a later answer goes nowhere.
 - After a restart of Warden, it opens a new session and sends `notifications/tools/list_changed` to the client.
 - If Warden stops during a call, or the answer of the call is lost, the client gets an error for that call. The call can have run. Check for a pending request before you send a change again.
@@ -433,7 +434,7 @@ Each session writes a line with the agent, client, version, and form capability:
 Each request that needs approval goes to the owner first. See [Approve a request](#approve-a-request).
 When the client also declares form support, Warden shows a request to read in a form of that client. A change shows no form. An agent that had the old native mode gets no form.
 The legacy `elicitation: {}` capability also means form support.
-A URL-only capability does not mean form support. Warden then shows no form. A read of an agent with chat approval returns the pending answer at once, a change also returns it at once, and each other call waits for the owner.
+A URL-only capability does not mean form support. Warden then shows no form. A read of an agent with chat approval returns the pending answer after the [short wait](#approval-settings-of-an-agent), a change does the same, and each other call waits for the owner.
 See the [MCP elicitation specification](https://modelcontextprotocol.io/specification/2025-11-25/client/elicitation).
 
 Every approval offers only Allow once and Deny. An agent cannot create a permanent rule.
@@ -445,10 +446,15 @@ Cloud clients that require OAuth on the MCP endpoint are not supported yet.
 The owner can answer in three places: the web app, the local command, and, for a read, a form of the client.
 You do not select one of them. The first answer wins.
 
-A change of Google Calendar, Google Drive, Gmail, Notion, Superlist or Beeper does not wait and shows no form.
-The call returns `pending` with a request ID and a link as soon as Warden saves the request. Nothing changes before your approval.
+A change of Google Calendar, Google Drive, Gmail, Notion, Superlist or Beeper shows no form.
+The call stays open for the [short wait](#approval-settings-of-an-agent), 10 seconds by default. If you approve in that time, Warden makes the change and the same call returns the result.
+Without an answer, the call returns `pending` with a request ID and a link. Nothing changes before your approval.
 After your answer, the client calls `check_request`. Warden then makes the change one time.
 If the client stops such a call, the audit log shows the request as pending.
+
+If the same agent repeats the same read, with the same purpose, while its request still waits for you, it gets the same request. One approval gives one answer.
+An absent argument counts as its default. If the result of the read asks about other items now, such as after a new search hit, Warden makes a new request.
+A different argument or a different purpose makes a new request.
 
 If the same agent repeats the same change while its request still waits for you, it gets the same request, with the purpose of the first call.
 This protection has limits:
@@ -457,13 +463,13 @@ This protection has limits:
 - It does not cover a change that a rule allows. If the agent repeats such a call, Warden can make the change again.
 
 This version has no duplicate protection that stays after your answer. That is a separate follow-up.
-After your answer, the agent must call `check_request`. It must not send the change again.
+After your answer, the agent must call `check_request`. It must not send the change again. This is also true when the answer of the first call is lost.
 
 The steps for a read:
 
 1. Warden saves the request. It shows at once in **Approvals** and in `warden approval list`.
 2. When the client supports forms, Warden opens a form for `prompt_wait_seconds` (default 45). `sync_wait_seconds` also limits the form, unless it is 0. A form never stays open after the request expires.
-3. The tool call stays open for `sync_wait_seconds` (default 120), counted from the creation of the request. A message call that asks WhatsApp and email has one such time for both. A read of an agent with [chat approval](#chat-approval-on-by-default) does not wait when no form shows, or when the form is declined.
+3. The tool call stays open for `sync_wait_seconds` (default 120), counted from the creation of the request. A message call that asks WhatsApp and email has one such time for both. A read of an agent with [chat approval](#chat-approval-on-by-default) has only the [short wait](#approval-settings-of-an-agent) when no form shows, or when the form is declined.
 4. After your answer, the same call returns the data. An open form closes.
 5. Without an answer, the call returns `pending` with a request ID and a link. The client calls `check_request` later.
 
@@ -509,8 +515,8 @@ The audit log records the answer that won in `approval_path`: `owner`, `elicitat
 With chat approval, the agent asks you in its chat and passes your answer to `approve_request`.
 It is on for each agent, new or existing, unless you turned it off. Only an agent with chat approval sees `approve_request`.
 
-- Without form support, the agent gets the pending answer of a read at once, so it can ask you in the chat.
-- With form support, the client shows the form first. Some clients decline each form and show nothing. A decline or a cancel of a read is therefore no denial: the agent gets the pending answer and asks in the chat.
+- Without form support, the agent gets the pending answer of a read after the [short wait](#approval-settings-of-an-agent), so it can ask you in the chat.
+- With form support, the client shows the form first. Some clients decline each form and show nothing. A decline or a cancel of a read is therefore no denial: the agent gets the pending answer after the rest of the short wait and asks in the chat.
 - Each request is also in the owner queue. The first answer wins.
 
 Warden trusts the agent to report the answer. It cannot verify it. The audit log records `approval_path: chat` and `weak: true`.
@@ -529,6 +535,121 @@ A request from before you turned chat approval on still needs your own answer. T
 
 An older version had a native approval mode. An agent that used it keeps its token and has chat approval.
 Warden still sends no form to such an agent, also when you turn chat approval off.
+
+### Approval settings of an agent
+
+Each agent has two settings for its approvals. Open **Agents** and select **Settings** in the `...` menu of the agent, or run `warden agent settings <id>`.
+Only the owner can see and change them. No MCP tool shows them.
+
+**Wait for approval (seconds)**
+
+This is the short wait. It applies to a call that otherwise returns its pending request at once:
+
+- a change
+- a read that the agent asks about in its chat
+- a read whose form the client declined
+
+| Value | Meaning |
+|---|---|
+| 10 | The default |
+| 0 | The call returns the pending request at once |
+| 1 to 55 | The time that the call stays open |
+
+The maximum for a Grok Bot agent is 12, because its bridge stops a call after about 15 seconds.
+Keep the value below the tool timeout of the client. Some time must stay for the answer of the provider after your approval.
+`sync_wait_seconds` also limits the short wait. The long wait of Claude Code and Codex reads does not change.
+If the client stops the call, the request stays open with the same ID.
+
+**How a client learns about your answer**
+
+| Client | What it gets |
+|---|---|
+| Its call is still open | The result, in the same call |
+| It has an open MCP stream | The MCP notification `notifications/warden/request_resolved` |
+| It has a webhook | A signed message |
+| It has none of these | Nothing. It calls `check_request`, as before |
+
+A notification and a webhook are only signals. They have no private data. The client then calls `check_request` with the request ID to get the result.
+A client must not call `check_request` while its original call is still open. A notification can arrive before the answer of that call. The signal is for a request that already returned `pending`.
+
+Warden sends a signal for each decision that changes what the client can get:
+
+| `status` | Meaning |
+|---|---|
+| `approved` | You approved one item or more |
+| `denied` | You or a rule denied the request, or you withdrew an approval |
+| `expired` | The request expired with no answer, or it expired after your approval and before the client collected the result |
+
+One request can have more than one signal, such as when you answer its items one at a time.
+
+**MCP notification**
+
+Warden sends it only to the sessions of the agent that made the request. After a restart, it does not repeat the signals of earlier answers.
+If Warden could not store a signal at first, it sends the signal after the recovery, also after a restart. Such a signal can be about an earlier answer.
+The method is `notifications/warden/request_resolved`. It is not a log message, so the log level of the client does not stop it. A client that does not know the method ignores it.
+
+```json
+{"jsonrpc":"2.0","method":"notifications/warden/request_resolved","params":{"request_id":"req_...","status":"approved"}}
+```
+
+**Webhook**
+
+Warden sends a `POST` to your URL. The body has exactly these five keys:
+
+```json
+{"event_id":"evt_...","request_id":"req_...","agent_id":"grok-bot","status":"approved","resolved_at":"2026-12-31T21:09:00.000Z"}
+```
+
+| Header | Value |
+|---|---|
+| `Content-Type` | `application/json` |
+| `User-Agent` | `Warden-Webhook/1` |
+| `X-Warden-Event-Id` | The same value as `event_id` |
+| `X-Warden-Timestamp` | The time of this attempt, in Unix seconds |
+| `X-Warden-Signature` | `v1=` and the HMAC-SHA256 in lowercase hex |
+
+The signed text is the timestamp, a period and the raw body: `<timestamp>.<raw body>`. The key is the full text of the secret, with the `whsec_` part.
+Check the signature before you read the body:
+
+```js
+import { createHmac, timingSafeEqual } from "node:crypto";
+export function verify(secret, headers, rawBody) {
+  const ts = headers["x-warden-timestamp"] ?? "";
+  if (!/^\d+$/.test(ts) || Math.abs(Date.now() / 1000 - Number(ts)) > 300) return false;
+  const want = Buffer.from("v1=" + createHmac("sha256", secret).update(ts + ".").update(rawBody).digest("hex"));
+  const got = Buffer.from(headers["x-warden-signature"] ?? "");
+  return got.length === want.length && timingSafeEqual(got, want);
+}
+```
+
+- Answer with a 2xx status in 5 seconds. Warden does not read the body of the answer.
+- Warden tries again after a network error, a timeout, or the status 408, 425, 429 or 5xx. It makes at most 5 attempts, after 5 seconds, 30 seconds, 2 minutes and 10 minutes.
+- Each other status and each redirect ends the attempts.
+- A restart does not cancel a message. Warden still sends it if its retry window is open. The window closes after a 2xx status, after a status that ends the attempts, or after 5 attempts.
+- Each attempt has the same `event_id` and the same body. Ignore an `event_id` that you already processed.
+- If you rename the agent, a message that already waits keeps the old `agent_id`.
+- Each attempt has one entry in **Activity**, without the URL and the secret. An attempt that ended with Warden, such as in a crash, shows as failed.
+- Warden sends at most one message to an agent at the same time, and at most four messages in total.
+
+The URL must use `https`, with a certificate that this computer trusts. It cannot have a user name, a password or a part after `#`.
+By default, Warden refuses each address of this computer, a private network or Tailscale. To use one, turn on **Allow private network addresses**.
+Warden always refuses link-local, cloud metadata and reserved addresses. It checks the address again at each attempt.
+
+The secret has 32 to 256 characters with no spaces. If you enter none for a new webhook, Warden makes one and shows it once.
+Warden stores the URL and the secret encrypted. The key is in `webhooks/key` in the data folder, so include that file in a backup.
+A new URL cancels the messages that wait for the old URL. A message that already left can still arrive there. The next message to the agent then waits until that attempt ends, for at most 30 seconds. Only the MCP server of Warden sends messages.
+
+**Repair the webhook key**
+
+All webhooks use the same key. Without it, Warden cannot read any stored webhook. Do not delete `webhooks/key`.
+
+| Problem | Repair |
+|---|---|
+| Warden cannot open the key | The account that runs Warden must own `webhooks/` and `webhooks/key`. Set mode 700 on the folder and mode 600 on the file. The webhooks then work again. |
+| The key is damaged | Restore `webhooks/key` from a backup. Without a backup, move the file to another folder, and set each webhook again. |
+| The key is missing | Restore `webhooks/key` from a backup before you change a webhook. Without a backup, set each webhook again. |
+
+These settings need schema version 8 of the database. Warden upgrades the database at its first start. An older Warden then refuses to open it, so make a backup before you upgrade.
 
 ## Tools and approval
 
@@ -850,6 +971,13 @@ Run `warden help` to see the same commands in groups by task, from setup to serv
 | `agent list` | Show agents without tokens. |
 | `agent remove <id>` | Revoke the agent token. |
 | `agent rename <old-id> <new-id>` | Keep the token, rules, and pending requests under a new name. Reconnect the client. |
+| `agent settings <id>` | Show the short wait and the webhook. It never shows the secret. |
+| `agent settings <id> --approval-hold <0-55\|default>` | Set the short wait in seconds. |
+| `agent settings <id> --webhook-url <url>` | Set the webhook. For a new webhook, it makes a secret and shows it once. |
+| `agent settings <id> --webhook-secret-stdin` | Read the webhook secret from a pipe. |
+| `agent settings <id> --new-webhook-secret` | Make a new webhook secret and show it once. |
+| `agent settings <id> --webhook-allow-private <yes\|no>` | Allow or refuse private network addresses. |
+| `agent settings <id> --remove-webhook` | Remove the webhook. |
 | `mcp stdio --url <address>` | Relay a local stdio client to Warden. It reads the agent token from `WARDEN_MCP_TOKEN` only. |
 
 **Approval**

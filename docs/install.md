@@ -262,6 +262,18 @@ Another MCP client that reads a JSON config with `mcpServers`:
 
 Give each client its own agent and token. The audit log then shows which client asked.
 
+A call that needs your approval can wait for your answer. If you answer in that time, the client gets the result in the same call. The time depends on the call:
+
+- The long wait is 120 seconds by default (`sync_wait_seconds`). It is for a read that Warden asks you about directly, such as in a form of the client.
+- The short wait is 10 seconds by default. It is for a change, and for a read that the agent asks you about in its chat. You set it for each agent.
+
+A call that a rule allows does not wait. After the wait, the client gets a pending request ID. Warden can then tell the client about your answer in two ways:
+
+- The MCP notification `notifications/warden/request_resolved`, when the client keeps its stream open. This needs no setup.
+- A signed webhook. Open **Agents**, select **Settings** in the `...` menu of the agent, and enter the webhook URL.
+
+A client with neither way calls `check_request` after your answer. See [Approval settings of an agent](reference.md#approval-settings-of-an-agent) for the settings and the webhook format.
+
 ### Codex setup command
 
 If Warden runs on another computer, change `MCP_URL` to its address.
@@ -792,6 +804,7 @@ Warden recognizes these entries.
 
 - `config.yaml`, `.env`, `warden.db`, `warden.db-wal`, `warden.db-shm` and `warden.db-journal`
 - The folders `tokens/`, `google/`, `granola/`, `notion/`, `superlist/`, `beeper/`, `bin/`, `build/`, `logs/`, `tmp/` and `run/`, with their contents
+- The folder `webhooks/`, only if each entry in it is the webhook key or a temporary key file of Warden. One other entry makes the data folder shared.
 - On macOS, the folder `bridge/`, only if each entry in it is a file that Warden knows. See [Files](bridge.md#files). One other entry makes the data folder shared.
 - `web-token`, `web-session-key` and `web-sessions.json`
 - `funnel.json`, `funnel-token`, `funnel-upstream-token` and `funnel-watchdog.json`

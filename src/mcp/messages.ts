@@ -142,13 +142,15 @@ function attachmentReply(id: string, result: AttachmentResult, maxBytes: number,
   };
 }
 
-export function registerMessageTools(server: McpServer, app: App, context: (extra: { signal: AbortSignal; requestId: string | number }) => CallContext | Promise<CallContext>): void {
+export function registerMessageTools(server: McpServer, app: App, context: (extra: { signal: AbortSignal; requestId: string | number }) => CallContext | Promise<CallContext>,
+  /** Self-hosted: how a call waits for the owner. */
+  waits = ""): void {
   const messageReply = (r: MessageResponse) => toolReply(r, app.emailAccounts);
   server.registerTool(
     "search_messages",
     {
       description: `Search the owner's messages by keywords. For WhatsApp, every word must match. Put a phrase in double quotes. ` +
-        `Results are grouped by chat, newest first. Email supports Gmail operators, such as subject:, has:attachment, and -in:spam. Email covers all folders and categories unless you narrow them. ${PENDING} Email queries select threads and can return older permitted context. Explicit around date bounds still apply. ${UNTRUSTED}`,
+        `Results are grouped by chat, newest first. Email supports Gmail operators, such as subject:, has:attachment, and -in:spam. Email covers all folders and categories unless you narrow them. ${PENDING} Email queries select threads and can return older permitted context. Explicit around date bounds still apply. ${UNTRUSTED}${waits}`,
       inputSchema: shared("search_messages.in", () => ({
         ...sourceArgs,
         query: z.string().trim().min(1).max(500).superRefine((value, ctx) => {
@@ -175,7 +177,7 @@ export function registerMessageTools(server: McpServer, app: App, context: (extr
     "get_messages",
     {
       description: `Read the latest messages, a time range, or messages around one message. ` +
-        `Give chat or around. ${PENDING} Email queries select threads and can return older permitted context. Explicit around date bounds still apply. ${UNTRUSTED}`,
+        `Give chat or around. ${PENDING} Email queries select threads and can return older permitted context. Explicit around date bounds still apply. ${UNTRUSTED}${waits}`,
       inputSchema: shared("get_messages.in", () => ({
         ...sourceArgs,
         chat,
@@ -238,7 +240,7 @@ export function registerMessageTools(server: McpServer, app: App, context: (extr
     "message_digest",
     {
       description: `List new messages in a time window that ends now, grouped by chat, newest chat first. ` +
-        `If a chat has more messages than per_chat, its entry has more: true; call get_messages for the rest. ${PENDING} Email queries select threads and can return older permitted context. Explicit around date bounds still apply. ${UNTRUSTED}`,
+        `If a chat has more messages than per_chat, its entry has more: true; call get_messages for the rest. ${PENDING} Email queries select threads and can return older permitted context. Explicit around date bounds still apply. ${UNTRUSTED}${waits}`,
       inputSchema: shared("message_digest.in", () => ({
         ...sourceArgs,
         window: z.string().trim().min(1).max(40)

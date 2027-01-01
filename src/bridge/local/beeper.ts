@@ -285,13 +285,13 @@ function detailsOf(chat: BeeperChatFacts): Omit<BeeperChatDetails, "sameName"> {
 
 /** Two names that look the same to the owner, as in self-hosted Warden (src/beeper/flow.ts). */
 const looksOf = (name: string): string => oneLine(name, 200).normalize("NFKC").toLowerCase();
-/** true: the owner can see a difference in the facts that leave this Mac. The last activity counts to the minute. A list of people that is not complete proves nothing. */
+/** true: the owner can see a difference. It compares what Beeper gave, before the limits of the protocol cut it, as in self-hosted Warden. The last activity counts to the minute. A list of people that is not complete proves nothing. */
 function lookDifferent(a: BeeperChatFacts, b: BeeperChatFacts): boolean {
-  const [x, y] = [detailsOf(a), detailsOf(b)];
   const minuteOf = (time: string) => Math.floor(Date.parse(time) / 60_000);
-  const names = ({ people }: typeof x) => JSON.stringify(people.filter((p) => !p.self).map((p) => looksOf(p.named ? p.handles.length ? `${p.name} (${p.handles.join(", ")})` : p.name : UNKNOWN_PERSON)).sort());
-  return x.kind !== y.kind || x.participantCount !== y.participantCount || x.lastActivityAt !== null && y.lastActivityAt !== null && minuteOf(x.lastActivityAt) !== minuteOf(y.lastActivityAt) ||
-    x.participantsComplete && y.participantsComplete && names(x) !== names(y);
+  const [x, y] = [utc(a.lastActivity), utc(b.lastActivity)];
+  const names = ({ people }: BeeperChatFacts) => JSON.stringify(people.filter((p) => !p.self).map((p) => looksOf(p.named ? p.handles.length ? `${p.name} (${p.handles.join(", ")})` : p.name : UNKNOWN_PERSON)).sort());
+  return a.group !== b.group || a.total !== b.total || x !== null && y !== null && minuteOf(x) !== minuteOf(y) ||
+    a.complete && b.complete && names(a) !== names(b);
 }
 /** Compares the chat with each other chat of its account that has the same name. Without a sure answer of Beeper, it is "alike". `ask` still throws after a pause or a change by the owner. */
 async function sameNameOf(chat: BeeperChatFacts, ask: <T>(call: (client: BeeperClient) => Promise<T>) => Promise<T>): Promise<BeeperSameName> {

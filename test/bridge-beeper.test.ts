@@ -590,6 +590,15 @@ describe("the Beeper writes", () => {
         expect(await sameName()).toBe("alike");
       });
 
+      // As in self-hosted Warden: it joins the white space first, and then it compares 200 characters, with a mark for a longer name.
+      it.each<[string, string, string, string]>([["differ after much white space", `Sam${" ".repeat(250)}A`, `Sam${" ".repeat(250)}B`, "distinct"], ["have 200 and 201 characters", "x".repeat(200), "x".repeat(201), "distinct"],
+        ["differ only after 200 characters", `${"x".repeat(250)}A`, `${"x".repeat(250)}B`, "alike"]])("compares long names of people that %s", async (_name, mine, other, expected) => {
+        const named = (fullName: string) => ({ ...people("Sam"), items: [{ id: "@me", isSelf: true }, { id: "@sam", fullName }] });
+        chat().participants = named(mine);
+        add({ participants: named(other) });
+        expect(await sameName()).toBe(expected);
+      });
+
       it("is alike when one of two other chats can be the same", async () => {
         add({ type: "group" });
         beeper.chats.push(fakeChat("!third:local", "telegram", "Sam"));
@@ -1096,6 +1105,34 @@ describe("the announcement to the server", () => {
     await server.until(() => server.peers.length === 3);
     expect(server.peers[2]!.hello.capabilities).toEqual([WHATSAPP_CAPABILITY, { ...BEEPER_CAPABILITY, connection }]);
     expect((await server.beeper("beeper_read_messages", read())).messages).toHaveLength(1);
+  });
+
+  it("gives the result of a write that began when the owner turns the writes off during it, and only then connects again", async () => {
+    await connect("telegram");
+    await writes("on");
+    const { server } = await online();
+    await server.until(() => server.peers.length === 1);
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    cleanups.push(() => release());
+    beeper.before = async (call) => { if (call.method === "POST") await held; };
+    const posts = () => beeper.calls.filter((c) => c.method === "POST").length;
+    const first = server.sendBeeper("beeper_send_message", message()).answer;
+    await vi.waitFor(() => expect(posts()).toBe(1));
+    // This one waits for the first one, because it is in the same chat.
+    const queued = server.sendBeeper("beeper_send_message", message({ text: "Second" })).answer;
+    await writes("off");
+    // The poll sees the switch in this time, while Beeper still has the first message.
+    await new Promise((resolve) => setTimeout(resolve, 1_500));
+    expect([server.peers.length, server.closes]).toEqual([1, []]);
+    expect(await server.sendBeeper("beeper_send_message", message({ text: "Third" })).answer).toMatchObject({ ok: false, error: { code: "LOCAL_POLICY_DENIED" } });
+    release();
+    expect(await first).toMatchObject({ ok: true, result: { sent: true, messageId: "p1" } });
+    expect(await queued).toMatchObject({ ok: false, error: { code: "LOCAL_POLICY_DENIED" } });
+    await server.until(() => server.peers.length === 2);
+    expect(server.peers[1]!.hello.capabilities).toEqual([WHATSAPP_CAPABILITY, { ...BEEPER_CAPABILITY, connection: loadBeeperConnection(files)!.id }]);
+    expect(posts()).toBe(1);
+    expect(beeper.sent.map((m) => m.text)).toEqual(["See you at noon"]);
   });
 
   it("gives the result of a send, not an error to try again, when the owner disconnects Beeper during it", async () => {

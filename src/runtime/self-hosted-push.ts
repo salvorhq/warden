@@ -26,7 +26,7 @@ export function selfHostedPush({ db, ownerToken, fetchImpl }: SelfHostedPushDeps
     try {
       const push = devices.push();
       // After a rollback the request is not there.
-      if (!push || !devices.hasDevice() || !waits(id)) return;
+      if (!push || !devices.hasUsableDevice() || !waits(id)) return;
       const answer = await fetchImpl(NOTIFY_URL, {
         method: "POST", redirect: "manual", signal: AbortSignal.timeout(TIMEOUT_MS),
         headers: { Authorization: `Bearer ${push.credential}`, "Content-Type": "application/json" },

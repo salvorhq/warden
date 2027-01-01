@@ -135,6 +135,17 @@ export class DeviceStore {
     return statement(this.db, "SELECT 1 FROM paired_devices WHERE revoked_at IS NULL AND owner_token_hash = ? LIMIT 1").get(owner) !== undefined;
   }
 
+  /**
+   * A device that can be used now, for the push. A device whose token nobody collected does not count: no iPhone has that token.
+   * So a device that is past its time to collect is out at once, before expireDue revokes it.
+   */
+  hasUsableDevice(): boolean {
+    let owner: string;
+    try { owner = this.ownerHash(); } catch { return false; }
+    return statement(this.db, `SELECT 1 FROM paired_devices WHERE revoked_at IS NULL AND owner_token_hash = ? AND NOT EXISTS
+      (SELECT 1 FROM device_pairing_sessions s WHERE s.device_id = paired_devices.device_id AND s.pending_token_plaintext_once IS NOT NULL) LIMIT 1`).get(owner) !== undefined;
+  }
+
   /** The credential does not stay after the last device. Call it in the transaction of the change. */
   private clearUnusedPush(): void { if (!this.hasDevice()) this.clearPush(); }
 

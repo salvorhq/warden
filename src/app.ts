@@ -51,6 +51,8 @@ export type App = Omit<TenantContext<Database.Database, TokenStore, LocalTextSlo
   /** The outbox of the request outcomes, and the approval settings of the agents (HAR-144). null: the hosted profile. */
   outcomes: RequestOutcomes | null;
   webhooks: WebhookStore | null;
+  /** The file of the owner token that the push reads. startWeb sets its own path here, so both always read one file. */
+  ownerTokenFile: { path: string };
 };
 
 /**
@@ -89,6 +91,7 @@ export function buildApp(config: Config, db: Database.Database, resolver: Resolv
   connectors.vaults.superlist.useLock(underWriteLock(db));
   // Each self-hosted process writes its outcomes: the MCP server, the web app and the local command. Only the MCP server sends them.
   const outcomes = profile.hosted ? null : new RequestOutcomes(db, clock.now);
+  const ownerTokenFile = { path: local.paths.web.token };
   const context: TenantContext<Database.Database, TokenStore, LocalTextSlots> = createTenantContext({ config, db, resolver, paths: local.paths, secrets, clock, logger: local.logger,
     profile,
     googleTokens,
@@ -100,13 +103,13 @@ export function buildApp(config: Config, db: Database.Database, resolver: Resolv
     ...(profile.hosted ? {} : { gmailWriteFetch: googleFetch ?? ((input, init) => fetch(input, init)) }),
     connectors: connectors.credentials,
     ...(outcomes ? { outcomes } : {}),
-    ...(profile.hosted ? {} : { requestCreated: selfHostedPush({ db, ownerToken: () => readWebToken(local.paths.web.token), fetchImpl: options.pushFetch ?? ((input, init) => fetch(input, init)) }) }),
+    ...(profile.hosted ? {} : { requestCreated: selfHostedPush({ db, ownerToken: () => readWebToken(ownerTokenFile.path), fetchImpl: options.pushFetch ?? ((input, init) => fetch(input, init)) }) }),
     ...(profile.hosted ? {} : { beeper: localBeeper({ dir: options.beeperHome ?? local.paths.upstreamDir("beeper"), db, now: clock.now, logger: local.logger, fetchImpl: options.beeperFetch }) }),
     ...(profile.hosted ? {} : { connectionMark: () => connectionMark(db) }),
     credentialStore: (parts) => new LocalCredentialStore({ google: googleTokens, ...connectors.vaults, ...parts,
       ...(profile.hosted ? {} : { change: (ref, value, write) => { if (value === null) disconnectIntegration(app, ref); else replaceCredentials(app, ref, value, write); } }) }) }, { ...options, whatsappEnabled, whatsappSetUp });
   // The same vaults that back the ports of the context, so a write through either one is seen by both.
   const app: App = { ...context, superlist: context.superlist!, granolaVault: connectors.vaults.granola, notionVault: connectors.vaults.notion, superlistVault: connectors.vaults.superlist,
-    outcomes, webhooks: outcomes && new WebhookStore({ db, dir: local.paths.webhooksDir, agents: context.agents, outcomes, now: clock.now }) };
+    ownerTokenFile, outcomes, webhooks: outcomes && new WebhookStore({ db, dir: local.paths.webhooksDir, agents: context.agents, outcomes, now: clock.now }) };
   return app;
 }

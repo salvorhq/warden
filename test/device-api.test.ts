@@ -6,13 +6,18 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { App } from "../src/app.js";
 import { confirmCode, DeviceStore, deviceName, p256Key, verifySignature } from "../src/device-pairing.js";
-import { canonicalJson, contentHash, decisionMessage, isoTime, type SelfHostedApproval } from "../src/web/device-api.js";
+import { canonicalJson, contentHash, decisionMessage, deviceApi, isoTime, type SelfHostedApproval } from "../src/web/device-api.js";
+import { createWebFetchHandler } from "../src/handlers/web.js";
+import { LOCAL_TENANT } from "../src/ports/auth.js";
 import { LocalConfigProvider } from "../src/ports/config.js";
 import { localPaths } from "../src/ports/paths.js";
 import { HOSTED } from "../src/ports/profile.js";
 import { localAdmin } from "../src/runtime/local-admin.js";
 import { selfHostedPush } from "../src/runtime/self-hosted-push.js";
+import { WebOriginPolicy } from "../src/transports/origin.js";
+import { DiskAssetManifest } from "../src/web/assets.js";
 import { ensureWebToken, readWebToken, rotateWebToken } from "../src/web/auth.js";
+import { LocalOwnerAuth } from "../src/web/owner-auth.js";
 import { startWeb, type WebOptions, type WebServer } from "../src/web/server.js";
 import { makeApp } from "./helpers.js";
 
@@ -72,6 +77,16 @@ const get = (path: string) => send("GET", path, undefined, { Cookie: cookie });
 const post = (path: string, form: Record<string, string> = {}) => send("POST", path, { form: { csrf, ...form } }, { Cookie: cookie });
 const refusal = (reply: Reply) => [reply.status, reply.json?.error];
 
+/** Starts the web app with the token file at tokenPath, and signs the owner in. */
+async function serve(token: string): Promise<void> {
+  web = await startWeb(app, { hosts: ["127.0.0.1"], port: 0, tokenPath, publicOrigins: [ORIGIN], instanceName: "Test Mac", now: () => clock });
+  const form = await send("GET", "/login");
+  const login = (form.headers["set-cookie"] as string[])[0]!.split(";")[0]!;
+  const done = await send("POST", "/login", { form: { csrf: /name="csrf" value="([^"]+)"/.exec(form.text)![1]!, token } }, { Cookie: login });
+  cookie = (done.headers["set-cookie"] as string[])[0]!.split(";")[0]!;
+  csrf = /name="csrf" value="([^"]+)"/.exec((await get("/settings")).text)![1]!;
+}
+
 beforeEach(async () => {
   dir = mkdtempSync(join(tmpdir(), "warden-devices-"));
   tokenPath = join(dir, "web-token");
@@ -80,12 +95,7 @@ beforeEach(async () => {
   pushFetch.mockReset().mockImplementation(async () => new Response(null, { status: 202 }));
   app = makeApp({}, () => new Date(clock), { pushFetch, ports: { paths: localPaths({ env: { WARDEN_HOME: dir } }) } });
   agentToken = app.agents.add("claude-code", { label: "Claude Code" }).token;
-  web = await startWeb(app, { hosts: ["127.0.0.1"], port: 0, tokenPath, publicOrigins: [ORIGIN], instanceName: "Test Mac", now: () => clock });
-  const form = await send("GET", "/login");
-  const login = (form.headers["set-cookie"] as string[])[0]!.split(";")[0]!;
-  const done = await send("POST", "/login", { form: { csrf: /name="csrf" value="([^"]+)"/.exec(form.text)![1]!, token } }, { Cookie: login });
-  cookie = (done.headers["set-cookie"] as string[])[0]!.split(";")[0]!;
-  csrf = /name="csrf" value="([^"]+)"/.exec((await get("/settings")).text)![1]!;
+  await serve(token);
 });
 afterEach(async () => { await web.close(); rmSync(dir, { recursive: true, force: true }); });
 
@@ -729,6 +739,35 @@ describe("the registration of the push", () => {
     expect((await call(phone, "GET", "/api/device/me")).json.push_configured).toBe(false);
   });
 
+  it("the removal checks a Fetch body that has no length headers", async () => {
+    const phone = await pair();
+    const policy = new WebOriginPolicy(new Set(["127.0.0.1"]));
+    const { admin, close } = localAdmin(app, { settings: new LocalConfigProvider(join(dir, "config.yaml")), webTokenPath: tokenPath, now: () => clock });
+    try {
+      const store = new DeviceStore(app.db, () => readWebToken(tokenPath), () => clock);
+      const handler = createWebFetchHandler(app, { tenant: LOCAL_TENANT, ownerAuth: new LocalOwnerAuth(tokenPath, () => clock), admin, assets: new DiskAssetManifest(),
+        originPolicy: policy, httpsHosts: new Set(), now: () => clock, devices: { store, api: deviceApi(app, store, "Test Mac", () => clock) } });
+      const remove = async (body?: string, type = "application/json") => {
+        const sent = new Request("http://127.0.0.1/api/device/push/remove", { method: "POST", ...(body === undefined ? {} : { body }),
+          headers: { Host: "127.0.0.1", Authorization: `Bearer ${phone.token}`, ...(type ? { "Content-Type": type } : {}) } });
+        expect([sent.headers.get("content-length"), sent.headers.get("transfer-encoding")]).toEqual([null, null]);
+        const reply = await handler(sent);
+        return [reply.status, await reply.json()];
+      };
+      await registerPush(phone);
+      for (const [body, type, status, error] of [['{"all":true}', "application/json", 400, "invalid_request"], ["{", "application/json", 400, "invalid_request"],
+        ["[]", "application/json", 400, "invalid_request"], ["{}", "text/plain", 415, "unsupported_media_type"]] as const) {
+        expect([body, ...await remove(body, type)]).toEqual([body, status, { error }]);
+        expect(storedPush()).toEqual(push(phone.instance));
+      }
+      for (const [body, type] of [[undefined, ""], ["", "application/json"], ["{}", "application/json"]] as const) {
+        await registerPush(phone);
+        expect(await remove(body, type)).toEqual([200, { push_configured: false }]);
+        expect(storedPush()).toEqual(NO_PUSH);
+      }
+    } finally { close(); }
+  });
+
   it("goes with the last iPhone, and not before", async () => {
     const [one, two] = [await pair("One"), await pair("Two")];
     await registerPush(one);
@@ -843,6 +882,46 @@ describe("the push for a new request", () => {
     request("No token file");
     await settle();
     expect(pushFetch).not.toHaveBeenCalled();
+  });
+
+  it("sends nothing when the only other iPhone never collected its token, also before a cleanup", async () => {
+    const phone = await pair("One");
+    await registerPush(phone);
+    const { code, session } = await start();
+    const registered = (await register(code, phoneKey().x963, "Two")).json;
+    await post(`/devices/pair/${session}/confirm`);
+    // The cleanup of the server must not run in this test.
+    const sweep = vi.spyOn(DeviceStore.prototype, "sweep").mockImplementation(() => undefined);
+    try {
+      await post(`/devices/${phone.id}/revoke`, { confirmed: "1" });
+      request("Before the end of the pairing");
+      await settle();
+      clock += 5 * 60_000;
+      request("After the end of the pairing");
+      await settle();
+      // No cleanup ran: the row and the credential are still there.
+      expect(app.db.prepare("SELECT revoked_at FROM paired_devices WHERE device_id = ?").pluck().get(registered.device_id)).toBeNull();
+      expect(storedPush()).not.toEqual(NO_PUSH);
+      expect(pushFetch).not.toHaveBeenCalled();
+    } finally { sweep.mockRestore(); }
+  });
+
+  it("reads the token file that the web app uses, also at a custom path", async () => {
+    await web.close();
+    const before = tokenPath;
+    tokenPath = join(dir, "custom-token");
+    const { token } = ensureWebToken(tokenPath);
+    rmSync(before);
+    await serve(token);
+    const phone = await pair();
+    await registerPush(phone);
+    request();
+    await settle();
+    expect(pushFetch).toHaveBeenCalledTimes(1);
+    rotateWebToken(tokenPath);
+    request("After a new token");
+    await settle();
+    expect(pushFetch).toHaveBeenCalledTimes(1);
   });
 
   it("skips an ID that Warden Cloud refuses", async () => {

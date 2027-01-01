@@ -223,6 +223,7 @@ export async function startWeb(app: App, opts: WebOptions): Promise<WebServer> {
   };
 
   // The paired iPhones belong to the local owner token: a new token ends them.
+  if (local) app.ownerTokenFile.path = tokenPath;
   const deviceStore = local ? new DeviceStore(app.db, () => readWebToken(tokenPath), now) : null;
   // Only an address of httpsHosts: every other HTTPS host gets 421, so a QR code with it is of no use.
   const acceptedOrigins = [...httpsHosts].map((host) => `https://${host}`);

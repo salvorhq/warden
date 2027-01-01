@@ -510,9 +510,11 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     text(res, 500, "Internal error.");
   }
 
-  async function readBody(input: WebInput, contentType: string, name: "form" | "request"): Promise<string> {
+  function checkType(input: WebInput, contentType: string, name: "form" | "request"): void {
     const type = (first(input.headers["content-type"]) ?? "").split(";")[0]!.trim().toLowerCase();
     if (type !== contentType) throw new HttpError(415, name === "form" ? "Send a form." : "Send JSON.");
+  }
+  async function readText(input: WebInput, name: "form" | "request"): Promise<string> {
     try {
       const bytes = await readBodyLimited(input.body(), first(input.headers["content-length"]) ?? null, maxForm,
         { tooLarge: `The ${name} is too large.`, failed: "Invalid request.", timedOut: `The ${name} took too long.` },
@@ -524,15 +526,21 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
       throw error;
     }
   }
+  async function readBody(input: WebInput, contentType: string, name: "form" | "request"): Promise<string> {
+    checkType(input, contentType, name);
+    return readText(input, name);
+  }
   const readForm = async (input: WebInput) => new URLSearchParams(await readBody(input, "application/x-www-form-urlencoded", "form"));
   /** undefined: the text is no JSON. */
-  const readJson = async (input: WebInput): Promise<unknown> => {
-    const sent = await readBody(input, "application/json", "request");
-    try { return JSON.parse(sent) as unknown; } catch { return undefined; }
+  const parseJson = (sent: string): unknown => { try { return JSON.parse(sent) as unknown; } catch { return undefined; } };
+  const readJson = async (input: WebInput): Promise<unknown> => parseJson(await readBody(input, "application/json", "request"));
+  /** An empty body gives {}. Only the bytes decide: a Fetch request can have a body and no length header. */
+  const readOptionalJson = async (input: WebInput): Promise<unknown> => {
+    const sent = await readText(input, "request");
+    if (sent === "") return {};
+    checkType(input, "application/json", "request");
+    return parseJson(sent);
   };
-
-  /** HTTP/1.1: a request with neither header, or with the length 0, has no body. */
-  const hasNoBody = ({ headers }: WebInput): boolean => headers["transfer-encoding"] === undefined && Number(first(headers["content-length"]) ?? 0) === 0;
 
   function checkCsrf(form: URLSearchParams, expected: string): void {
     const given = form.get("csrf") ?? "";
@@ -1280,7 +1288,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
       add(name, method, path, "device", async ({ input, res }, params) => {
         try {
           const { status, body } = await handle({ authorization: first(input.headers.authorization), params,
-            body: async () => bodyOptional && hasNoBody(input) ? {} : readJson(input) });
+            body: async () => bodyOptional ? readOptionalJson(input) : readJson(input) });
           return json(res, status, body);
         } catch (error) {
           const word = error instanceof HttpError ? DEVICE_BODY_REFUSAL[error.status] : undefined;

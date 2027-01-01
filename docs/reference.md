@@ -607,6 +607,7 @@ Warden sends a `POST` to your URL. The body has exactly these five keys:
 | `X-Warden-Event-Id` | The same value as `event_id` |
 | `X-Warden-Timestamp` | The time of this attempt, in Unix seconds |
 | `X-Warden-Signature` | `v1=` and the HMAC-SHA256 in lowercase hex |
+| `X-Warden-Signature-Stripe` | The same time and signature in the Stripe form: `t=<timestamp>,v1=<hex>` |
 
 The signed text is the timestamp, a period and the raw body: `<timestamp>.<raw body>`. The key is the full text of the secret, with the `whsec_` part.
 Check the signature before you read the body:
@@ -621,6 +622,14 @@ export function verify(secret, headers, rawBody) {
   return got.length === want.length && timingSafeEqual(got, want);
 }
 ```
+
+Some receivers can check only a Stripe signature, which has the time and the signature in one header. For such a receiver, use `X-Warden-Signature-Stripe`:
+
+- Set the name of the signature header to `X-Warden-Signature-Stripe`. Warden does not send a header with the name `Stripe-Signature`.
+- Give the receiver the full text of the secret, with the `whsec_` part.
+- Let the receiver refuse a time that is more than 300 seconds from now.
+
+Both signature headers have the same HMAC, so check only one of them. Only the signature has the Stripe form. The body is not a Stripe event.
 
 - Answer with a 2xx status in 5 seconds. Warden does not read the body of the answer.
 - Warden tries again after a network error, a timeout, or the status 408, 425, 429 or 5xx. It makes at most 5 attempts, after 5 seconds, 30 seconds, 2 minutes and 10 minutes.

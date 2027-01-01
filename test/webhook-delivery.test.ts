@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { createHmac } from "node:crypto";
+import { createHmac, timingSafeEqual } from "node:crypto";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -141,6 +141,18 @@ describe("the address rules", () => {
   });
 });
 
+/** The Stripe rules, apart from the code of Warden: one header with t and v1, the whole secret as the key, and 300 seconds of tolerance. */
+function stripeVerify(header: string, body: Buffer, secret: string, now: number): boolean {
+  const parts = header.split(",").map((part) => part.split("=", 2) as [string, string]);
+  const t = parts.find(([name]) => name === "t")?.[1];
+  if (t === undefined || !/^\d+$/.test(t) || Math.abs(now - Number(t)) > 300) return false;
+  const want = createHmac("sha256", secret).update(`${t}.`).update(body).digest();
+  return parts.filter(([name]) => name === "v1").some(([, hex]) => {
+    const got = Buffer.from(hex, "hex");
+    return got.length === want.length && timingSafeEqual(got, want);
+  });
+}
+
 describe("one message", () => {
   it("has exactly the five keys, the headers and a valid signature", async () => {
     const s = await delivery();
@@ -158,7 +170,10 @@ describe("one message", () => {
     const timestamp = String(Date.parse("2026-12-31T21:00:00Z") / 1000);
     expect(sent!.headers).toMatchObject({ "content-type": "application/json", "user-agent": "Warden-Webhook/1", "x-warden-event-id": body.event_id, "x-warden-timestamp": timestamp,
       "x-warden-signature": signatureOf(SECRET, timestamp, sent!.body), host: `hooks.example.test:${s.hook.port}` });
-    expect(Object.keys(sent!.headers).sort()).toEqual(["connection", "content-length", "content-type", "host", "user-agent", "x-warden-event-id", "x-warden-signature", "x-warden-timestamp"]);
+    expect(Object.keys(sent!.headers).sort()).toEqual(["connection", "content-length", "content-type", "host", "user-agent", "x-warden-event-id", "x-warden-signature", "x-warden-signature-stripe", "x-warden-timestamp"]);
+    const stripe = sent!.headers["x-warden-signature-stripe"];
+    expect(stripe).toBe(`t=${timestamp},${signatureOf(SECRET, timestamp, sent!.body)}`);
+    expect(/^t=\d+,v1=([0-9a-f]{64})$/.exec(String(stripe))![1]).toBe(String(sent!.headers["x-warden-signature"]).slice("v1=".length));
     expect(row).toMatchObject({ state: "delivered", attempts: 1 });
     expect(s.entries()).toMatchObject([{ agent: "bot", status: "ok", request_id: "req_a", items: [], question: null, purpose: null, webhook: { event_id: body.event_id, attempt: 1, outcome: "delivered", http_status: 204 } }]);
     expect(JSON.stringify(s.entries())).not.toMatch(/hooks\.example|fictional-secret|FICTIONAL-RECEIVER/);
@@ -180,6 +195,26 @@ describe("one message", () => {
     const old = String(Number(at) - 301);
     expect(verify(SECRET, { "x-warden-timestamp": old, "x-warden-signature": signatureOf(SECRET, old, body) }, body)).toBe(false);
     expect(verify(SECRET, {}, body)).toBe(false);
+  });
+
+  it("a Stripe-style verifier accepts the one header of each attempt", async () => {
+    const secret = "whsec_fictional-0123456789-abcdefghijkl";
+    const s = await delivery((n) => n === 0 ? 500 : 200);
+    await s.webhooks.save("bot", { webhookSecret: secret });
+    s.record();
+    await s.round();
+    const first = s.clock.now.getTime() / 1000;
+    s.later(RETRY_AFTER_MS[0]!);
+    await s.round();
+    const second = s.clock.now.getTime() / 1000;
+    expect(s.hook.got).toHaveLength(2);
+    const [a, b] = s.hook.got.map((sent) => ({ header: String(sent.headers["x-warden-signature-stripe"]), body: sent.body }));
+    expect(stripeVerify(a!.header, a!.body, secret, first)).toBe(true);
+    expect(stripeVerify(b!.header, b!.body, secret, second)).toBe(true);
+    expect(stripeVerify(a!.header, Buffer.from("{}"), secret, first)).toBe(false);
+    expect(stripeVerify(a!.header, a!.body, secret.slice("whsec_".length), first)).toBe(false);
+    expect(stripeVerify(a!.header, a!.body, secret, first + 301)).toBe(false);
+    expect(stripeVerify(a!.header.replace(/^t=\d+/, `t=${first + 1}`), a!.body, secret, first)).toBe(false);
   });
 });
 

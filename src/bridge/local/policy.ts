@@ -62,6 +62,26 @@ export function saveBeeperAccounts(files: BridgeFiles, accounts: ReadonlyArray<{
   writePrivate(files, files.policy, `${JSON.stringify(next.data, null, 2)}\n`);
 }
 
+/**
+ * The switch of the owner for the Beeper writes. It has its own file: an earlier version refuses a policy.json with an unknown field,
+ * and then reads no chat at all. That version ignores this file, and it cannot write.
+ */
+const writesSchema = z.strictObject({ version: z.literal(1), writes: z.literal("on") });
+
+/** Off without the file. A file that is not valid, not readable or open to others also means off. */
+export function beeperWritesOn(files: BridgeFiles): boolean {
+  try {
+    const text = readPrivate(files, files.beeperLocalWrites, "Beeper writes");
+    return text !== null && writesSchema.safeParse(JSON.parse(text)).success;
+  } catch { return false; }
+}
+
+/** Off removes the file, so it also works on a full disk and for a damaged file. */
+export function setBeeperWrites(files: BridgeFiles, on: boolean): void {
+  if (on) writePrivate(files, files.beeperLocalWrites, `${JSON.stringify({ version: 1, writes: "on" })}\n`);
+  else rmSync(files.beeperLocalWrites, { force: true });
+}
+
 /** A deny always wins. */
 export function permits(policy: ChatPolicy, chat: string): boolean {
   return CHAT_URI.test(chat) && !policy.deny.has(chat) && (policy.allow === null || policy.allow.has(chat));

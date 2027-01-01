@@ -1,11 +1,11 @@
-/** warden bridge beeper: the token, the accounts and the chat IDs of Beeper for the bridge. Everything stays on this Mac. */
+/** warden bridge beeper: the token, the accounts, the chat IDs and the switch for the writes of Beeper for the bridge. Everything stays on this Mac. */
 import { existsSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { beeperChatUri } from "../beeper/uri.js";
 import { BeeperClient, BeeperError, DEFAULT_BEEPER_URL, loopbackOrigin, type BeeperAccount, type BeeperChat, type Page } from "../bridge/local/beeper-api.js";
 import { loadBeeperConnection, removeBeeperConnection, saveBeeperConnection } from "../bridge/local/beeper-credentials.js";
 import type { BridgeFiles } from "../bridge/local/device.js";
-import { loadBeeperPolicy, permitsBeeper, saveBeeperAccounts, type BeeperPolicy } from "../bridge/local/policy.js";
+import { beeperWritesOn, loadBeeperPolicy, permitsBeeper, saveBeeperAccounts, setBeeperWrites, type BeeperPolicy } from "../bridge/local/policy.js";
 import type { BeeperStatus } from "../bridge/local/status.js";
 import { BridgeError } from "../bridge/protocol.js";
 import { oneLine } from "../text.js";
@@ -64,18 +64,19 @@ function show(io: IO, accounts: readonly BeeperAccount[], policy: BeeperPolicy):
 }
 
 export async function bridgeBeeper(io: IO, files: BridgeFiles, [action, ...rest]: string[]): Promise<number | typeof UNKNOWN> {
-  if (!action || !["accounts", "chats", "connect", "disconnect"].includes(action)) return UNKNOWN;
+  if (!action || !["accounts", "chats", "connect", "disconnect", "writes"].includes(action)) return UNKNOWN;
   let values: { url?: string; none?: boolean };
   let words: string[];
   // The message of parseArgs repeats the argument, and an argument can hold a token by mistake.
   try {
-    ({ values, positionals: words } = parseArgs({ args: rest, allowPositionals: action === "accounts" || action === "chats",
+    ({ values, positionals: words } = parseArgs({ args: rest, allowPositionals: action === "accounts" || action === "chats" || action === "writes",
       options: action === "connect" ? { url: { type: "string" } } : action === "accounts" ? { none: { type: "boolean" } } : {} }));
   } catch { return UNKNOWN; }
   switch (action) {
     case "connect": return connect(io, files, values.url ?? DEFAULT_BEEPER_URL);
     case "accounts": return values.none && words.length ? UNKNOWN : accounts(io, files, words, values.none === true);
     case "chats": return chats(io, files, words.join(" "));
+    case "writes": return words.length === 1 ? writes(io, files, words[0]!) : UNKNOWN;
     default: return disconnect(io, files);
   }
 }
@@ -92,6 +93,7 @@ async function connect(io: IO, files: BridgeFiles, address: string): Promise<num
   // The choice goes first, so no account of an earlier connection is ever on for this one.
   policyOf(files);
   saveBeeperAccounts(files, []);
+  setBeeperWrites(files, false);
   saveBeeperConnection(files, { url, token });
   io.out("Beeper is connected. Every account is off until you choose it.");
   show(io, found, policyOf(files));
@@ -149,21 +151,42 @@ async function chats(io: IO, files: BridgeFiles, query: string): Promise<number>
   return 0;
 }
 
+/** The running bridge reads the switch for each write, so a change needs no restart. */
+function writes(io: IO, files: BridgeFiles, word: string): number | typeof UNKNOWN {
+  switch (word) {
+    case "on":
+      connected(files);
+      setBeeperWrites(files, true);
+      io.out("Beeper writes are on. Hosted Warden can now write drafts and send messages through this Mac. Every send still needs your approval.");
+      return 0;
+    case "off":
+      setBeeperWrites(files, false);
+      io.out("Beeper writes are off. This Mac refuses every draft and every send. Reads still work.");
+      return 0;
+    case "status":
+      io.out(`Beeper writes on this Mac: ${beeperWritesOn(files) ? "on" : "off"}`);
+      return 0;
+    default: return UNKNOWN;
+  }
+}
+
 function disconnect(io: IO, files: BridgeFiles): number {
   const had = existsSync(files.beeper) || existsSync(files.beeperKey);
   removeBeeperConnection(files);
+  setBeeperWrites(files, false);
   if (policyOf(files).accounts.size) saveBeeperAccounts(files, []);
-  io.out(had ? "The Beeper token is removed from this Mac, and every account is off. Your chat limits stay.\nRemove the token in Beeper too." : "Beeper is not connected.");
+  io.out(had ? "The Beeper token is removed from this Mac, and every account is off. Beeper writes are off too. Your chat limits stay.\nRemove the token in Beeper too." : "Beeper is not connected.");
   return 0;
 }
 
 /** undefined: the owner did not connect Beeper. */
 export async function beeperStatus(files: BridgeFiles): Promise<BeeperStatus | undefined> {
   if (!existsSync(files.beeper)) return undefined;
+  const writes = beeperWritesOn(files);
   let accounts = 0;
   try {
     accounts = loadBeeperPolicy(files).accounts.size;
     await new BeeperClient(connected(files), AbortSignal.timeout(5_000)).accounts();
-    return { state: "available", accounts };
-  } catch { return { state: "unavailable", accounts }; }
+    return { state: "available", accounts, writes };
+  } catch { return { state: "unavailable", accounts, writes }; }
 }

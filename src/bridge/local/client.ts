@@ -4,7 +4,7 @@
  */
 import WebSocket, { type ClientOptions, type RawData } from "ws";
 import { BRIDGE_CLOSE, BRIDGE_LIMITS, BRIDGE_PROVIDERS_HEADER, BRIDGE_TIMEOUTS, BRIDGE_WS_PATH, BridgeError, PING, type BridgeErrorCode, type BridgeMode, type HelloMessage, type NegotiatedLimits, type ProviderCapability } from "../protocol.js";
-import { BEEPER_CAPABILITY } from "../beeper-contract.js";
+import { BEEPER_CAPABILITY, isBeeperWrite } from "../beeper-contract.js";
 import { announcedCapabilities, decodeFrame, encodeMessage, parseServerMessage, utf8Bytes, type RequestEnvelope } from "../validate.js";
 import { bridgeOrigin, type BridgeDevice } from "./device.js";
 import { errorMessage, type Dispatcher } from "./dispatch.js";
@@ -75,6 +75,10 @@ export function socketUrl(origin: string, staging = false): string {
 export function socketOptions(token: string): ClientOptions {
   return { headers: { Authorization: `Bearer ${token}` }, followRedirects: false, rejectUnauthorized: true, perMessageDeflate: false, handshakeTimeout: 10_000, maxPayload: BRIDGE_LIMITS.maxMessageBytes };
 }
+
+/** The capabilities as text to compare, without the switch for the Beeper writes: Beeper is always the read-only version. */
+const withoutWriteSwitch = (list: readonly ProviderCapability[]): string =>
+  JSON.stringify(list.map((c) => c.provider === BEEPER_CAPABILITY.provider ? { ...BEEPER_CAPABILITY, connection: c.connection } : c));
 
 const bytesOf = (data: RawData): Uint8Array => Array.isArray(data) ? Buffer.concat(data) : data instanceof ArrayBuffer ? new Uint8Array(data) : data;
 
@@ -202,6 +206,8 @@ export class BridgeClient {
       const paused = watchPause(this.deps.access);
       const work = new AbortController();
       const active = new Set<string>();
+      /** The IDs of the active Beeper writes. */
+      const writes = new Set<string>();
       let limits: NegotiatedLimits | null = null;
       let readyAt = 0;
       let ended = false;
@@ -247,18 +253,25 @@ export class BridgeClient {
         finish({ error: "BRIDGE_PAUSED" }, BRIDGE_CLOSE.paused);
         return true;
       };
-      /** The owner connected or disconnected Beeper, or changed the accounts from none to some or from some to none. Only a new hello can tell the server. */
+      /** The owner connected or disconnected Beeper, changed the accounts from none to some or from some to none, or turned the Beeper writes on or off. Only a new hello can tell the server. */
       const checkOwner = () => {
-        if (!checkPause() && limits && JSON.stringify(capabilities()) !== JSON.stringify(announced)) finish({}, BRIDGE_CLOSE.normal);
+        if (checkPause() || !limits) return;
+        if (JSON.stringify(capabilities()) === JSON.stringify(announced)) return;
+        // Only the switch for the writes changed. Beeper can have the message of an active write already, so its answer goes out first, and a later
+        // poll connects again. A write that did not call Beeper yet reads the switch itself (writeBeeper).
+        // This compares what the Mac has, not what the server accepts: with the switch off, a server that names only beeper/3 gets no Beeper at all.
+        if (writes.size && withoutWriteSwitch(dispatcher.capabilities) === withoutWriteSwitch(announced)) return;
+        finish({}, BRIDGE_CLOSE.normal);
       };
       /**
        * True when the request is for Beeper and the Beeper connection of this Mac is not the one in the hello. The poll can be late,
        * and until the next hello the server still applies the rules of the old connection. So each Beeper request checks it itself.
+       * The switch for the writes does not change the connection, whatever versions the server names. The dispatcher refuses a write while it is off.
        */
       const outdated = (request: RequestEnvelope): boolean => {
         if (request.provider !== BEEPER_CAPABILITY.provider) return false;
-        const connection = (list: readonly ProviderCapability[] | null) => list?.find((c) => c.provider === request.provider)?.connection;
-        return connection(capabilities()) !== connection(announced);
+        const connection = (list: readonly ProviderCapability[]) => list.find((c) => c.provider === request.provider)?.connection;
+        return connection(dispatcher.capabilities) !== connection(announced);
       };
       /** No data leaves the Mac. The client connects again, and the new hello tells the server. */
       const refuseOutdated = (request: RequestEnvelope) => {
@@ -274,16 +287,21 @@ export class BridgeClient {
       const alive = (ms: number) => { clearTimeout(peer); peer = setTimeout(() => finish({ error: "BRIDGE_OFFLINE" }), ms); };
 
       const answer = async (request: RequestEnvelope, agreed: NegotiatedLimits) => {
+        const write = request.provider === BEEPER_CAPABILITY.provider && isBeeperWrite(request.args as { op: string });
         active.add(request.id);
-        let text = await dispatcher.handle(request, work.signal, agreed);
+        if (write) writes.add(request.id);
+        let text = await dispatcher.handle(request, work.signal, agreed, announced.find((c) => c.provider === BEEPER_CAPABILITY.provider)?.version);
         active.delete(request.id);
+        writes.delete(request.id);
         if (ended) return;
         const refused = outdated(request);
         // The pause check is the last step before the answer leaves the Mac.
         if (checkPause()) return;
-        if (refused) return refuseOutdated(request);
+        // The result of a write goes out, also when the owner disconnected Beeper since: "try again" could send the message two times.
+        if (refused && !write) return refuseOutdated(request);
         if (utf8Bytes(text) > agreed.maxMessageBytes) text = errorMessage(request.id, "PAYLOAD_TOO_LARGE");
         socket.send(text);
+        if (refused) finish({}, BRIDGE_CLOSE.normal);
       };
 
       const onMessage = (data: RawData, isBinary: boolean) => {

@@ -4,13 +4,16 @@
  * again after each wait, before the reader gets the request and before an answer leaves. The deadline decides after the
  * policy, as the last step before the reader. A pause during a request ends it, also when the owner resumed since. An
  * answer that fails holds a fixed code and nothing else.
+ * A Beeper write is different after its one call to Beeper began: no deadline and no pause hides its result, because Beeper can have
+ * the message already. An answer without a known result says so, and it can never be tried again.
  */
 import { chatOfMessage, type ChatRef, type DigestEntry, type Message } from "../../messages/types.js";
-import { BEEPER_CAPABILITY, type BeeperOperation, type BeeperResult } from "../beeper-contract.js";
+import { parseBeeperChat } from "../../beeper/uri.js";
+import { BEEPER_CAPABILITY, BEEPER_WRITE_CAPABILITY, isBeeperWrite, type BeeperDraftReceipt, type BeeperOperation, type BeeperResult, type BeeperSent, type BeeperWriteOperation } from "../beeper-contract.js";
 import { BRIDGE_ERRORS, BridgeError, NEGOTIATED_LIMITS, type BridgeErrorCode, type NegotiatedLimits, type ProviderCapability, type RpcResponse } from "../protocol.js";
 import { encodeMessage, parseBeeperOperation, parseOperation, remainingMs, utf8Bytes, validateBeeperResult, validateWhatsAppResult, type RequestEnvelope } from "../validate.js";
 import { WHATSAPP_CAPABILITY, type WhatsAppOperation, type WhatsAppResult } from "../whatsapp-contract.js";
-import { readBeeper, type BeeperLocal } from "./beeper.js";
+import { readBeeper, writeBeeper, type BeeperLocal } from "./beeper.js";
 import { permits, watchPause, type ChatPolicy, type LocalAccess } from "./policy.js";
 import { readAttachment, type OperationRun, type WhatsAppLocal } from "./whatsapp.js";
 
@@ -23,6 +26,16 @@ export interface DispatchDeps {
   now?: () => number;
 }
 
+/** The codes that tell the result of a write that began. */
+const WRITE_RESULTS: ReadonlySet<BridgeErrorCode> = new Set(["WRITE_REFUSED", "DRAFT_EXISTS", "SEND_OUTCOME_UNKNOWN", "DRAFT_OUTCOME_UNKNOWN"]);
+
+/** The largest result that this write can have. A message ID has at most 500 characters, each with at most 3 bytes in JSON. */
+function largestResult(args: BeeperWriteOperation): BeeperDraftReceipt | BeeperSent {
+  const hash = "0".repeat(64);
+  return args.op === "createDraft" ? { chat: args.chat, accountId: parseBeeperChat(args.chat)!.account, hasDraft: true, draftFingerprint: hash, participantsHash: hash }
+    : { sent: true, chat: args.chat, messageId: "\uffff".repeat(500) };
+}
+
 export function errorMessage(id: string, code: BridgeErrorCode): string {
   return encodeMessage({ v: 1, type: "rpc_response", id, ok: false, error: { code, retryable: BRIDGE_ERRORS[code] } } satisfies RpcResponse);
 }
@@ -30,24 +43,27 @@ export function errorMessage(id: string, code: BridgeErrorCode): string {
 export class Dispatcher {
   constructor(private readonly deps: DispatchDeps) {}
 
-  /** What this Mac can serve now. A Mac without the WhatsApp reader whose owner connected Beeper, now or before, never serves WhatsApp. */
+  /** What this Mac can serve now, with the newest version of Beeper (announcedCapabilities in ../validate.ts). A Mac without the WhatsApp reader whose owner connected Beeper, now or before, never serves WhatsApp. While the owner has the Beeper writes off on this Mac, Beeper is the read-only version, which every server with Beeper knows. */
   get capabilities(): readonly ProviderCapability[] {
     const { whatsapp, beeper } = this.deps;
     const beeperOnly = beeper?.used() === true && whatsapp.setUp?.() === false;
     const connection = beeper?.serving() ?? null;
-    return [...(beeperOnly ? [] : [WHATSAPP_CAPABILITY]), ...(connection === null ? [] : [{ ...BEEPER_CAPABILITY, connection }])];
+    return [...(beeperOnly ? [] : [WHATSAPP_CAPABILITY]), ...(connection === null ? [] : [{ ...(beeper!.writesOn() ? BEEPER_WRITE_CAPABILITY : BEEPER_CAPABILITY), connection }])];
   }
 
-  /** The encoded answer to one request. It never throws. The caller stops it with `stop`. `limits`: those of the handshake. */
-  async handle(request: RequestEnvelope, stop: AbortSignal, limits: Pick<NegotiatedLimits, "maxMessageBytes" | "maxAttachmentBytes"> = NEGOTIATED_LIMITS): Promise<string> {
+  /** The encoded answer to one request. It never throws. The caller stops it with `stop`. `limits`: those of the handshake. `beeperVersion`: the version of Beeper in the hello. Without it, Beeper is read-only. */
+  async handle(request: RequestEnvelope, stop: AbortSignal, limits: Pick<NegotiatedLimits, "maxMessageBytes" | "maxAttachmentBytes"> = NEGOTIATED_LIMITS, beeperVersion: number = BEEPER_CAPABILITY.version): Promise<string> {
     const accepted = performance.now();
     const paused = watchPause(this.deps.access);
     const open = () => { if (paused()) throw new BridgeError("BRIDGE_PAUSED"); };
     const policy = (): ChatPolicy => { open(); return this.deps.access.policy(); };
+    /** The write whose call to Beeper began. */
+    let write: "createDraft" | "sendDraft" | "sendMessage" | undefined;
     try {
       const beeper = request.provider === BEEPER_CAPABILITY.provider ? parseBeeperOperation(request.tool, request.args).args : null;
       const whatsapp = beeper ? null : parseOperation(request.provider, request.tool, request.args).args;
       const args = (beeper ?? whatsapp)!;
+      if (beeper && isBeeperWrite(beeper) && beeperVersion < BEEPER_WRITE_CAPABILITY.version) throw new BridgeError("FORBIDDEN_OPERATION");
       const ms = remainingMs(args, request.deadlineMs, (this.deps.now ?? Date.now)());
       let end = accepted + ms;
       const deadline = new AbortController();
@@ -61,22 +77,29 @@ export class Dispatcher {
         const within = (total: number) => { end = Math.min(end, accepted + total); clearTimeout(timer); timer = start(); check(); };
         const response = (result: WhatsAppResult | BeeperResult): RpcResponse => ({ v: 1, type: "rpc_response", id: request.id, ok: true, result });
         const room = (result: WhatsAppResult) => limits.maxMessageBytes - utf8Bytes(JSON.stringify(response(result)));
-        const result = await untilAborted<WhatsAppResult | BeeperResult>(signal, () => beeper ? this.beeper(beeper, signal, () => { check(); open(); }) : this.run(whatsapp!, { signal, left, check, within, room, maxAttachmentBytes: limits.maxAttachmentBytes }, policy));
+        // After the write, a limit of the server must not hide its result. So an answer that could be too large stops the write before it begins.
+        if (beeper && isBeeperWrite(beeper)) encodeMessage(response(largestResult(beeper)), limits.maxMessageBytes);
+        const result = await untilAborted<WhatsAppResult | BeeperResult>(signal, () => beeper ? this.beeper(beeper, signal, () => { check(); open(); }, beeperVersion, (op) => { write = op; }) : this.run(whatsapp!, { signal, left, check, within, room, maxAttachmentBytes: limits.maxAttachmentBytes }, policy), () => write !== undefined);
         const text = encodeMessage(response(result), limits.maxMessageBytes);
-        check();
+        if (!write) check();
         return text;
       } finally { clearTimeout(timer); }
     } catch (error) {
       // Any other error comes from the reader or the extractor. Its text can hold a path or a name, so it stays here.
-      return errorMessage(request.id, error instanceof BridgeError ? error.code : "SOURCE_UNAVAILABLE");
+      const code = error instanceof BridgeError ? error.code : "SOURCE_UNAVAILABLE";
+      return errorMessage(request.id, !write || WRITE_RESULTS.has(code) ? code : write === "createDraft" ? "DRAFT_OUTCOME_UNKNOWN" : "SEND_OUTCOME_UNKNOWN");
     }
   }
 
-  /** One Beeper read. It checks the pause, the policy and the connection itself, before and after each call to Beeper. */
-  private async beeper(args: BeeperOperation, signal: AbortSignal, check: () => void): Promise<BeeperResult> {
+  /** One Beeper operation. It checks the pause, the policy and the connection itself, before and after each call to Beeper. */
+  private async beeper(args: BeeperOperation, signal: AbortSignal, check: () => void, version: number, began: (op: "createDraft" | "sendDraft" | "sendMessage") => void): Promise<BeeperResult> {
     check();
     if (!this.deps.beeper) throw new BridgeError("SOURCE_UNAVAILABLE");
-    const result = await readBeeper(this.deps.beeper, args, { signal, check });
+    if (isBeeperWrite(args)) {
+      const written = await writeBeeper(this.deps.beeper, args, { signal, check, now: this.deps.now ?? Date.now, began: () => began(args.op) });
+      return validateBeeperResult(args, written);
+    }
+    const result = await readBeeper(this.deps.beeper, args, { signal, check }, version);
     check();
     return checked(() => validateBeeperResult(args, result));
   }
@@ -165,11 +188,11 @@ function allowed(args: WhatsAppOperation, result: WhatsAppResult, policy: ChatPo
   }
 }
 
-/** The reader cannot stop a query, so a late answer is dropped here. */
-async function untilAborted<T>(signal: AbortSignal, work: () => Promise<T>): Promise<T> {
+/** The reader cannot stop a query, so a late answer is dropped here. `begun`: a write began, so its own result is the answer. The signal ends its call too. */
+async function untilAborted<T>(signal: AbortSignal, work: () => Promise<T>, begun: () => boolean): Promise<T> {
   signal.throwIfAborted();
   let abort!: () => void;
-  const stopped = new Promise<never>((_, reject) => { abort = () => reject(signal.reason as Error); });
+  const stopped = new Promise<never>((_, reject) => { abort = () => { if (!begun()) reject(signal.reason as Error); }; });
   signal.addEventListener("abort", abort, { once: true });
   try { return await Promise.race([work(), stopped]); }
   finally { signal.removeEventListener("abort", abort); }

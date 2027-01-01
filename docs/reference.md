@@ -1029,7 +1029,8 @@ JSON and pipe output keep the stored timestamps, even with `--utc`.
 | `bridge beeper accounts [<id>... \| --none]` | Show the Beeper accounts. With IDs, choose the accounts that agents can read. This replaces the choice. `--none` turns all accounts off. |
 | `bridge beeper chats [<words>]` | Show the ID of each chat of the chosen accounts, for the local limits. |
 | `bridge beeper connect [--url <origin>]` | Connect the local Beeper API. The command asks for the token. |
-| `bridge beeper disconnect` | Remove the Beeper token from this Mac, and turn all accounts off. |
+| `bridge beeper disconnect` | Remove the Beeper token from this Mac, and turn all accounts and the writes off. |
+| `bridge beeper writes <on \| off \| status>` | Permit Beeper drafts and sends on this Mac, or refuse them. The default is off. |
 | `bridge disconnect [--local-only]` | Stop the background service and each bridge process of this Warden folder, revoke this Mac in Hosted Warden, remove the service, then remove the token and the local status from this Mac. `--local-only` does not revoke the token in Hosted Warden. Hosted Warden can then still accept the token until you revoke the device in Integrations. |
 | `bridge pair [--url <origin>] [--label <name>]` | Pair this Mac, then install and start its background service. The command asks for the token. On macOS, the service starts again when you log in. `--label` sets the name that Hosted Warden shows. |
 | `bridge pause` | Stop all bridge access to this Mac. |

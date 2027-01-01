@@ -65,6 +65,7 @@ export const HELP_GROUPS: [heading: string, entries: HelpEntry[]][] = [
     ["bridge beeper chats", "Show the chat IDs for the local limits", "[<words>]"],
     ["bridge beeper connect", "Connect to Beeper. It asks for the token", "[--url <origin>]"],
     ["bridge beeper disconnect", "Remove the Beeper token from this Mac"],
+    ["bridge beeper writes", "Permit drafts and sends. Default: off", "<on | off | status>"],
     ["bridge disconnect", "Revoke Mac, remove its token and service", "[--local-only (does not revoke)]"],
     ["bridge pair", "Pair this Mac and start its service", "[--url <origin>]", "[--label <name>]"],
     ["bridge pause", "Stop all bridge access to this Mac"],

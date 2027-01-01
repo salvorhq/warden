@@ -1,7 +1,7 @@
 import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes } from "node:crypto";
 import { chmodSync, closeSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, rmSync, writeSync } from "node:fs";
 import { join } from "node:path";
-import type { AgentRow, AgentStore } from "../agents.js";
+import type { AgentRow, AgentStore, AgentWebhookRow } from "../agents.js";
 import type { AgentSettings, AgentSettingsInput, AgentSettingsSaved } from "../ports/admin.js";
 import { AgentSettingsChangedError, AgentSettingsError } from "../ports/admin.js";
 import { ApprovalHoldError, approvalHoldSeconds, maxApprovalHold } from "../approval-hold.js";
@@ -68,10 +68,8 @@ function open(key: Buffer, id: string, sealed: string): Opened {
  * The state of the settings that a save or a removal belongs to. No part of it is a time. The hash of the token is random for each agent, so a new
  * agent with the same ID gives another value. A new token does too: the owner then loads the page again. Each seal also has its own random part.
  */
-const revisionOf = (tokenHash: string, agent: AgentRow, row: WebhookRow | undefined): string =>
+const revisionOf = (tokenHash: string, agent: AgentRow, row: AgentWebhookRow | undefined): string =>
   createHash("sha256").update(JSON.stringify([tokenHash, agent.approval_hold_s ?? null, row?.id ?? null, row?.sealed ?? null, row?.allow_private ?? null])).digest("base64url").slice(0, 22);
-
-interface WebhookRow { agent: string; id: string; sealed: string; allow_private: number }
 
 /** Printable ASCII with no space, so a secret passes through each header, file and form unchanged. */
 const SECRET = /^[\x21-\x7e]{32,256}$/;
@@ -87,15 +85,11 @@ export interface WebhookTarget { url: URL; secret: string; allowPrivate: boolean
 export class WebhookStore {
   constructor(private readonly deps: { db: SqlDatabase; dir: string; agents: AgentStore; outcomes: RequestOutcomes; now?: () => Date; resolve?: ResolveHost | undefined }) {}
 
-  private row(agent: string): WebhookRow | undefined {
-    return statement(this.deps.db, "SELECT agent, id, sealed, allow_private FROM agent_webhooks WHERE agent = ?").get(agent) as WebhookRow | undefined;
-  }
-  private revision(agent: AgentRow, row: WebhookRow | undefined): string {
-    const { token_hash } = statement(this.deps.db, "SELECT token_hash FROM agents WHERE id = ?").get(agent.id) as { token_hash: string };
-    return revisionOf(token_hash, agent, row);
+  private row(agent: string): AgentWebhookRow | undefined {
+    return statement(this.deps.db, "SELECT id, sealed, allow_private FROM agent_webhooks WHERE agent = ?").get(agent) as AgentWebhookRow | undefined;
   }
   /** null: the key or the row is missing or damaged. */
-  private opened(row: WebhookRow): Opened | null {
+  private opened(row: AgentWebhookRow): Opened | null {
     try { return open(keyIn(this.deps.dir, false), row.id, row.sealed); } catch { return null; }
   }
 
@@ -107,7 +101,7 @@ export class WebhookStore {
 
   /** For one attempt. The ID of a webhook stays when its agent gets another ID. undefined: the webhook is gone. null: Warden cannot read it. */
   target(id: string): WebhookTarget | null | undefined {
-    const row = statement(this.deps.db, "SELECT agent, id, sealed, allow_private FROM agent_webhooks WHERE id = ?").get(id) as WebhookRow | undefined;
+    const row = statement(this.deps.db, "SELECT id, sealed, allow_private FROM agent_webhooks WHERE id = ?").get(id) as AgentWebhookRow | undefined;
     if (!row) return undefined;
     const value = this.opened(row);
     try { return value && { url: parseWebhookUrl(value.url), secret: value.secret, allowPrivate: row.allow_private === 1 }; } catch { return null; }
@@ -115,12 +109,13 @@ export class WebhookStore {
 
   /** The secret is never in the answer. */
   settings(agent: string): AgentSettings | undefined {
-    const found = this.deps.agents.get(agent);
-    if (!found) return undefined;
-    const row = this.row(agent);
+    // One read for all parts. With more reads, the settings of an agent could get the revision of the agent that replaced it.
+    const read = this.deps.agents.withWebhook(agent);
+    if (!read) return undefined;
+    const { agent: found, tokenHash, webhook: row } = read;
     const value = row ? this.opened(row) : null;
-    return { hold: found.approval_hold_s ?? null, holdInUse: approvalHoldSeconds(found), maxHold: maxApprovalHold(found),
-      webhook: row ? { url: value?.url ?? null, allowPrivate: row.allow_private === 1, readable: value !== null } : null, revision: this.revision(found, row) };
+    return { agent: found, hold: found.approval_hold_s ?? null, holdInUse: approvalHoldSeconds(found), maxHold: maxApprovalHold(found),
+      webhook: row ? { url: value?.url ?? null, allowPrivate: row.allow_private === 1, readable: value !== null } : null, revision: revisionOf(tokenHash, found, row) };
   }
 
   /**
@@ -188,11 +183,11 @@ export class WebhookStore {
 
   /** Call it in the transaction of the change. */
   private assertRevision(agent: string, revision: string): void {
-    const found = this.deps.agents.get(agent);
-    if (!found || this.revision(found, this.row(agent)) !== revision) throw new AgentSettingsChangedError();
+    const now = this.deps.agents.withWebhook(agent);
+    if (!now || revisionOf(now.tokenHash, now.agent, now.webhook) !== revision) throw new AgentSettingsChangedError();
   }
 
-  private drop(row: WebhookRow): void {
+  private drop(row: AgentWebhookRow): void {
     this.deps.outcomes.cancel(row.id);
     statement(this.deps.db, "DELETE FROM agent_webhooks WHERE id = ?").run(row.id);
   }

@@ -715,13 +715,18 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
   const answeredUrl = (ok: string, form: URLSearchParams | null) => form?.get("return_to") === "/" ? `/?ok=${ok}` : approvalsUrl(ok, sortOf(form));
 
   const agentsList = async (c: OwnerContext, status: number, flash: Page["flash"], extra: { created?: CreatedAgent; form?: AgentForm; settingsForm?: AgentSettingsForm; secret?: AgentSettingsView["secret"] } = {}) => {
-    const agents = await admin.agents.list();
+    const listed = await admin.agents.list();
     const settings = new Map<string, AgentSettings>();
-    if (admin.agents.settings) for (const { id } of agents) {
+    if (admin.agents.settings) for (const { id } of listed) {
       const own = await admin.agents.settings(id);
       if (own) settings.set(id, own);
     }
-    return c.show(status, "Agents", "agents", agentsPage(agents, await admin.rules.list(), c.csrf, now(), extra.created, extra.form, opts.mcpUrl, await knownAgents(), hosted, await recentAudit(AUDIT_SCAN),
+    // Another process can replace an agent between the reads. The page then shows the agent of the settings, so its name and its revision fit.
+    // A host with its own names (known) keeps them: the settings have only the stored name.
+    const shown = <T extends AgentIdentity>(agent: T): T | AgentSettings["agent"] => admin.agents.known ? agent : settings.get(agent.id)?.agent ?? agent;
+    const agents = listed.map(shown);
+    const known = (await knownAgents()).map(shown);
+    return c.show(status, "Agents", "agents", agentsPage(agents, await admin.rules.list(), c.csrf, now(), extra.created, extra.form, opts.mcpUrl, known, hosted, await recentAudit(AUDIT_SCAN),
       { settings, ...(extra.settingsForm ? { form: extra.settingsForm } : {}), ...(extra.secret ? { secret: extra.secret } : {}) }), flash);
   };
   /** A refusal of an agent command. The owner is checked again before the page reads its data. */

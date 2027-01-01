@@ -40,6 +40,9 @@ interface DbRow {
   approval_hold_s: number | null;
 }
 
+/** The stored webhook of an agent. `sealed`: only the WebhookStore can open it. */
+export interface AgentWebhookRow { id: string; sealed: string; allow_private: number }
+
 const COLUMNS = "id, approval_mode, native_approval, chat_approval, prompt_wait_s, created_at, label, client, approval_hold_s";
 const ID = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
@@ -146,6 +149,20 @@ export class AgentStore {
       | DbRow
       | undefined;
     return r ? this.row(r) : undefined;
+  }
+
+  /**
+   * The agent, the hash of its token and its webhook. One statement reads them, so they are always of one agent, also when another process
+   * replaces the agent at the same time. The hash is only for the revision of the settings. It never leaves Warden.
+   */
+  withWebhook(id: string): { agent: AgentRow; tokenHash: string; webhook: AgentWebhookRow | undefined } | undefined {
+    const r = statement(this.db, `SELECT ${COLUMNS}, token_hash, webhook_id, sealed, allow_private FROM agents
+      LEFT JOIN (SELECT agent AS webhook_agent, id AS webhook_id, sealed, allow_private FROM agent_webhooks) ON webhook_agent = agents.id WHERE agents.id = ?`).get(id) as
+      | DbRow & { token_hash: string; webhook_id: string | null; sealed: string; allow_private: number }
+      | undefined;
+    if (!r) return undefined;
+    const { token_hash, webhook_id, sealed, allow_private, ...agent } = r;
+    return { agent: this.row(agent), tokenHash: token_hash, webhook: webhook_id === null ? undefined : { id: webhook_id, sealed, allow_private } };
   }
 
   list(): AgentRow[] {

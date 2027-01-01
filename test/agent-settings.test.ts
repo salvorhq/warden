@@ -160,6 +160,31 @@ describe("the web app", () => {
     expect(app.webhooks!.settings("bot")).toMatchObject({ hold: null, webhook: { url: URL_1 } });
   });
 
+  it.each([["before the settings are read", 1, "Second agent"], ["after the settings are read", 2, "First agent"]] as const)("an agent that is replaced %s: the page shows the name and the revision of one agent", async (_name, call, shown) => {
+    app.agents.remove("bot");
+    app.agents.add("bot", { label: "First agent" });
+    const first = revision();
+    const list = app.agents.list.bind(app.agents);
+    let calls = 0;
+    vi.spyOn(app.agents, "list").mockImplementation(() => {
+      const replace = () => { app.agents.remove("bot"); app.agents.add("bot", { label: "Second agent" }); };
+      calls++;
+      if (call === 2 && calls === 2) replace();
+      const rows = list();
+      if (call === 1 && calls === 1) replace();
+      // The first list has the first agent, and the list of the names has the second one, or the other way round.
+      return rows;
+    });
+    const { body } = await send("GET", "/agents");
+    vi.mocked(app.agents.list).mockRestore();
+    expect(calls).toBeGreaterThanOrEqual(2);
+    const second = revision();
+    const dialog = /<dialog id="settings-bot"[\s\S]*?<\/dialog>/.exec(body)![0];
+    expect(dialog).toContain(`Settings for ${shown}`);
+    expect(dialog).toContain(`name="revision" value="${shown === "First agent" ? first : second}"`);
+    expect(body).not.toContain(shown === "First agent" ? "Second agent" : "First agent");
+  });
+
   it("two pages that change only the wait: the second one gets 409, and the first value stays", async () => {
     const old = revision();
     expect((await settings({ revision: old, approval_hold: "5" })).status).toBe(303);

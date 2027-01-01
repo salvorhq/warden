@@ -41,11 +41,10 @@ export class RequestOutcomes implements OutcomeSink {
     private readonly log: (line: string) => void = (line) => { try { console.error(line); } catch { /* Diagnostics must not change a decision. */ } }) {}
 
   record(request: { id: string; agent: string; created_at: string }, status: OutcomeStatus, resolvedAt: string): void {
-    const event_id = `evt_${randomBytes(18).toString("base64url")}`;
-    const body: OutcomeBody = { event_id, request_id: request.id, agent_id: request.agent, status, resolved_at: resolvedAt };
-    const event: BacklogEvent = { event_id, status, body: JSON.stringify(body), recorded_at: this.now().toISOString(), webhook_id: null };
+    let made: BacklogEvent | undefined;
     // A nested transaction: a failure of the outbox takes back its own write only, and the decision still commits.
     try {
+      const event = made = this.make(request, status, resolvedAt);
       this.db.transaction(() => {
         if (!this.knows(request)) return;
         event.webhook_id = this.webhookOf(request.agent);
@@ -54,8 +53,15 @@ export class RequestOutcomes implements OutcomeSink {
     } catch (error) {
       // SQLite took back the whole decision, such as on a full disk. An event would then tell of a decision that is not stored.
       if (!this.db.inTransaction) throw error;
-      this.keep(request.id, event);
+      if (made) this.keep(request.id, made);
+      else this.log("[warden] request outcome: the event could not be made, and it is lost");
     }
+  }
+
+  private make(request: { id: string; agent: string }, status: OutcomeStatus, resolvedAt: string): BacklogEvent {
+    const event_id = `evt_${randomBytes(18).toString("base64url")}`;
+    const body: OutcomeBody = { event_id, request_id: request.id, agent_id: request.agent, status, resolved_at: resolvedAt };
+    return { event_id, status, body: JSON.stringify(body), recorded_at: this.now().toISOString(), webhook_id: null };
   }
 
   /** The event waits on its request until recover(). After a failed lookup its webhook is not known. It then goes to no webhook, because a later one must not get it. */
@@ -67,7 +73,11 @@ export class RequestOutcomes implements OutcomeSink {
         if (statement(this.db, "UPDATE pending_requests SET outcome_backlog = ? WHERE id = ?").run(JSON.stringify(kept), requestId).changes !== 1) throw new Error("The outcome of the request is not stored.");
       })();
       this.log("[warden] request outcome: the outbox failed, and the event waits on its request");
-    } catch { this.log("[warden] request outcome: the outbox failed, and the event is lost"); }
+    } catch (error) {
+      // As in record(): the decision is gone too, so the caller must get the error that ended it.
+      if (!this.db.inTransaction) throw error;
+      this.log("[warden] request outcome: the outbox failed, and the event is lost");
+    }
   }
 
   /** false: a removed agent, or another agent that got its ID later. It must not learn of the request. */
@@ -114,6 +124,15 @@ export class RequestOutcomes implements OutcomeSink {
   }
   after(seq: number, limit = 100): OutcomeEvent[] {
     return statement(this.db, `SELECT ${EVENT} FROM request_outcomes WHERE seq > ? ORDER BY seq LIMIT ?`).all(seq, limit) as OutcomeEvent[];
+  }
+
+  /**
+   * True while the agent that made the request is still there, also under a new ID. An event with an open attempt stays after the removal of its
+   * agent, for the webhook and the audit log. Another agent can have the ID then, and it must not hear of the request.
+   */
+  hasAgent(event: Pick<OutcomeEvent, "agent" | "request_id">): boolean {
+    const request = statement(this.db, "SELECT created_at FROM pending_requests WHERE id = ?").get(event.request_id) as { created_at: string } | undefined;
+    return request !== undefined && this.knows({ agent: event.agent, created_at: request.created_at });
   }
 
   /** The agents with an event whose next attempt is due, the oldest event first. Read only, so an idle server takes no write lock. */

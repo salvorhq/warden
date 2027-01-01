@@ -63,8 +63,10 @@ export class OutcomeDispatcher {
     this.guard("the backlog is not moved yet", () => { this.deps.outcomes.recover(); });
     this.guard("the notifications failed", () => {
       for (const event of this.deps.outcomes.after(this.cursor)) {
+        // Before the cursor moves: after a failed read, the next round tries this event again.
+        const known = this.deps.outcomes.hasAgent(event);
         this.cursor = event.seq;
-        this.deps.notify(event);
+        if (known) this.deps.notify(event);
       }
     });
     this.guard("the webhooks failed", () => {

@@ -10,7 +10,7 @@ import { openDb } from "../src/db.js";
 import { PendingStore } from "../src/pending.js";
 import { AgentSettingsChangedError, AgentSettingsError } from "../src/ports/admin.js";
 import { RequestOutcomes, RETRY_AFTER_MS } from "../src/request-outcomes.js";
-import { OutcomeDispatcher, type DispatcherOptions } from "../src/runtime/outcome-dispatcher.js";
+import { OutcomeDispatcher, type DispatcherDeps, type DispatcherOptions } from "../src/runtime/outcome-dispatcher.js";
 import { classifyAddress, parseWebhookUrl, permitted, resultOf, WebhookUrlError } from "../src/runtime/webhook-target.js";
 import { signatureOf, WebhookStore } from "../src/runtime/webhooks.js";
 import { receiver, type Answer } from "./helpers/webhook-receiver.js";
@@ -36,13 +36,18 @@ function setup(resolve: (host: string) => Promise<string[]> = async () => ["127.
   const webhooks = new WebhookStore({ db, dir: join(dir, "webhooks"), agents, outcomes, now, resolve: (host) => lookup.resolve(host) });
   const audit = new SqliteAuditLog(db);
   const told: unknown[] = [];
-  const dispatcher = (options: DispatcherOptions = {}) => {
-    const made = new OutcomeDispatcher({ outcomes, webhooks, audit, transaction: (work) => db.transaction(work).immediate(), notify: (event) => { told.push([event.agent, event.request_id, event.status]); }, expire: () => undefined },
+  const dispatcher = (options: DispatcherOptions = {}, notify: DispatcherDeps["notify"] = (event) => { told.push([event.agent, event.request_id, event.status]); }) => {
+    const made = new OutcomeDispatcher({ outcomes, webhooks, audit, transaction: (work) => db.transaction(work).immediate(), notify, expire: () => undefined },
       { resolve: (host) => lookup.resolve(host), now, ...options });
     cleanup.push(() => made.close());
     return made;
   };
-  const record = (id = "req_a", status: "approved" | "denied" | "expired" = "approved", agent = "bot") => outcomes.record({ id, agent, created_at: now().toISOString() }, status, now().toISOString());
+  const record = (id = "req_a", status: "approved" | "denied" | "expired" = "approved", agent = "bot") => {
+    const at = now().toISOString();
+    // The notification looks for the request, as in the real store.
+    db.prepare("INSERT OR IGNORE INTO pending_requests (id, agent, purpose, created_at, expires_at) VALUES (?, ?, 'A fictional purpose', ?, ?)").run(id, agent, at, at);
+    outcomes.record({ id, agent, created_at: at }, status, at);
+  };
   const rows = () => db.prepare("SELECT webhook_state AS state, attempts, event_id, body, agent FROM request_outcomes ORDER BY seq").all() as Array<{ state: string; attempts: number; event_id: string; body: string; agent: string }>;
   const later = (ms: number) => { clock.now = new Date(clock.now.getTime() + ms); };
   const entries = () => audit.tail(100).map((row) => row.entry).filter((entry) => entry.tool === "webhook_delivery");
@@ -419,6 +424,34 @@ describe("the attempts", () => {
     expect(next.told).toEqual([["bot", id, "approved"]]);
   });
 
+  it.each([["removed", false], ["removed, and a new agent has its ID", true]] as const)("a second dispatcher tells nobody of an event whose agent is %s, and the open attempt keeps its entry", async (_name, reused) => {
+    let answer!: () => void;
+    const held = new Promise<void>((resolve) => { answer = resolve; });
+    const s = await delivery(() => held.then(() => 200));
+    const heard: string[] = [];
+    const other = s.dispatcher({ ca: s.hook.ca }, (event) => { heard.push(event.request_id); });
+    s.record("req_old");
+    s.d.tick();
+    await vi.waitFor(() => expect(s.hook.got).toHaveLength(1));
+    expect(s.told).toEqual([["bot", "req_old", "approved"]]);
+    // The clock stands still, so the time of the event cannot tell the agents apart.
+    s.agents.remove("bot");
+    if (reused) s.agents.add("bot");
+    other.tick(); await other.idle();
+    expect(heard).toEqual([]);
+    expect(s.rows()).toMatchObject([{ state: "waiting", attempts: 1 }]);
+    answer();
+    await s.d.idle();
+    expect(s.rows()).toMatchObject([{ state: "delivered", attempts: 1 }]);
+    expect(attempts(s)).toEqual([["req_old", 1, "delivered"]]);
+    if (!reused) return;
+    // The new agent hears of its own requests.
+    s.later(1_000);
+    s.record("req_new");
+    other.tick(); await other.idle();
+    expect(heard).toEqual(["req_new"]);
+  });
+
   it("an error of the notifications does not stop the webhook", async () => {
     const s = await delivery();
     vi.spyOn(console, "error").mockImplementation(() => undefined);
@@ -576,6 +609,40 @@ describe("the settings", () => {
     expect(s.webhooks.settings("bot")!.hold).toBeNull();
   });
 
+  it("when another process replaces the agent between two reads of the settings, a save with that revision never changes the new agent", async () => {
+    const s = setup();
+    const second = openDb(s.path);
+    cleanup.push(() => second.close());
+    const others = new AgentStore(second, { now: () => s.clock.now });
+    let replace = false;
+    // The replacement comes directly after the first read that finds the agent.
+    const db = new Proxy(s.db, { get: (target, key) => {
+      if (key === "prepare") return (sql: string) => {
+        const made = target.prepare(sql);
+        return new Proxy(made, { get: (stmt, name) => {
+          const value = Reflect.get(stmt, name, stmt) as unknown;
+          if (typeof value !== "function") return value;
+          return (...args: unknown[]) => {
+            const result = (value as (...a: unknown[]) => unknown).apply(stmt, args);
+            if (replace && name === "get") { replace = false; others.remove("bot"); others.add("bot"); }
+            return result;
+          };
+        } });
+      };
+      const value = Reflect.get(target, key, target) as unknown;
+      return typeof value === "function" ? value.bind(target) as unknown : value;
+    } });
+    const webhooks = new WebhookStore({ db, dir: join(dir, "webhooks"), agents: new AgentStore(db, { now: () => s.clock.now }), outcomes: s.outcomes });
+    const before = webhooks.settings("bot")!.revision;
+    replace = true;
+    const { revision } = webhooks.settings("bot")!;
+    expect(replace).toBe(false);
+    expect(revision).toBe(before);
+    expect(webhooks.settings("bot")!.revision).not.toBe(before);
+    await expect(webhooks.save("bot", { hold: 3, revision })).rejects.toThrow(AgentSettingsChangedError);
+    expect(webhooks.settings("bot")!.hold).toBeNull();
+  });
+
   it.each(["short", "x".repeat(257), `${"x".repeat(32)} y`, `${"x".repeat(32)}\n`, `${"x".repeat(32)}é`])("refuses the secret %#", async (webhookSecret) => {
     const s = setup();
     await expect(s.webhooks.save("bot", { webhookUrl: "https://hooks.example.test/", webhookSecret, allowPrivate: true })).rejects.toMatchObject({ field: "webhook_secret" });
@@ -585,7 +652,7 @@ describe("the settings", () => {
     const s = setup();
     await expect(s.webhooks.save("bot", { hold: 56, webhookUrl: "https://hooks.example.test/", allowPrivate: true })).rejects.toMatchObject({ field: "approval_hold" });
     await expect(s.webhooks.save("bot", { hold: 5, webhookUrl: "https://hooks.example.test/", allowPrivate: true }, () => { throw new Error("ended"); })).rejects.toThrow("ended");
-    expect(s.webhooks.settings("bot")).toEqual({ hold: null, holdInUse: 10, maxHold: 55, webhook: null, revision: expect.any(String) });
+    expect(s.webhooks.settings("bot")).toEqual({ agent: s.agents.get("bot"), hold: null, holdInUse: 10, maxHold: 55, webhook: null, revision: expect.any(String) });
     expect(existsSync(join(dir, "webhooks"))).toBe(false);
   });
 

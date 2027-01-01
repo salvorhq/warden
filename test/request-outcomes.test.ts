@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,6 +9,11 @@ import { hostedApp } from "./helpers/hosted-app.js";
 import { fakeGoogle } from "./helpers/fake-google-fetch.js";
 
 /** HAR-144: which change of a request makes an event, and that a problem of the outbox never stops an answer. */
+// Each test uses the real function. One test makes the ID of an event fail.
+vi.mock("node:crypto", async (original) => {
+  const real = await original<typeof import("node:crypto")>();
+  return { ...real, randomBytes: vi.fn(real.randomBytes) };
+});
 const A = "vault://person/dob";
 const B = "vault://home/address";
 const HOUR = 3_600_000;
@@ -179,6 +185,36 @@ describe("a problem of the outbox", () => {
     expect(s.app.pending.get(id)!.items[0]!.state).toBe(answer === "deny" ? "denied" : "approved_once");
     expect(log.mock.calls.join()).toContain("the event is lost");
     expect(log.mock.calls.join()).not.toMatch(/MARKER|vault:|disk/);
+  });
+
+  it.each([["event ID", "allow_once"], ["event ID", "deny"], ["time of the event", "allow_once"], ["time of the event", "deny"]] as const)("a failure to make the %s stops no decision: %s", (part, answer) => {
+    const s = setup();
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const id = s.ask(A);
+    const fail = vi.fn(() => { throw new Error("MARKER-FAILURE"); });
+    const real = vi.mocked(randomBytes).getMockImplementation()!;
+    if (part === "event ID") vi.mocked(randomBytes).mockImplementation(((size: number) => size === 18 ? fail() : (real as (size: number) => Buffer)(size)) as never);
+    else Object.assign(s.app.outcomes!, { now: fail });
+    try { s.app.owner.decide(id, answer); } finally { vi.mocked(randomBytes).mockImplementation(real as never); }
+    expect(fail).toHaveBeenCalledTimes(1);
+    expect(s.app.pending.get(id)!.items[0]!.state).toBe(answer === "deny" ? "denied" : "approved_once");
+    expect(s.app.outcomes!.recover()).toBe(0);
+    expect(s.events()).toEqual([]);
+    expect(log.mock.calls).toEqual([["[warden] request outcome: the event could not be made, and it is lost"]]);
+  });
+
+  it.each(["allow_once", "deny"] as const)("when the database takes back the whole decision during the backlog update, the caller gets its first error: %s", (answer) => {
+    const s = setup();
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    broken(s);
+    s.app.db.exec("CREATE TRIGGER broken_too BEFORE UPDATE OF outcome_backlog ON pending_requests BEGIN SELECT RAISE(ROLLBACK, 'full'); END");
+    const id = s.ask(A);
+    expect(() => s.app.owner.decide(id, answer)).toThrow(/^full$/);
+    expect(log).not.toHaveBeenCalled();
+    s.app.db.exec("DROP TRIGGER broken; DROP TRIGGER broken_too");
+    expect(s.app.pending.get(id)!.items[0]!.state).toBe("pending");
+    expect(s.app.outcomes!.recover()).toBe(0);
+    expect(s.events()).toEqual([]);
   });
 
   it("when the database takes back the whole decision, no event tells of it", () => {

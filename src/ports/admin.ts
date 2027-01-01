@@ -47,9 +47,10 @@ export interface AgentsAdmin {
   removeWebhook?(id: string, revision: string): Promise<boolean>;
 }
 
-/** `hold`: null is the default. `holdInUse`: with the limit of the client. `webhook.url`: null when Warden cannot read the stored webhook. The secret is never here.
+/** `agent`: the agent of these settings, from the same read. `hold`: null is the default. `holdInUse`: with the limit of the client. `webhook.url`: null when Warden cannot read the stored webhook. The secret is never here.
  * `revision`: names this agent and this state of its settings. A new agent with the same ID, a new token, and each change of the wait or the webhook gives another one. */
 export interface AgentSettings {
+  agent: AgentRow;
   hold: number | null; holdInUse: number; maxHold: number;
   webhook: { url: string | null; allowPrivate: boolean; readable: boolean } | null;
   revision: string;

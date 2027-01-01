@@ -1107,10 +1107,10 @@ describe("the announcement to the server", () => {
     expect((await server.beeper("beeper_read_messages", read())).messages).toHaveLength(1);
   });
 
-  it("gives the result of a write that began when the owner turns the writes off during it, and only then connects again", async () => {
+  it.each([["beeper/2 and beeper/3", undefined], ["only beeper/3", "whatsapp/1,beeper/3"]])("gives the result of a write that began when the owner turns the writes off during it, and only then connects again, to a server with %s", async (_name, offer) => {
     await connect("telegram");
     await writes("on");
-    const { server } = await online();
+    const { server } = await online({ providers: offer });
     await server.until(() => server.peers.length === 1);
     let release!: () => void;
     const held = new Promise<void>((resolve) => { release = resolve; });
@@ -1120,19 +1120,50 @@ describe("the announcement to the server", () => {
     const first = server.sendBeeper("beeper_send_message", message()).answer;
     await vi.waitFor(() => expect(posts()).toBe(1));
     // This one waits for the first one, because it is in the same chat.
+    const inOrder = vi.spyOn(BeeperWrites.prototype, "inOrder");
+    cleanups.push(() => inOrder.mockRestore());
     const queued = server.sendBeeper("beeper_send_message", message({ text: "Second" })).answer;
+    await vi.waitFor(() => expect(inOrder).toHaveBeenCalledTimes(1));
+    const before = beeper.calls.length;
     await writes("off");
     // The poll sees the switch in this time, while Beeper still has the first message.
     await new Promise((resolve) => setTimeout(resolve, 1_500));
     expect([server.peers.length, server.closes]).toEqual([1, []]);
     expect(await server.sendBeeper("beeper_send_message", message({ text: "Third" })).answer).toMatchObject({ ok: false, error: { code: "LOCAL_POLICY_DENIED" } });
+    expect([server.peers.length, server.closes]).toEqual([1, []]);
     release();
     expect(await first).toMatchObject({ ok: true, result: { sent: true, messageId: "p1" } });
     expect(await queued).toMatchObject({ ok: false, error: { code: "LOCAL_POLICY_DENIED" } });
     await server.until(() => server.peers.length === 2);
-    expect(server.peers[1]!.hello.capabilities).toEqual([WHATSAPP_CAPABILITY, { ...BEEPER_CAPABILITY, connection: loadBeeperConnection(files)!.id }]);
+    // A server with only beeper/3 does not know the read-only version.
+    expect(server.peers[1]!.hello.capabilities).toEqual([WHATSAPP_CAPABILITY, ...(offer ? [] : [{ ...BEEPER_CAPABILITY, connection: loadBeeperConnection(files)!.id }])]);
+    // The two refused writes made no call to Beeper, not even a read.
+    expect(beeper.calls).toHaveLength(before);
     expect(posts()).toBe(1);
     expect(beeper.sent.map((m) => m.text)).toEqual(["See you at noon"]);
+  });
+
+  it("says that the result is not known when a write has no answer at its deadline after the owner turned the writes off, and never sends it again", async () => {
+    await connect("telegram");
+    await writes("on");
+    const { server } = await online({ providers: "whatsapp/1,beeper/3" });
+    await server.until(() => server.peers.length === 1);
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    cleanups.push(() => release());
+    beeper.before = async (call) => { if (call.method === "POST") await held; };
+    const posts = () => beeper.calls.filter((c) => c.method === "POST").length;
+    const args = message();
+    // The poll sees the switch before this deadline.
+    const first = server.sendBeeper("beeper_send_message", args, 2_500).answer;
+    await vi.waitFor(() => expect(posts()).toBe(1));
+    await writes("off");
+    expect(await first).toMatchObject({ ok: false, error: { code: "SEND_OUTCOME_UNKNOWN", retryable: false } });
+    await server.until(() => server.peers.length === 2);
+    await writes("on");
+    await server.until(() => server.peers.length === 3);
+    await expect(server.beeper("beeper_send_message", args)).rejects.toThrow("REPLAY_DETECTED");
+    expect(posts()).toBe(1);
   });
 
   it("gives the result of a send, not an error to try again, when the owner disconnects Beeper during it", async () => {

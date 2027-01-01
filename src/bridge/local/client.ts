@@ -77,8 +77,8 @@ export function socketOptions(token: string): ClientOptions {
 }
 
 /** The capabilities as text to compare, without the switch for the Beeper writes: Beeper is always the read-only version. */
-const withoutWriteSwitch = (list: readonly ProviderCapability[] | null): string =>
-  JSON.stringify(list?.map((c) => c.provider === BEEPER_CAPABILITY.provider ? { ...BEEPER_CAPABILITY, connection: c.connection } : c) ?? null);
+const withoutWriteSwitch = (list: readonly ProviderCapability[]): string =>
+  JSON.stringify(list.map((c) => c.provider === BEEPER_CAPABILITY.provider ? { ...BEEPER_CAPABILITY, connection: c.connection } : c));
 
 const bytesOf = (data: RawData): Uint8Array => Array.isArray(data) ? Buffer.concat(data) : data instanceof ArrayBuffer ? new Uint8Array(data) : data;
 
@@ -256,21 +256,22 @@ export class BridgeClient {
       /** The owner connected or disconnected Beeper, changed the accounts from none to some or from some to none, or turned the Beeper writes on or off. Only a new hello can tell the server. */
       const checkOwner = () => {
         if (checkPause() || !limits) return;
-        const now = capabilities();
-        if (JSON.stringify(now) === JSON.stringify(announced)) return;
+        if (JSON.stringify(capabilities()) === JSON.stringify(announced)) return;
         // Only the switch for the writes changed. Beeper can have the message of an active write already, so its answer goes out first, and a later
         // poll connects again. A write that did not call Beeper yet reads the switch itself (writeBeeper).
-        if (writes.size && withoutWriteSwitch(now) === withoutWriteSwitch(announced)) return;
+        // This compares what the Mac has, not what the server accepts: with the switch off, a server that names only beeper/3 gets no Beeper at all.
+        if (writes.size && withoutWriteSwitch(dispatcher.capabilities) === withoutWriteSwitch(announced)) return;
         finish({}, BRIDGE_CLOSE.normal);
       };
       /**
        * True when the request is for Beeper and the Beeper connection of this Mac is not the one in the hello. The poll can be late,
        * and until the next hello the server still applies the rules of the old connection. So each Beeper request checks it itself.
+       * The switch for the writes does not change the connection, whatever versions the server names. The dispatcher refuses a write while it is off.
        */
       const outdated = (request: RequestEnvelope): boolean => {
         if (request.provider !== BEEPER_CAPABILITY.provider) return false;
-        const connection = (list: readonly ProviderCapability[] | null) => list?.find((c) => c.provider === request.provider)?.connection;
-        return connection(capabilities()) !== connection(announced);
+        const connection = (list: readonly ProviderCapability[]) => list.find((c) => c.provider === request.provider)?.connection;
+        return connection(dispatcher.capabilities) !== connection(announced);
       };
       /** No data leaves the Mac. The client connects again, and the new hello tells the server. */
       const refuseOutdated = (request: RequestEnvelope) => {

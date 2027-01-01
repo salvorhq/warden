@@ -915,6 +915,38 @@ describe("the Beeper writes", () => {
     for (const args of [sendDraft(), message()]) expect(await mac().ask(args)).toMatchObject({ sent: true });
   });
 
+  describe.each([["sendDraft", sendDraft], ["sendMessage", message]] as const)("%s with another chat of the same name", (_op, make) => {
+    /** The other chat has the same name, people and draft, so only its ID is different. */
+    const other = () => beeper.chat("!other:local");
+    beforeEach(async () => {
+      // Both accounts are on, so the choice of accounts is no reason to refuse the other one.
+      expect(await command().run("beeper", "accounts", "telegram", "whatsapp")).toBe(0);
+      chat().draft = { text: "See you at noon" };
+      beeper.chats.push({ ...structuredClone(chat()), id: "!other:local" });
+      beeper.calls.length = 0;
+    });
+
+    it.each([["that other chat", () => ({ ...other() })], ["the chat under another account", () => ({ ...chat(), accountID: "whatsapp" })]])("refuses when Beeper gives %s before the send, and leaves the approval unused", async (_name, wrong) => {
+      const given = wrong();
+      // The fake finds the approved chat by its ID, and its answer is the wrong one.
+      const approvedChat = Object.assign(chat(), { toJSON: (): object => given });
+      const args = make();
+      await expect(mac().ask(args)).rejects.toThrow("LOCAL_POLICY_DENIED");
+      // Beeper got the question about the approved chat, so the refusal comes from its answer.
+      expect(beeper.calls.filter((c) => c.path.startsWith("/v1/chats")).map((c) => [c.method, c.path])).toEqual([["GET", "/v1/chats/!sam:local"]]);
+      expect([beeper.writes(), beeper.sent, existsSync(files.beeperWrites)]).toEqual([[], [], false]);
+      // With the right answer, the same approval works. So nothing else was wrong with it.
+      Reflect.deleteProperty(approvedChat, "toJSON");
+      expect(await mac().ask(args)).toMatchObject({ sent: true, chat: SAM });
+    });
+
+    it("sends only to the approved chat", async () => {
+      expect(await mac().ask(make())).toEqual({ sent: true, chat: SAM, messageId: "p1" });
+      expect(beeper.writes().map((c) => [c.method, c.path, c.body])).toEqual([["POST", "/v1/chats/!sam:local/messages", { text: "See you at noon" }]]);
+      expect(beeper.sent).toEqual([{ chat: "!sam:local", text: "See you at noon" }]);
+    });
+  });
+
   describe("the used approvals", () => {
     it("takes an approval ID and a request ID once, also after a restart, and asks Beeper nothing for a repeat", async () => {
       const t = mac();

@@ -137,6 +137,8 @@ export class PendingStore {
     private readonly audit: Pick<AuditLog, "append"> | null = null,
     /** Self-hosted: it gets each outcome that the agent of the request must learn, in the transaction of the change. */
     private readonly outcomes: OutcomeSink | null = null,
+    /** Self-hosted: it gets the ID of each new request. The transaction of the caller can still be open, and it can still roll back. It must not throw. */
+    private readonly created: ((id: string) => void) | null = null,
   ) {}
 
   /**
@@ -256,6 +258,7 @@ export class PendingStore {
       );
       for (const item of input.items) stmt.run(id, item.uri, item.description, item.reason, item.count ?? null);
     })();
+    this.created?.(id);
     return this.get(id)!;
   }
 

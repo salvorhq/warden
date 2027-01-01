@@ -9,7 +9,7 @@ import { createHash } from "node:crypto";
 import type { App } from "../app.js";
 import { EDIT_CARD, type OwnerSummary } from "../application/connector.js";
 import { OwnerDecisionError } from "../application/lifecycle.js";
-import { DeviceError, deviceName, p256Key, verifySignature, type ActiveDevice, type DeviceStore } from "../device-pairing.js";
+import { DeviceError, deviceName, p256Key, sha256Hex, verifySignature, type ActiveDevice, type DeviceStore, type PushState } from "../device-pairing.js";
 import { GMAIL_CARD } from "../gmail/text.js";
 import { agentNames } from "./words.js";
 import { requestTitle } from "./pages/approvals.js";
@@ -25,7 +25,12 @@ export interface DeviceCall {
   body(): Promise<unknown>;
 }
 export interface DeviceAnswer { status: number; body: object }
-export interface DeviceRoute { name: string; method: RouteMethod; path: string; handle(call: DeviceCall): Promise<DeviceAnswer> }
+export interface DeviceRoute {
+  name: string; method: RouteMethod; path: string;
+  /** A request with no body is the same as an empty object. */
+  bodyOptional?: true;
+  handle(call: DeviceCall): Promise<DeviceAnswer>;
+}
 type Work = (call: Omit<DeviceCall, "body"> & { body(): Promise<Record<string, unknown>> }) => Promise<object>;
 
 /** Every refusal is JSON with one word. */
@@ -78,6 +83,11 @@ const text = (body: Record<string, unknown>, name: string, max = 512): string =>
   return value;
 };
 
+/** The body has no field except these. */
+const only = (body: Record<string, unknown>, ...names: string[]): void => {
+  if (Object.keys(body).some((name) => !names.includes(name))) throw new DeviceError(400, "invalid_request");
+};
+
 export function deviceApi(app: App, store: DeviceStore, instanceName: string, now: () => number = Date.now): DeviceRoute[] {
   /**
    * Everything that the owner approves is in `summary` and `args`, so the hash covers it: the full question, the arguments of the
@@ -117,6 +127,61 @@ export function deviceApi(app: App, store: DeviceStore, instanceName: string, no
       // The body can take long to arrive. The device must still be a paired one.
       return work(store.authenticate(authorization), sent, params);
     });
+
+  /** The push of the calling device. It never has the credential. */
+  const pushState = (push: PushState | null) => ({ push_configured: push !== null, push_registration_id: push?.registration_id ?? null, push_expires_at: push?.expires_at ?? null });
+
+  /** The last check of the device and the change are one transaction. A revocation in another process comes before both or after both. */
+  function change<T>(authorization: string | undefined, work: (device: ActiveDevice) => T): T {
+    // A refusal is a value here, not an exception: the nonce stays used after a bad signature.
+    const result = store.locked((): { answer: T } | { refusal: DeviceError } => {
+      try { return { answer: work(store.authenticate(authorization)) }; }
+      catch (error) {
+        if (error instanceof DeviceError) return { refusal: error };
+        throw error;
+      }
+    });
+    if ("refusal" in result) throw result.refusal;
+    return result.answer;
+  }
+
+  /** As paired, but with the change in one transaction. */
+  const changing = (name: string, path: string, work: (device: ActiveDevice, body: Record<string, unknown>) => object): DeviceRoute =>
+    route(name, "POST", path, async ({ authorization, body }) => {
+      store.authenticate(authorization);
+      const sent = await body();
+      return change(authorization, (device) => work(device, sent));
+    });
+
+  /** The registration of each device that waits for the answer of Warden Cloud. An end or a newer one in the meantime takes its place, so a late answer stores nothing. */
+  const waitingPushes = new Map<string, string>();
+  /** false: no device waits for this registration. */
+  const endWaitingPush = (registrationId: string, deviceId?: string): boolean => {
+    let ended = false;
+    for (const [device, id] of waitingPushes) if (id === registrationId && (deviceId === undefined || device === deviceId)) ended = waitingPushes.delete(device);
+    return ended;
+  };
+
+  /** The signature proves that the iPhone wants this credential. Only Warden Cloud knows if the credential belongs to the key of that iPhone. */
+  async function installPush(authorization: string | undefined, body: Record<string, unknown>): Promise<object> {
+    only(body, "instance_id", "registration_id", "push_credential", "expires_at", "nonce", "signature_b64");
+    const instanceId = text(body, "instance_id");
+    const push = { registration_id: text(body, "registration_id"), credential: text(body, "push_credential"),
+      expires_at: text(body, "expires_at"), nonce: text(body, "nonce"), signature_b64: text(body, "signature_b64") };
+    // The nonce is used before the call, so one nonce gives one call at most.
+    const device = change(authorization, (found) => { store.checkPush(found, instanceId, push); return found; });
+    waitingPushes.set(device.device_id, push.registration_id);
+    try {
+      const answer = await app.pushCheck?.(device, instanceId, push);
+      if (answer === "refused") throw new DeviceError(409, "push_credential_refused");
+      if (answer !== "valid") throw new DeviceError(503, "push_check_unavailable");
+      return change(authorization, (found) => {
+        if (waitingPushes.get(found.device_id) !== push.registration_id) throw new DeviceError(409, "push_registration_ended");
+        store.storePush(found, push);
+        return pushState(store.pushOf(found.device_id));
+      });
+    } finally { endWaitingPush(push.registration_id, device.device_id); }
+  }
 
   function decide(device: ActiveDevice, body: Record<string, unknown>, id: string): object {
     const decision = text(body, "decision");
@@ -159,7 +224,7 @@ export function deviceApi(app: App, store: DeviceStore, instanceName: string, no
       const found = store.poll(text(sent, "session_id"), text(sent, "poll_secret"));
       return found.status === "confirmed" ? { ...found, ...instance(), instance_fingerprint: store.instance().instance_fingerprint } : found;
     }),
-    paired("device.me", "GET", "/api/device/me", ({ device_id, device_name, paired_at }) => ({ ...instance(), device_id, device_name, paired_at, push_configured: store.pushConfigured() })),
+    paired("device.me", "GET", "/api/device/me", ({ device_id, device_name, paired_at }) => ({ ...instance(), device_id, device_name, paired_at, ...pushState(store.pushOf(device_id)) })),
     paired("device.approvals", "GET", "/api/device/approvals", () => ({ ...instance(), approvals: waitingRequests().map(approval) })),
     paired("device.approvals.show", "GET", "/api/device/approvals/:request", (_device, _body, [id]) => {
       const request = waitingRequest(id!);
@@ -184,6 +249,30 @@ export function deviceApi(app: App, store: DeviceStore, instanceName: string, no
       });
       if (result.refusal) throw result.refusal;
       return result.answer!;
+    }),
+    { ...changing("device.push.nonce", "/api/device/push/nonce", (device, body) => {
+      only(body);
+      return { ...store.issuePushNonce(device.device_id), instance_id: store.instance().instance_id };
+    }), bodyOptional: true },
+    route("device.push", "POST", "/api/device/push", async ({ authorization, body }) => {
+      store.authenticate(authorization);
+      return installPush(authorization, await body());
+    }),
+    changing("device.push.remove", "/api/device/push/remove", (device, body) => {
+      only(body, "registration_id");
+      const id = text(body, "registration_id");
+      endWaitingPush(id, device.device_id);
+      store.removePush(device.device_id, id);
+      return pushState(store.pushOf(device.device_id));
+    }),
+    // It reads no device token: the revocation token is the only way in. The iPhone takes only the exact refusal as proof that the registration is gone.
+    route("device.push.revoke", "POST", "/api/device/push/revoke", async ({ body }) => {
+      const sent = await body();
+      only(sent, "revocation_token");
+      const token = text(sent, "revocation_token");
+      const waited = endWaitingPush(sha256Hex(token));
+      if (!store.revokePush(token) && !waited) throw new DeviceError(404, "registration_not_found");
+      return { revoked: true };
     }),
   ];
 }

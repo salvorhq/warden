@@ -1,13 +1,23 @@
-import { createECDH, createHash, generateKeyPairSync, sign, type KeyObject } from "node:crypto";
+import { createECDH, createHash, generateKeyPairSync, randomBytes, sign, type KeyObject } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { App } from "../src/app.js";
-import { confirmCode, deviceName, p256Key, verifySignature } from "../src/device-pairing.js";
-import { canonicalJson, contentHash, decisionMessage, isoTime, type SelfHostedApproval } from "../src/web/device-api.js";
-import { ensureWebToken, rotateWebToken } from "../src/web/auth.js";
+import { confirmCode, DeviceStore, deviceName, p256Key, verifySignature } from "../src/device-pairing.js";
+import { canonicalJson, contentHash, decisionMessage, deviceApi, isoTime, type SelfHostedApproval } from "../src/web/device-api.js";
+import { createWebFetchHandler } from "../src/handlers/web.js";
+import { LOCAL_TENANT } from "../src/ports/auth.js";
+import { LocalConfigProvider } from "../src/ports/config.js";
+import { localPaths } from "../src/ports/paths.js";
+import { HOSTED } from "../src/ports/profile.js";
+import { localAdmin } from "../src/runtime/local-admin.js";
+import { selfHostedPush } from "../src/runtime/self-hosted-push.js";
+import { WebOriginPolicy } from "../src/transports/origin.js";
+import { DiskAssetManifest } from "../src/web/assets.js";
+import { ensureWebToken, readWebToken, rotateWebToken } from "../src/web/auth.js";
+import { LocalOwnerAuth } from "../src/web/owner-auth.js";
 import { startWeb, type WebOptions, type WebServer } from "../src/web/server.js";
 import { makeApp } from "./helpers.js";
 
@@ -15,6 +25,12 @@ type Reply = { status: number; headers: Record<string, string | string[] | undef
 const ORIGIN = "https://box.example.ts.net:7443";
 
 let dir: string, tokenPath: string, clock: number, app: App, web: WebServer, cookie: string, csrf: string, agentToken: string;
+/** The transport of the push. No test reaches the network. */
+const pushFetch = vi.fn<typeof fetch>();
+/** The check of a credential by Warden Cloud, before Warden stores it. */
+const verifyFetch = vi.fn<typeof fetch>();
+const VERIFY_URL = "https://app.salvorsecurity.com/api/mobile/self-hosted/verify";
+const cloudFetch: typeof fetch = (input, init) => (input === VERIFY_URL ? verifyFetch : pushFetch)(input, init);
 
 function send(method: string, path: string, body?: { json?: unknown; form?: Record<string, string>; raw?: string }, headers: Record<string, string> = {}): Promise<Reply> {
   const data = body?.form ? new URLSearchParams(body.form).toString() : body?.raw ?? (body ? JSON.stringify(body.json) : undefined);
@@ -65,19 +81,26 @@ const get = (path: string) => send("GET", path, undefined, { Cookie: cookie });
 const post = (path: string, form: Record<string, string> = {}) => send("POST", path, { form: { csrf, ...form } }, { Cookie: cookie });
 const refusal = (reply: Reply) => [reply.status, reply.json?.error];
 
-beforeEach(async () => {
-  dir = mkdtempSync(join(tmpdir(), "warden-devices-"));
-  tokenPath = join(dir, "web-token");
-  const { token } = ensureWebToken(tokenPath);
-  clock = Date.parse("2026-12-31T18:00:00.000Z");
-  app = makeApp({}, () => new Date(clock));
-  agentToken = app.agents.add("claude-code", { label: "Claude Code" }).token;
+/** Starts the web app with the token file at tokenPath, and signs the owner in. */
+async function serve(token: string): Promise<void> {
   web = await startWeb(app, { hosts: ["127.0.0.1"], port: 0, tokenPath, publicOrigins: [ORIGIN], instanceName: "Test Mac", now: () => clock });
   const form = await send("GET", "/login");
   const login = (form.headers["set-cookie"] as string[])[0]!.split(";")[0]!;
   const done = await send("POST", "/login", { form: { csrf: /name="csrf" value="([^"]+)"/.exec(form.text)![1]!, token } }, { Cookie: login });
   cookie = (done.headers["set-cookie"] as string[])[0]!.split(";")[0]!;
   csrf = /name="csrf" value="([^"]+)"/.exec((await get("/settings")).text)![1]!;
+}
+
+beforeEach(async () => {
+  dir = mkdtempSync(join(tmpdir(), "warden-devices-"));
+  tokenPath = join(dir, "web-token");
+  const { token } = ensureWebToken(tokenPath);
+  clock = Date.parse("2026-12-31T18:00:00.000Z");
+  pushFetch.mockReset().mockImplementation(async () => new Response(null, { status: 202 }));
+  verifyFetch.mockReset().mockImplementation(async () => Response.json({ valid: true }));
+  app = makeApp({}, () => new Date(clock), { pushFetch: cloudFetch, ports: { paths: localPaths({ env: { WARDEN_HOME: dir } }) } });
+  agentToken = app.agents.add("claude-code", { label: "Claude Code" }).token;
+  await serve(token);
 });
 afterEach(async () => { await web.close(); rmSync(dir, { recursive: true, force: true }); });
 
@@ -114,6 +137,27 @@ async function signed(phone: Phone, id: string, decision: string, change: Record
   const body = { decision, instance_id: phone.instance, request_id: id, content_hash: shown?.content_hash ?? "0".repeat(64), nonce: nonce.nonce, expires_at: nonce.expires_at, ...change };
   return { ...body, signature_b64: sign("sha256", Buffer.from(decisionMessage(body as any)), { key, dsaEncoding: "ieee-p1363" }).toString("base64") };
 }
+const CREDENTIAL = `warden_shpush_${"Ab3_-".repeat(8)}xyz`;
+const DAY = 24 * 3_600_000;
+const secret = (kind: "shpush" | "shrev") => `warden_${kind}_${randomBytes(32).toString("base64url")}`;
+const digest = (value: string) => createHash("sha256").update(value).digest("hex");
+interface PushChange { credential?: string; revocation?: string; expires_at?: string; key?: KeyObject; domain?: string; device_id?: string }
+/** The signed body of POST push. The text is from the contract (docs/devices.md), not from the code of Warden. */
+async function pushBody(phone: Phone, change: PushChange = {}) {
+  const { nonce } = (await call(phone, "POST", "/api/device/push/nonce", {})).json ?? {};
+  const body = { instance_id: phone.instance, registration_id: digest(change.revocation ?? secret("shrev")), push_credential: change.credential ?? CREDENTIAL,
+    expires_at: change.expires_at ?? new Date(clock + 7 * DAY).toISOString(), nonce: nonce ?? "nonce_none" };
+  const text = [change.domain ?? "warden-push-install-v1", body.instance_id, change.device_id ?? phone.id, body.registration_id, digest(body.push_credential), body.expires_at, body.nonce].join("\n");
+  return { ...body, signature_b64: sign("sha256", Buffer.from(text), { key: change.key ?? phone.privateKey, dsaEncoding: "ieee-p1363" }).toString("base64") };
+}
+const registerPush = async (phone: Phone, change?: PushChange) => call(phone, "POST", "/api/device/push", await pushBody(phone, change));
+/** The device and its credential, in the order of the registration. */
+const storedPush = () => app.db.prepare("SELECT device_id, credential FROM device_push_credentials ORDER BY rowid").raw().all();
+const pushOf = async (phone: Phone) => { const { push_configured, push_registration_id, push_expires_at } = (await call(phone, "GET", "/api/device/me")).json; return [push_configured, push_registration_id, push_expires_at]; };
+const NONE = [false, null, null];
+/** The push leaves after the current work. Two rounds pass each step of it. */
+const settle = async () => { for (let i = 0; i < 2; i++) await new Promise((done) => setImmediate(done)); };
+
 const decide = (phone: Phone, id: string, body: unknown) => call(phone, "POST", `/api/device/approvals/${id}/decision`, body);
 const state = (id: string) => app.pending.peek(id)!.items[0]!.state;
 
@@ -153,7 +197,7 @@ describe("pairing", () => {
     expect((await poll(registered.json)).json).not.toHaveProperty("device_token");
     expect(JSON.stringify([app.db.prepare("SELECT * FROM device_pairing_sessions").all(), app.db.prepare("SELECT * FROM paired_devices").all()])).not.toContain(first.device_token);
     expect((await send("GET", "/api/device/me", undefined, { Authorization: `Bearer ${first.device_token}` })).json).toEqual({ instance_id: first.instance_id, instance_name: "Test Mac", device_id: first.device_id,
-      device_name: "Fictional iPhone", paired_at: "2026-12-31T18:00:00.000Z", push_configured: false });
+      device_name: "Fictional iPhone", paired_at: "2026-12-31T18:00:00.000Z", push_configured: false, push_registration_id: null, push_expires_at: null });
     expect((await get("/devices")).text).toContain("Fictional iPhone");
   });
 
@@ -359,7 +403,7 @@ describe("a body that the device API cannot read", () => {
   it("gets JSON for 413 and 415 on every POST route, also for a browser", async () => {
     const phone = await pair();
     const posts = web.routes.filter((r) => r.access === "device" && r.method === "POST");
-    expect(posts).toHaveLength(4);
+    expect(posts).toHaveLength(8);
     const large = JSON.stringify({ text: "x".repeat(200_000) });
     for (const route of posts) {
       const path = route.path.replace(":request", "req_AAAAAAAAAAAA");
@@ -595,11 +639,13 @@ describe("the end of a pair, and the separation of the credentials", () => {
     const phone = await pair();
     const { id } = request();
     const body = await signed(phone, id, "approve");
-    const device = web.routes.filter((r) => r.access === "device" && !r.name.startsWith("device.pair."));
-    expect(device.map((r) => r.name).sort()).toEqual(["device.approvals", "device.approvals.show", "device.decide", "device.me", "device.nonce"]);
+    const device = web.routes.filter((r) => r.access === "device" && !r.name.startsWith("device.pair.") && r.name !== "device.push.revoke");
+    expect(device.map((r) => r.name).sort()).toEqual(["device.approvals", "device.approvals.show", "device.decide", "device.me", "device.nonce", "device.push", "device.push.nonce", "device.push.remove"]);
     const answers = async (of: Phone, sent: unknown) => {
       const out: unknown[] = [];
-      for (const route of device) out.push([route.name, ...refusal(await call(of, route.method, route.path.replace(":request", id), route.method === "GET" ? undefined : route.name === "device.nonce" ? { request_id: id } : sent))]);
+      for (const route of device) out.push([route.name, ...refusal(await call(of, route.method, route.path.replace(":request", id), route.method === "GET" ? undefined
+        : route.name === "device.nonce" ? { request_id: id } : route.name === "device.push" ? await pushBody(of) : route.name === "device.push.nonce" ? {}
+        : route.name === "device.push.remove" ? { registration_id: "0".repeat(64) } : sent))]);
       return out;
     };
     rotateWebToken(tokenPath);
@@ -631,8 +677,8 @@ describe("the end of a pair, and the separation of the credentials", () => {
   it("an owner cookie and an agent token give nothing on the device API, and a device token gives no owner page", async () => {
     const phone = await pair();
     const { id } = request();
-    const device = web.routes.filter((r) => r.access === "device" && !r.name.startsWith("device.pair."));
-    expect(device).toHaveLength(5);
+    const device = web.routes.filter((r) => r.access === "device" && !r.name.startsWith("device.pair.") && r.name !== "device.push.revoke");
+    expect(device).toHaveLength(8);
     for (const route of device) {
       const path = route.path.replace(":request", id);
       const body = route.method === "POST" ? { json: { request_id: id } } : undefined;
@@ -647,5 +693,546 @@ describe("the end of a pair, and the separation of the credentials", () => {
     expect(refusal(await call(phone, "GET", "/api/device/nothing"))).toEqual([404, "not_found"]);
     // A page of another site cannot use the API.
     expect((await send("POST", "/api/device/pair/status", { json: {} }, { Origin: "https://evil.example" })).status).toBe(403);
+  });
+});
+
+describe("the registration of the push", () => {
+  it("stores the credential of the calling iPhone, never returns it, and takes a new one", async () => {
+    const phone = await pair();
+    expect(await pushOf(phone)).toEqual(NONE);
+    const [body, until] = [await pushBody(phone), new Date(clock + 7 * DAY).toISOString()];
+    const reply = await call(phone, "POST", "/api/device/push", body);
+    const state = { push_configured: true, push_registration_id: body.registration_id, push_expires_at: until };
+    expect([reply.status, reply.json]).toEqual([200, state]);
+    expect(storedPush()).toEqual([[phone.id, CREDENTIAL]]);
+    const me = await call(phone, "GET", "/api/device/me");
+    expect(me.json).toMatchObject(state);
+    expect(me.text).not.toContain("warden_shpush_");
+    const next = secret("shpush");
+    expect((await registerPush(phone, { credential: next })).json.push_configured).toBe(true);
+    expect(storedPush()).toEqual([[phone.id, next]]);
+  });
+
+  it("two iPhones have separate credentials, and neither one can replace, remove or see the other", async () => {
+    const [one, two] = [await pair("One"), await pair("Two")];
+    const [first, second, revocation] = [secret("shpush"), secret("shpush"), secret("shrev")];
+    await registerPush(one, { credential: first, revocation });
+    expect(await pushOf(two)).toEqual(NONE);
+    await registerPush(two, { credential: second });
+    const both = [[one.id, first], [two.id, second]];
+    expect(storedPush()).toEqual(both);
+    expect((await pushOf(one))[1]).toBe(digest(revocation));
+
+    // Two signs for One, and Two gives the body of One under its own token.
+    const forged = await pushBody(one, { key: two.privateKey });
+    expect(refusal(await call(one, "POST", "/api/device/push", forged))).toEqual([401, "invalid_signature"]);
+    expect(refusal(await call(two, "POST", "/api/device/push", await pushBody(one)))).toEqual([409, "nonce_invalid"]);
+    expect(refusal(await registerPush(two, { device_id: one.id }))).toEqual([401, "invalid_signature"]);
+    // Two takes the credential or the registration of One.
+    expect(refusal(await registerPush(two, { credential: first }))).toEqual([409, "push_credential_in_use"]);
+    expect(refusal(await registerPush(two, { credential: secret("shpush"), revocation }))).toEqual([409, "push_credential_in_use"]);
+    expect((await call(two, "POST", "/api/device/push/remove", { registration_id: digest(revocation) })).json.push_configured).toBe(true);
+    expect(storedPush()).toEqual(both);
+
+    const removed = await call(two, "POST", "/api/device/push/remove", { registration_id: (await pushOf(two))[1] });
+    expect([removed.status, removed.json]).toEqual([200, { push_configured: false, push_registration_id: null, push_expires_at: null }]);
+    expect(storedPush()).toEqual([[one.id, first]]);
+  });
+
+  it("refuses a wrong key, another domain, a changed field, and a second use of a signature", async () => {
+    const phone = await pair();
+    const good = await pushBody(phone);
+    for (const bad of [await pushBody(phone, { key: phoneKey().privateKey }), await pushBody(phone, { domain: "warden-decision-v1" }), await pushBody(phone, { domain: "warden-push-register-v1" }),
+      { ...(await pushBody(phone)), registration_id: "0".repeat(64) }, { ...(await pushBody(phone)), push_credential: secret("shpush") }, { ...(await pushBody(phone)), expires_at: new Date(clock + 7 * DAY + 1).toISOString() }]) {
+      expect(refusal(await call(phone, "POST", "/api/device/push", bad))).toEqual([401, "invalid_signature"]);
+      // The refusal used the nonce.
+      expect(refusal(await call(phone, "POST", "/api/device/push", bad))).toEqual([409, "nonce_replayed"]);
+    }
+    expect(storedPush()).toEqual([]);
+    expect((await call(phone, "POST", "/api/device/push", good)).status).toBe(200);
+    const next = secret("shpush");
+    await registerPush(phone, { credential: next });
+    // A replay does not bring back the old credential.
+    expect(refusal(await call(phone, "POST", "/api/device/push", good))).toEqual([409, "nonce_replayed"]);
+    expect(storedPush()).toEqual([[phone.id, next]]);
+    const late = await pushBody(phone);
+    clock += 120_000;
+    expect(refusal(await call(phone, "POST", "/api/device/push", late))).toEqual([409, "nonce_expired"]);
+  });
+
+  it("a nonce of the push signs no decision, and a nonce of a decision registers no push", async () => {
+    const phone = await pair();
+    const { id } = request();
+    const { nonce, expires_at } = (await call(phone, "POST", "/api/device/push/nonce", {})).json;
+    expect(refusal(await decide(phone, id, await signed(phone, id, "approve", { nonce, expires_at })))).toEqual([409, "nonce_invalid"]);
+    const other = (await call(phone, "POST", "/api/device/nonce", { request_id: id })).json.nonce;
+    expect(refusal(await call(phone, "POST", "/api/device/push", { ...(await pushBody(phone)), nonce: other }))).toEqual([409, "nonce_invalid"]);
+    expect([state(id), storedPush()]).toEqual(["pending", []]);
+  });
+
+  it("refuses another instance, a bad value and an unknown field, and stores nothing", async () => {
+    const phone = await pair();
+    const sent = async (change: Record<string, unknown>) => refusal(await call(phone, "POST", "/api/device/push", { ...(await pushBody(phone)), ...change }));
+    expect(await sent({ instance_id: `inst_${"A".repeat(24)}` })).toEqual([400, "instance_mismatch"]);
+    for (const bad of ["warden_shpush_", CREDENTIAL.slice(0, -1), `${CREDENTIAL}x`, `${CREDENTIAL}\n`, ` ${CREDENTIAL}`, CREDENTIAL.replace("shpush", "dev"), `${CREDENTIAL.slice(0, -1)}+`]) {
+      expect([bad, ...await sent({ push_credential: bad })]).toEqual([bad, 400, "invalid_push_credential"]);
+    }
+    expect(await sent({ registration_id: "x" })).toEqual([400, "invalid_registration_id"]);
+    for (const bad of ["soon", new Date(clock).toISOString(), new Date(clock - 1).toISOString(), new Date(clock + 8 * DAY + 1).toISOString(), "2027-01-07T18:00:00Z", "9999-01-01T00:00:00.000Z"]) {
+      expect([bad, ...refusal(await registerPush(phone, { expires_at: bad }))]).toEqual([bad, 400, "invalid_expires_at"]);
+    }
+    for (const change of [{ push_credential: undefined }, { instance_id: undefined }, { nonce: undefined }, { signature_b64: undefined }, { push_credential: 1 }, { push_relay_url: "https://evil.example" }, { extra: null }]) {
+      expect(await sent(change)).toEqual([400, "invalid_request"]);
+    }
+    // The body of the draft with one shared credential.
+    expect(refusal(await call(phone, "POST", "/api/device/push", { instance_id: phone.instance, push_credential: CREDENTIAL }))).toEqual([400, "invalid_request"]);
+    expect(storedPush()).toEqual([]);
+  });
+
+  it("a shared credential of the draft in device_instance_meta sends nothing and shows nothing", async () => {
+    const phone = await pair();
+    app.db.prepare("UPDATE device_instance_meta SET push_relay_url = 'https://app.salvorsecurity.com', push_instance_id = instance_id, push_credential = ?").run(CREDENTIAL);
+    expect(await pushOf(phone)).toEqual(NONE);
+    request();
+    await settle();
+    expect(pushFetch).not.toHaveBeenCalled();
+  });
+
+  it("refuses a call with no device token and a revoked iPhone", async () => {
+    const [phone, other] = [await pair("One"), await pair("Two")];
+    await registerPush(other);
+    const body = await pushBody(phone, { credential: secret("shpush") });
+    await post(`/devices/${phone.id}/revoke`, { confirmed: "1" });
+    for (const [path, json] of [["/api/device/push", body], ["/api/device/push/nonce", {}], ["/api/device/push/remove", { registration_id: "0".repeat(64) }]] as const) {
+      expect(refusal(await send("POST", path, { json }))).toEqual([401, "unauthorized"]);
+      expect(refusal(await call(phone, "POST", path, json))).toEqual([401, "device_revoked"]);
+    }
+    expect(storedPush()).toEqual([[other.id, CREDENTIAL]]);
+  });
+
+  it("an iPhone that the owner revokes during the upload of the body stores nothing", async () => {
+    const phone = await pair();
+    const [reply] = await race([{ phone, path: "/api/device/push", json: await pushBody(phone) }], () => {
+      app.db.prepare("UPDATE paired_devices SET revoked_at = ?").run(new Date(clock).toISOString());
+    });
+    expect(refusal(reply!)).toEqual([401, "device_revoked"]);
+    expect(storedPush()).toEqual([]);
+  });
+
+  it("a late removal of an old registration leaves the new one", async () => {
+    const phone = await pair();
+    const [old, next] = [secret("shrev"), secret("shpush")];
+    await registerPush(phone, { revocation: old });
+    await registerPush(phone, { credential: next });
+    expect((await call(phone, "POST", "/api/device/push/remove", { registration_id: digest(old) })).json.push_configured).toBe(true);
+    expect(refusal(await send("POST", "/api/device/push/revoke", { json: { revocation_token: old } }))).toEqual([404, "registration_not_found"]);
+    expect(storedPush()).toEqual([[phone.id, next]]);
+    for (const json of [{}, { all: true }, { registration_id: digest(old), all: true }]) expect(refusal(await call(phone, "POST", "/api/device/push/remove", json))).toEqual([400, "invalid_request"]);
+  });
+
+  it("the revocation token works with no device token and ends its own registration only", async () => {
+    const [one, two] = [await pair("One"), await pair("Two")];
+    const revocation = secret("shrev");
+    await registerPush(one, { credential: secret("shpush"), revocation });
+    await registerPush(two);
+    const revoke = (json: unknown) => send("POST", "/api/device/push/revoke", { json });
+    for (const bad of [{}, { revocation_token: digest(revocation) }, { revocation_token: CREDENTIAL }, { revocation_token: one.token }, { revocation_token: revocation, all: true }]) expect(refusal(await revoke(bad))).toEqual([400, "invalid_request"]);
+    // The iPhone takes only this exact answer as the end, so the whole body counts.
+    const notFound = { status: 404, json: { error: "registration_not_found" } };
+    const answer = async (token: string) => { const { status, json } = await revoke({ revocation_token: token }); return { status, json }; };
+    expect(await answer(secret("shrev"))).toEqual(notFound);
+    expect(storedPush()).toHaveLength(2);
+    expect(await answer(revocation)).toEqual({ status: 200, json: { revoked: true } });
+    expect(await answer(revocation)).toEqual(notFound);
+    expect(storedPush()).toEqual([[two.id, CREDENTIAL]]);
+  });
+
+  it("an optional body: no body, no bytes and {} are the same for a Fetch request with no length headers", async () => {
+    const phone = await pair();
+    const policy = new WebOriginPolicy(new Set(["127.0.0.1"]));
+    const { admin, close } = localAdmin(app, { settings: new LocalConfigProvider(join(dir, "config.yaml")), webTokenPath: tokenPath, now: () => clock });
+    try {
+      const store = new DeviceStore(app.db, () => readWebToken(tokenPath), () => clock);
+      const handler = createWebFetchHandler(app, { tenant: LOCAL_TENANT, ownerAuth: new LocalOwnerAuth(tokenPath, () => clock), admin, assets: new DiskAssetManifest(),
+        originPolicy: policy, httpsHosts: new Set(), now: () => clock, devices: { store, api: deviceApi(app, store, "Test Mac", () => clock) } });
+      const nonce = async (body?: string, type = "application/json") => {
+        const sent = new Request("http://127.0.0.1/api/device/push/nonce", { method: "POST", ...(body === undefined ? {} : { body }),
+          headers: { Host: "127.0.0.1", Authorization: `Bearer ${phone.token}`, ...(type ? { "Content-Type": type } : {}) } });
+        expect([sent.headers.get("content-length"), sent.headers.get("transfer-encoding")]).toEqual([null, null]);
+        const reply = await handler(sent);
+        return [reply.status, await reply.json()];
+      };
+      for (const [body, type, status, error] of [['{"all":true}', "application/json", 400, "invalid_request"], ["{", "application/json", 400, "invalid_request"],
+        ["[]", "application/json", 400, "invalid_request"], ["{}", "text/plain", 415, "unsupported_media_type"]] as const) {
+        expect([body, ...await nonce(body, type)]).toEqual([body, status, { error }]);
+      }
+      expect(app.db.prepare("SELECT count(*) FROM device_nonces").pluck().get()).toBe(0);
+      for (const [body, type] of [[undefined, ""], ["", "application/json"], ["{}", "application/json"]] as const) {
+        expect(await nonce(body, type)).toEqual([200, { nonce: expect.stringMatching(/^nonce_/), expires_at: new Date(clock + 120_000).toISOString(), instance_id: phone.instance }]);
+      }
+    } finally { close(); }
+  });
+
+  it("goes with its iPhone, and the other iPhone keeps its own", async () => {
+    const [one, two] = [await pair("One"), await pair("Two")];
+    await registerPush(one, { credential: secret("shpush") });
+    await registerPush(two);
+    await post(`/devices/${one.id}/revoke`, { confirmed: "1" });
+    expect(storedPush()).toEqual([[two.id, CREDENTIAL]]);
+    await post(`/devices/${two.id}/revoke`, { confirmed: "1" });
+    expect(storedPush()).toEqual([]);
+  });
+
+  it("ends by itself after the lease, and the cleanup removes the row", async () => {
+    const phone = await pair();
+    await registerPush(phone);
+    clock += 7 * DAY - 1;
+    expect((await pushOf(phone))[0]).toBe(true);
+    request("Before the end");
+    await settle();
+    expect(pushFetch).toHaveBeenCalledTimes(1);
+    clock += 1;
+    expect(await pushOf(phone)).toEqual(NONE);
+    request("After the end");
+    await settle();
+    expect(pushFetch).toHaveBeenCalledTimes(1);
+    new DeviceStore(app.db, () => readWebToken(tokenPath), () => clock).sweep();
+    expect(storedPush()).toEqual([]);
+    expect((await registerPush(phone)).status).toBe(200);
+    expect((await pushOf(phone))[0]).toBe(true);
+  });
+
+  it("a row that changed in the database alone counts for nothing", async () => {
+    const [one, two] = [await pair("One"), await pair("Two")];
+    for (const change of ["expires_at = '2027-01-08T00:00:00.000Z'", `credential = '${secret("shpush")}'`, `device_id = '${two.id}'`, "registration_id = 'x'"]) {
+      app.db.exec("DELETE FROM device_push_credentials");
+      await registerPush(one);
+      app.db.exec(`UPDATE device_push_credentials SET ${change}`);
+      expect([change, await pushOf(one), await pushOf(two)]).toEqual([change, NONE, NONE]);
+    }
+    request();
+    await settle();
+    expect(pushFetch).not.toHaveBeenCalled();
+  });
+
+  it("goes with the rotation of the owner token", async () => {
+    await registerPush(await pair("One"));
+    await registerPush(await pair("Two"), { credential: secret("shpush") });
+    expect(storedPush()).toHaveLength(2);
+    const { admin, close } = localAdmin(app, { settings: new LocalConfigProvider(join(dir, "config.yaml")), webTokenPath: tokenPath, now: () => clock });
+    try { await admin.webToken.rotate(); } finally { close(); }
+    expect(storedPush()).toEqual([]);
+  });
+
+  it("a pair under a changed owner token file removes the credentials of the old pairs", async () => {
+    const phone = await pair();
+    expect((await registerPush(phone)).status).toBe(200);
+    const { code, session_id } = (() => { rotateWebToken(tokenPath); return new DeviceStore(app.db, () => readWebToken(tokenPath), () => clock).start(); })();
+    await register(code, phoneKey().x963);
+    expect(new DeviceStore(app.db, () => readWebToken(tokenPath), () => clock).confirm(session_id)).toBe(true);
+    expect(storedPush()).toEqual([]);
+  });
+});
+
+describe("the check of a push credential by Warden Cloud", () => {
+  const install = (phone: Phone, body: unknown) => call(phone, "POST", "/api/device/push", body);
+  /** Warden Cloud answers when the test calls answer(). */
+  function holdCheck() {
+    let answer!: () => void;
+    const held = new Promise<void>((done) => { answer = done; });
+    verifyFetch.mockImplementationOnce(async () => { await held; return Response.json({ valid: true }); });
+    return () => { answer(); };
+  }
+  const asked = (times: number) => vi.waitFor(() => { expect(verifyFetch).toHaveBeenCalledTimes(times); });
+
+  it("asks the one fixed address with the credential and the key of the pairing, and with no other secret", async () => {
+    const phone = await pair();
+    const body = await pushBody(phone);
+    expect((await install(phone, body)).status).toBe(200);
+    const key = app.db.prepare("SELECT public_key_x963_b64 FROM paired_devices WHERE device_id = ?").pluck().get(phone.id) as string;
+    expect(verifyFetch.mock.calls).toEqual([[VERIFY_URL, {
+      method: "POST", redirect: "manual", signal: expect.any(AbortSignal),
+      headers: { Authorization: `Bearer ${CREDENTIAL}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ instance_id: phone.instance, registration_id: body.registration_id, device_key_sha256: digest(key), expires_at: body.expires_at }),
+    }]]);
+    expect(pushFetch).not.toHaveBeenCalled();
+  });
+
+  it("refuses a credential that Warden Cloud gave to another iPhone, and keeps the one that it had", async () => {
+    const [one, two] = [await pair("One"), await pair("Two")];
+    const [first, second] = [secret("shpush"), secret("shpush")];
+    const keyOf = (phone: Phone) => digest(app.db.prepare("SELECT public_key_x963_b64 FROM paired_devices WHERE device_id = ?").pluck().get(phone.id) as string);
+    // What Warden Cloud knows: each credential and the key that got it.
+    const issued = new Map([[first, keyOf(one)], [second, keyOf(two)]]);
+    verifyFetch.mockImplementation(async (_url, init) => {
+      const credential = (init!.headers as Record<string, string>).Authorization!.slice("Bearer ".length);
+      return issued.get(credential) === JSON.parse(init!.body as string).device_key_sha256 ? Response.json({ valid: true }) : Response.json({ error: "unauthorized" }, { status: 401 });
+    });
+    expect((await registerPush(two, { credential: second })).status).toBe(200);
+    // Two has the credential of One, and signs it with its own good key. One did not give it to this Warden yet.
+    expect(refusal(await registerPush(two, { credential: first }))).toEqual([409, "push_credential_refused"]);
+    expect(refusal(await registerPush(two, { credential: secret("shpush") }))).toEqual([409, "push_credential_refused"]);
+    expect(storedPush()).toEqual([[two.id, second]]);
+    expect((await registerPush(one, { credential: first })).status).toBe(200);
+    expect(storedPush()).toEqual([[two.id, second], [one.id, first]]);
+  });
+
+  it("stores nothing without a clear yes, logs nothing, and the next try works", async () => {
+    const phone = await pair();
+    const logs = (["error", "warn", "log"] as const).map((name) => vi.spyOn(console, name).mockImplementation(() => undefined));
+    try {
+      for (const answer of [
+        async () => { throw new TypeError(`fetch failed ${CREDENTIAL}`); },
+        async () => new Response("no JSON"), async () => Response.json(null), async () => Response.json({ valid: "true" }), async () => new Response(null, { status: 204 }),
+        ...[302, 400, 403, 404, 429, 500, 503].map((status) => async () => new Response("{}", { status, headers: { Location: "https://evil.example/" } })),
+      ]) {
+        verifyFetch.mockReset().mockImplementation(answer);
+        expect(refusal(await registerPush(phone))).toEqual([503, "push_check_unavailable"]);
+        expect(verifyFetch).toHaveBeenCalledTimes(1);
+        expect(storedPush()).toEqual([]);
+      }
+      for (const log of logs) expect(log).not.toHaveBeenCalled();
+    } finally { for (const log of logs) log.mockRestore(); }
+    verifyFetch.mockImplementation(async () => Response.json({ valid: true }));
+    expect((await registerPush(phone)).status).toBe(200);
+  });
+
+  it("makes no call for a body that fails a check of this Warden, and one call for one nonce", async () => {
+    const phone = await pair();
+    const good = await pushBody(phone);
+    await install(phone, { ...good, signature_b64: Buffer.alloc(64, 1).toString("base64") });
+    await install(phone, good);
+    await registerPush(phone, { expires_at: new Date(clock + 9 * DAY).toISOString() });
+    await send("POST", "/api/device/push", { json: await pushBody(phone) });
+    expect(verifyFetch).not.toHaveBeenCalled();
+    const body = await pushBody(phone);
+    const both = await Promise.all([install(phone, body), install(phone, body)]);
+    expect(both.map((r) => r.status).sort()).toEqual([200, 409]);
+    expect(verifyFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("an end or a revocation of the iPhone during the check stores nothing", async () => {
+    const phone = await pair();
+    const revocation = secret("shrev");
+    const ends = [
+      () => send("POST", "/api/device/push/revoke", { json: { revocation_token: revocation } }),
+      () => call(phone, "POST", "/api/device/push/remove", { registration_id: digest(revocation) }),
+    ];
+    for (const [i, end] of ends.entries()) {
+      const answer = holdCheck();
+      const reply = registerPush(phone, { revocation });
+      await asked(i + 1);
+      expect((await end()).status).toBe(200);
+      answer();
+      expect(refusal(await reply)).toEqual([409, "push_registration_ended"]);
+      expect(storedPush()).toEqual([]);
+    }
+    const answer = holdCheck();
+    const reply = registerPush(phone);
+    await asked(3);
+    await post(`/devices/${phone.id}/revoke`, { confirmed: "1" });
+    answer();
+    expect(refusal(await reply)).toEqual([401, "device_revoked"]);
+    expect(storedPush()).toEqual([]);
+  });
+
+  it("a late revocation of an old registration does not end the newer one that waits for the check", async () => {
+    const phone = await pair();
+    const [old, next] = [secret("shrev"), secret("shpush")];
+    await registerPush(phone, { revocation: old });
+    const answer = holdCheck();
+    const reply = registerPush(phone, { credential: next });
+    await asked(2);
+    const revoke = () => send("POST", "/api/device/push/revoke", { json: { revocation_token: old } });
+    expect((await revoke()).json).toEqual({ revoked: true });
+    expect(refusal(await revoke())).toEqual([404, "registration_not_found"]);
+    answer();
+    expect((await reply).status).toBe(200);
+    expect(storedPush()).toEqual([[phone.id, next]]);
+  });
+
+  it("a late answer for an old registration does not replace the newer one, and another iPhone changes nothing", async () => {
+    const [phone, other] = [await pair("One"), await pair("Two")];
+    const answer = holdCheck();
+    const old = registerPush(phone);
+    await asked(1);
+    const next = secret("shpush");
+    expect((await registerPush(other, { credential: secret("shpush") })).status).toBe(200);
+    expect((await registerPush(phone, { credential: next })).status).toBe(200);
+    answer();
+    expect(refusal(await old)).toEqual([409, "push_registration_ended"]);
+    expect(storedPush()).toContainEqual([phone.id, next]);
+    expect(storedPush()).toHaveLength(2);
+  });
+});
+
+describe("the push for a new request", () => {
+  it("does nothing without a credential", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      await pair();
+      const { id } = request();
+      await settle();
+      expect(state(id)).toBe("pending");
+      expect(pushFetch).not.toHaveBeenCalled();
+      expect(log).not.toHaveBeenCalled();
+    } finally { log.mockRestore(); }
+  });
+
+  it("sends the two IDs, and nothing else, one time for each request", async () => {
+    const phone = await pair();
+    await registerPush(phone);
+    const { id } = request();
+    // Not in the call that makes the request.
+    expect(pushFetch).not.toHaveBeenCalled();
+    await settle();
+    expect(pushFetch.mock.calls).toEqual([["https://app.salvorsecurity.com/api/mobile/self-hosted/notify", {
+      method: "POST", redirect: "manual", signal: expect.any(AbortSignal),
+      headers: { Authorization: `Bearer ${CREDENTIAL}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ instance_id: phone.instance, event_id: id }),
+    }]]);
+    expect(id).toMatch(/^req_[A-Za-z0-9_-]{1,64}$/);
+    app.owner.decide(id, "deny");
+    await settle();
+    expect(pushFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("sends one call for each iPhone with its own credential, and a removal stops that iPhone only", async () => {
+    const [one, two] = [await pair("One"), await pair("Two")];
+    const [first, second] = [secret("shpush"), secret("shpush")];
+    await registerPush(one, { credential: first });
+    await registerPush(two, { credential: second });
+    await pair("No push");
+    const sent = () => pushFetch.mock.calls.map(([, init]) => (init!.headers as Record<string, string>).Authorization);
+    request();
+    await settle();
+    expect(sent()).toEqual([`Bearer ${first}`, `Bearer ${second}`]);
+    await call(one, "POST", "/api/device/push/remove", { registration_id: (await pushOf(one))[1] });
+    pushFetch.mockClear();
+    request("Another form");
+    await settle();
+    expect(sent()).toEqual([`Bearer ${second}`]);
+  });
+
+  it("a 401 removes that credential only, and not one that came in the meantime", async () => {
+    const [one, two] = [await pair("One"), await pair("Two")];
+    const [first, second, next] = [secret("shpush"), secret("shpush"), secret("shpush")];
+    await registerPush(one, { credential: first });
+    await registerPush(two, { credential: second });
+    let refuse!: () => void;
+    const held = new Promise<void>((done) => { refuse = done; });
+    const answer = async (_url: unknown, init?: RequestInit) => {
+      const ended = (init!.headers as Record<string, string>).Authorization === `Bearer ${first}`;
+      if (ended) await held;
+      return new Response(null, { status: ended ? 401 : 200 });
+    };
+    pushFetch.mockImplementation(answer as typeof fetch);
+    request();
+    await settle();
+    await registerPush(one, { credential: next });
+    refuse();
+    await settle();
+    expect(new Map(storedPush() as Array<[string, string]>)).toEqual(new Map([[one.id, next], [two.id, second]]));
+
+    await registerPush(one, { credential: first });
+    request("Another form");
+    await settle();
+    expect(storedPush()).toEqual([[two.id, second]]);
+    expect([(await pushOf(one))[0], (await pushOf(two))[0]]).toEqual([false, true]);
+    expect((await registerPush(one, { credential: next })).status).toBe(200);
+  });
+
+  it("waits for the commit, and sends nothing after a rollback", async () => {
+    await registerPush(await pair());
+    expect(() => app.db.transaction(() => { request(); throw new Error("fictional"); })()).toThrow("fictional");
+    await settle();
+    expect(pushFetch).not.toHaveBeenCalled();
+    const { id } = app.db.transaction(() => request())();
+    await settle();
+    expect(pushFetch.mock.calls.map(([, init]) => JSON.parse(init!.body as string).event_id)).toEqual([id]);
+  });
+
+  it("a failed push changes nothing, is not tried again and logs nothing", async () => {
+    const phone = await pair();
+    await registerPush(phone);
+    const logs = (["error", "warn", "log"] as const).map((name) => vi.spyOn(console, name).mockImplementation(() => undefined));
+    const answers: Array<() => Promise<Response>> = [
+      async () => { throw new TypeError(`fetch failed ${CREDENTIAL}`); },
+      () => { throw new Error("no promise"); },
+      () => new Promise<Response>(() => undefined),
+      ...[302, 404, 429, 500, 503].map((status) => async () => new Response("no", { status, headers: { Location: "https://evil.example/", "Retry-After": "0" } })),
+    ];
+    try {
+      for (const answer of answers) {
+        pushFetch.mockReset().mockImplementation(answer);
+        const { id } = request();
+        await settle();
+        expect(state(id)).toBe("pending");
+        expect(pushFetch).toHaveBeenCalledTimes(1);
+        expect(storedPush()).toEqual([[phone.id, CREDENTIAL]]);
+      }
+      for (const log of logs) expect(log).not.toHaveBeenCalled();
+    } finally { for (const log of logs) log.mockRestore(); }
+  });
+
+  it("sends nothing when no iPhone is active", async () => {
+    await registerPush(await pair());
+    rotateWebToken(tokenPath);
+    request();
+    await settle();
+    // The file alone stops the iPhones. The credential is still in the database.
+    expect(storedPush()).toHaveLength(1);
+    expect(pushFetch).not.toHaveBeenCalled();
+    rmSync(tokenPath);
+    request("No token file");
+    await settle();
+    expect(pushFetch).not.toHaveBeenCalled();
+  });
+
+  it("reads the token file that the web app uses, also at a custom path", async () => {
+    await web.close();
+    const before = tokenPath;
+    tokenPath = join(dir, "custom-token");
+    const { token } = ensureWebToken(tokenPath);
+    rmSync(before);
+    await serve(token);
+    const phone = await pair();
+    await registerPush(phone);
+    request();
+    await settle();
+    expect(pushFetch).toHaveBeenCalledTimes(1);
+    rotateWebToken(tokenPath);
+    request("After a new token");
+    await settle();
+    expect(pushFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("skips an ID that Warden Cloud refuses", async () => {
+    await registerPush(await pair());
+    const { id } = request();
+    app.db.pragma("foreign_keys = OFF");
+    const push = selfHostedPush({ db: app.db, ownerToken: () => readWebToken(tokenPath), fetchImpl: pushFetch, now: () => clock });
+    await settle();
+    pushFetch.mockClear();
+    for (const bad of ["req_", "req_a b", `req_${"a".repeat(65)}`, `${id}\n`]) {
+      app.db.prepare("UPDATE pending_items SET request_id = ?").run(bad);
+      push(bad);
+      await settle();
+    }
+    expect(pushFetch).not.toHaveBeenCalled();
+  });
+
+  it("hosted Warden sends nothing, also with a credential in its database", async () => {
+    await registerPush(await pair());
+    const item = { uri: app.vault.getMeta("home_address")!.uri, description: "Home address", reason: "Your rule asks first" };
+    const make = (profile: { hosted: boolean }) => makeApp({}, () => new Date(clock), { pushFetch, googleFetch: async () => { throw new Error("no network"); },
+      ports: { profile, paths: app.paths } }, "", app.db).pending.create({ agent: "claude-code", question: null, purpose: "Fill in a form", taskId: null, items: [item] }, 1);
+    make(HOSTED);
+    await settle();
+    expect(pushFetch).not.toHaveBeenCalled();
+    // The same database in self-hosted Warden sends it.
+    make({ hosted: false });
+    await settle();
+    expect(pushFetch).toHaveBeenCalledTimes(1);
   });
 });

@@ -127,6 +127,10 @@ const TABLE: Array<[name: string, method: string, path: string, access: string]>
   ["device.approvals.show", "GET", "/api/device/approvals/:request", "device"],
   ["device.nonce", "POST", "/api/device/nonce", "device"],
   ["device.decide", "POST", "/api/device/approvals/:request/decision", "device"],
+  ["device.push.nonce", "POST", "/api/device/push/nonce", "device"],
+  ["device.push", "POST", "/api/device/push", "device"],
+  ["device.push.remove", "POST", "/api/device/push/remove", "device"],
+  ["device.push.revoke", "POST", "/api/device/push/revoke", "device"],
   ["settings", "GET", "/settings", "owner"],
   ["settings.verify-audit", "POST", "/settings/verify-audit", "owner"],
   ["settings.audit-export", "GET", "/settings/audit-export", "owner"],
@@ -291,7 +295,7 @@ describe("the route table", () => {
       // The owner session gives nothing on the device routes. test/device-api.test.ts checks their answers.
       ...Object.fromEntries(server.routes.filter((r) => r.access === "device").map((r) => [r.name, async () => {
         const reply = await send(r.method, samplePath(r), { cookie: s.cookie, headers: { "Content-Type": "application/json" } });
-        expect(reply.status).toBe(r.name.startsWith("device.pair.") ? 400 : 401);
+        expect(reply.status).toBe(r.name.startsWith("device.pair.") || r.name === "device.push.revoke" ? 400 : 401);
       }])),
       "settings": async () => { expect((await get("/settings")).status).toBe(200); },
       "settings.verify-audit": async () => { expect((await post("/settings/verify-audit")).status).toBe(200); },

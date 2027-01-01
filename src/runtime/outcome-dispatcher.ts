@@ -123,9 +123,12 @@ export class OutcomeDispatcher {
       if (!permitted(addresses, target.allowPrivate)) return { outcome: "blocked_address", retry: false };
       const body = Buffer.from(event.body, "utf8");
       const timestamp = String(Math.floor(this.now().getTime() / 1000));
+      const signature = signatureOf(target.secret, timestamp, body);
       const result = await postOnce(target.url, addresses[(event.attempts - 1) % addresses.length]!, body, {
         "Content-Type": "application/json", "User-Agent": "Warden-Webhook/1", "X-Warden-Event-Id": event.event_id,
-        "X-Warden-Timestamp": timestamp, "X-Warden-Signature": signatureOf(target.secret, timestamp, body),
+        "X-Warden-Timestamp": timestamp, "X-Warden-Signature": signature,
+        // The same signature for a receiver that checks only the Stripe form: the time and the signature in one header.
+        "X-Warden-Signature-Stripe": `t=${timestamp},${signature}`,
       }, { signal, ca: this.options.ca });
       if (!this.stop.signal.aborted || result.outcome !== "timeout") return result;
       return result.unsent ? undefined : { outcome: "interrupted", retry: true };

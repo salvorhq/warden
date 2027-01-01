@@ -9,7 +9,7 @@ import { createHash } from "node:crypto";
 import type { App } from "../app.js";
 import { EDIT_CARD, type OwnerSummary } from "../application/connector.js";
 import { OwnerDecisionError } from "../application/lifecycle.js";
-import { DeviceError, deviceName, p256Key, verifySignature, type ActiveDevice, type DeviceStore } from "../device-pairing.js";
+import { DeviceError, deviceName, p256Key, verifySignature, type ActiveDevice, type DeviceStore, type PushState } from "../device-pairing.js";
 import { GMAIL_CARD } from "../gmail/text.js";
 import { agentNames } from "./words.js";
 import { requestTitle } from "./pages/approvals.js";
@@ -128,12 +128,24 @@ export function deviceApi(app: App, store: DeviceStore, instanceName: string, no
       return work(store.authenticate(authorization), sent, params);
     });
 
+  /** The push of the calling device. It never has the credential. */
+  const pushState = (push: PushState | null) => ({ push_configured: push !== null, push_registration_id: push?.registration_id ?? null, push_expires_at: push?.expires_at ?? null });
+
   /** As paired, but the last check of the device and the change are one transaction. A revocation in another process comes before both or after both. */
-  const changing = (name: string, path: string, work: (body: Record<string, unknown>) => object): DeviceRoute =>
+  const changing = (name: string, path: string, work: (device: ActiveDevice, body: Record<string, unknown>) => object): DeviceRoute =>
     route(name, "POST", path, async ({ authorization, body }) => {
       store.authenticate(authorization);
       const sent = await body();
-      return store.locked(() => { store.authenticate(authorization); return work(sent); });
+      // A refusal is a value here, not an exception: the nonce stays used after a bad signature.
+      const result = store.locked(() => {
+        try { return { answer: work(store.authenticate(authorization), sent) }; }
+        catch (error) {
+          if (error instanceof DeviceError) return { refusal: error };
+          throw error;
+        }
+      });
+      if (result.refusal) throw result.refusal;
+      return result.answer!;
     });
 
   function decide(device: ActiveDevice, body: Record<string, unknown>, id: string): object {
@@ -177,7 +189,7 @@ export function deviceApi(app: App, store: DeviceStore, instanceName: string, no
       const found = store.poll(text(sent, "session_id"), text(sent, "poll_secret"));
       return found.status === "confirmed" ? { ...found, ...instance(), instance_fingerprint: store.instance().instance_fingerprint } : found;
     }),
-    paired("device.me", "GET", "/api/device/me", ({ device_id, device_name, paired_at }) => ({ ...instance(), device_id, device_name, paired_at, push_configured: store.pushConfigured() })),
+    paired("device.me", "GET", "/api/device/me", ({ device_id, device_name, paired_at }) => ({ ...instance(), device_id, device_name, paired_at, ...pushState(store.pushOf(device_id)) })),
     paired("device.approvals", "GET", "/api/device/approvals", () => ({ ...instance(), approvals: waitingRequests().map(approval) })),
     paired("device.approvals.show", "GET", "/api/device/approvals/:request", (_device, _body, [id]) => {
       const request = waitingRequest(id!);
@@ -203,15 +215,27 @@ export function deviceApi(app: App, store: DeviceStore, instanceName: string, no
       if (result.refusal) throw result.refusal;
       return result.answer!;
     }),
-    changing("device.push", "/api/device/push", (body) => {
-      only(body, "instance_id", "push_credential");
-      store.setPush(text(body, "instance_id"), text(body, "push_credential"));
-      return { push_configured: true };
-    }),
-    { ...changing("device.push.remove", "/api/device/push/remove", (body) => {
+    { ...changing("device.push.nonce", "/api/device/push/nonce", (device, body) => {
       only(body);
-      store.clearPush();
-      return { push_configured: false };
+      return { ...store.issuePushNonce(device.device_id), instance_id: store.instance().instance_id };
     }), bodyOptional: true },
+    changing("device.push", "/api/device/push", (device, body) => {
+      only(body, "instance_id", "registration_id", "push_credential", "expires_at", "nonce", "signature_b64");
+      store.setPush(device, text(body, "instance_id"), { registration_id: text(body, "registration_id"), credential: text(body, "push_credential"),
+        expires_at: text(body, "expires_at"), nonce: text(body, "nonce"), signature_b64: text(body, "signature_b64") });
+      return pushState(store.pushOf(device.device_id));
+    }),
+    changing("device.push.remove", "/api/device/push/remove", (device, body) => {
+      only(body, "registration_id");
+      store.removePush(device.device_id, text(body, "registration_id"));
+      return pushState(store.pushOf(device.device_id));
+    }),
+    // It reads no device token: the revocation token is the only way in, and the answer is the same for an unknown one.
+    route("device.push.revoke", "POST", "/api/device/push/revoke", async ({ body }) => {
+      const sent = await body();
+      only(sent, "revocation_token");
+      store.revokePush(text(sent, "revocation_token"));
+      return { revoked: true };
+    }),
   ];
 }

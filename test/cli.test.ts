@@ -122,15 +122,15 @@ describe("warden CLI", () => {
       before.store.register(code, "Fictional iPhone", key);
       if (answer) expect(before.store.confirm(session_id)).toBe(true);
     }
-    before.db.prepare("UPDATE device_instance_meta SET push_relay_url = 'https://app.salvorsecurity.com', push_instance_id = instance_id, push_credential = 'fictional'").run();
-    expect(before.store.pushConfigured()).toBe(true);
+    before.db.prepare(`INSERT INTO device_push_credentials SELECT device_id, 'fictional', 'fictional', '2099-01-01T00:00:00.000Z', 'fictional', 'fictional' FROM paired_devices`).run();
+    expect(before.db.prepare("SELECT count(*) FROM device_push_credentials").pluck().get()).toBe(1);
     before.db.close();
     err = [];
     expect(await cli("token", "rotate", "web")).toBe(0);
     expect(err).toEqual(["The old token and every web session no longer work.", "The paired iPhones no longer work. Pair them again on the Devices page."]);
     const { db } = open();
     expect(db.prepare("SELECT revoked_at FROM paired_devices").pluck().all()).toEqual([expect.any(String)]);
-    expect(db.prepare("SELECT push_relay_url, push_instance_id, push_credential FROM device_instance_meta").get()).toEqual({ push_relay_url: null, push_instance_id: null, push_credential: null });
+    expect(db.prepare("SELECT * FROM device_push_credentials").all()).toEqual([]);
     expect(db.prepare("SELECT status, pending_token_plaintext_once AS token FROM device_pairing_sessions").all()).toEqual([{ status: "rejected", token: null }, { status: "rejected", token: null }]);
     db.close();
   });

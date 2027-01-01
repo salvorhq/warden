@@ -23,11 +23,11 @@ function snapshot(db: Database.Database) {
 
 /**
  * Version 7 adds four new, empty tables for the paired iPhones. Version 8 adds two empty tables for the request outcomes, and three empty
- * columns. The other tables stay as they were.
+ * columns. Version 9 adds one empty table for the push credentials of the iPhones. The other tables stay as they were.
  */
 function withoutDevices({ device_instance_meta: meta, device_pairing_sessions: sessions, paired_devices: devices, device_nonces: nonces,
-  agent_webhooks: webhooks, request_outcomes: outcomes, ...kept }: ReturnType<typeof snapshot>) {
-  expect([meta, sessions, devices, nonces, webhooks, outcomes]).toEqual([[], [], [], [], [], []]);
+  agent_webhooks: webhooks, request_outcomes: outcomes, device_push_credentials: pushes, ...kept }: ReturnType<typeof snapshot>) {
+  expect([meta, sessions, devices, nonces, webhooks, outcomes, pushes]).toEqual([[], [], [], [], [], [], []]);
   const drop = (table: string, columns: string[]) => {
     kept[table] = kept[table]!.map((row) => {
       const rest = { ...row as Record<string, unknown> };
@@ -190,7 +190,7 @@ describe("numbered SQLite migrations", () => {
   it("upgrades version seven, and a second run changes nothing", () => {
     const { path } = fixture();
     const old = openDb(path);
-    old.exec(`DROP TABLE agent_webhooks; DROP TABLE request_outcomes; DROP INDEX pending_read_key; DROP INDEX pending_outcome_backlog;
+    old.exec(`DROP TABLE device_push_credentials; DROP TABLE agent_webhooks; DROP TABLE request_outcomes; DROP INDEX pending_read_key; DROP INDEX pending_outcome_backlog;
       ALTER TABLE agents DROP COLUMN approval_hold_s; ALTER TABLE pending_requests DROP COLUMN read_key; ALTER TABLE pending_requests DROP COLUMN outcome_backlog;
       INSERT INTO agents (id, token_hash, approval_mode, native_approval, chat_approval, created_at) VALUES ('fixture', 'synthetic-hash', 'owner', 0, 0, '2026-01-01');
       INSERT INTO pending_requests (id, agent, approval_mode, native_approval, purpose, created_at, expires_at) VALUES ('req_fixture', 'fixture', 'owner', 0, 'Fixture', '2026-01-01', '2099-01-01');
@@ -202,12 +202,35 @@ describe("numbered SQLite migrations", () => {
       if (pass === 2) { const again = new Database(path); again.exec("UPDATE schema_version SET version = 7"); again.close(); }
       const db = openDb(path);
       try {
-        expect(withoutDevices(snapshot(db))).toEqual(withoutDevices({ ...before, agent_webhooks: [], request_outcomes: [],
+        expect(withoutDevices(snapshot(db))).toEqual(withoutDevices({ ...before, agent_webhooks: [], request_outcomes: [], device_push_credentials: [],
           agents: before.agents!.map((row) => ({ ...row as object, approval_hold_s: null })),
           pending_requests: before.pending_requests!.map((row) => ({ ...row as object, read_key: null, outcome_backlog: null })) }));
         const schema = db.prepare("SELECT name, sql FROM sqlite_master ORDER BY name").all();
         expect(schema).toEqual(first ??= schema);
-        expect(db.prepare("SELECT version FROM schema_version").get()).toEqual({ version: 8 });
+        expect(db.prepare("SELECT version FROM schema_version").get()).toEqual({ version: 9 });
+      } finally { db.close(); }
+    }
+  });
+
+  it("upgrades version eight with its paired iPhones, and removes a shared push credential", () => {
+    const { path } = fixture();
+    const old = openDb(path);
+    old.exec(`DROP TABLE device_push_credentials;
+      INSERT INTO device_instance_meta VALUES (1, 'inst_fixture', x'01', x'02', 'fingerprint', '2026-01-01', 'https://app.salvorsecurity.com', 'inst_fixture', 'fictional');
+      INSERT INTO paired_devices VALUES ('dev_fixture', 'Fictional iPhone', 'key', 'hash', 'owner', '2026-01-01', NULL, NULL);
+      INSERT INTO device_nonces VALUES ('nonce_fixture', 'dev_fixture', 'req_fixture', '2026-01-01', NULL);
+      UPDATE schema_version SET version = 8;`);
+    const before = snapshot(old); old.close();
+    let first: unknown;
+    for (let pass = 0; pass < 3; pass++) {
+      if (pass === 2) { const again = new Database(path); again.exec("UPDATE schema_version SET version = 8"); again.close(); }
+      const db = openDb(path);
+      try {
+        expect(snapshot(db)).toEqual({ ...before, device_push_credentials: [],
+          device_instance_meta: before.device_instance_meta!.map((row) => ({ ...row as object, push_relay_url: null, push_instance_id: null, push_credential: null })) });
+        const schema = db.prepare("SELECT name, sql FROM sqlite_master ORDER BY name").all();
+        expect(schema).toEqual(first ??= schema);
+        expect(db.prepare("SELECT version FROM schema_version").get()).toEqual({ version: 9 });
       } finally { db.close(); }
     }
   });

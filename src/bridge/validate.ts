@@ -389,7 +389,7 @@ const chatFields = { uri: beeperChat, network: shortName, title: shortName, kind
   participantCount: count, lastActivityAt: time.nullable() };
 const beeperChatSchema = z.strictObject(chatFields);
 const beeperDetails = z.strictObject({ ...chatFields, people: z.array(z.strictObject({ id: beeperId, name: shortName, named: z.boolean(), handles: z.array(shortName).max(3), self: z.boolean() })),
-  participantsComplete: z.boolean(), participantsHash: digest.nullable(), hasDraft: z.boolean(), draftFingerprint: digest.nullable(), isMerged: z.boolean(), isReadOnly: z.boolean(), maxTextChars: count.nullable() })
+  participantsComplete: z.boolean(), participantsHash: digest.nullable(), hasDraft: z.boolean(), draftFingerprint: digest.nullable(), isMerged: z.boolean(), isReadOnly: z.boolean(), maxTextChars: count.nullable(), sameName: z.enum(["distinct", "alike"]).nullable() })
   .refine((chat) => chat.participantsComplete ? chat.participantsHash === participantsHash(chat.people) : chat.participantsHash === null && !chat.people.length)
   .refine((chat) => chat.hasDraft || chat.draftFingerprint === null);
 const draftReceipt = z.strictObject({ chat: beeperChat, accountId: beeperId, hasDraft: z.literal(true), draftFingerprint: digest.nullable(), participantsHash: digest.nullable() });

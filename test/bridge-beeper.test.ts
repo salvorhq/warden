@@ -564,6 +564,65 @@ describe("the Beeper writes", () => {
       expect(await mac().ask({ op: "getChat", chat: SAM })).toMatchObject({ hasDraft: true, draftFingerprint: null });
     });
 
+    describe("sameName", () => {
+      const sameName = async () => (await mac().ask({ op: "getChat", chat: SAM }) as BeeperChatDetails).sameName;
+      const add = (over: Parameters<typeof fakeChat>[3] = {}, title = "Sam", account = "telegram") => beeper.chats.push(fakeChat("!other:local", account, title, { participants: people("Sam"), ...over }));
+
+      it("is null when no other chat of the account has the name", async () => {
+        add({}, "Sam Smith");
+        beeper.chats.push(fakeChat("!slack:local", "slack", "Sam"));
+        expect(await sameName()).toBeNull();
+        const calls = beeper.calls.filter((c) => c.path === "/v1/chats/search");
+        expect(calls.map((c) => Object.fromEntries(c.query))).toEqual([{ query: "Sam", scope: "titles", accountIDs: "telegram", limit: "200" }]);
+      });
+
+      it.each<[string, object]>([["the type", { type: "group" }], ["the number of people", { participants: people("Sam", "Kim") }], ["the last activity", { lastActivity: "2026-12-20T09:01:00Z" }],
+        ["the people", { participants: people("Kim") }], ["a phone number", { participants: { ...people("Sam"), items: [{ id: "@me", isSelf: true }, { id: "@sam", fullName: "Sam", phoneNumber: "+15550101" }] } }]])("is distinct when the other chat differs in %s", async (_name, over) => {
+        add(over);
+        expect(await sameName()).toBe("distinct");
+      });
+
+      it.each<[string, object, string?]>([["has the same details", {}], ["has a name that looks the same", {}, " \uff33AM\u200b "], ["differs only in seconds", { lastActivity: "2026-12-20T09:00:59Z" }], ["has no last activity", { lastActivity: "" }],
+        ["has other people in a list that is not complete", { participants: { ...people("Kim"), hasMore: true } }], ["has only an ID for the person", { participants: { ...people("Sam"), items: [{ id: "@me", isSelf: true }, { id: "@x" }] } }]])("is alike when the other chat %s", async (name, over, title) => {
+        if (name === "has only an ID for the person") chat().participants = { ...people("Sam"), items: [{ id: "@me", isSelf: true }, { id: "@sam" }] };
+        beeper.foundChats = () => beeper.chats.filter((c) => c.accountID === "telegram" && ["!sam:local", "!other:local"].includes(c.id));
+        add(over, title);
+        expect(await sameName()).toBe("alike");
+      });
+
+      it("is alike when one of two other chats can be the same", async () => {
+        add({ type: "group" });
+        beeper.chats.push(fakeChat("!third:local", "telegram", "Sam"));
+        expect(await sameName()).toBe("alike");
+      });
+
+      it("is alike when the Mac cannot tell", async () => {
+        beeper.searchFault = 500;
+        expect(await sameName()).toBe("alike");
+        beeper.searchFault = undefined;
+        // The search does not find the chat itself, so it proves nothing.
+        beeper.foundChats = () => [];
+        expect(await sameName()).toBe("alike");
+        beeper.foundChats = undefined;
+        beeper.moreChats = true;
+        expect(await sameName()).toBe("alike");
+        beeper.moreChats = false;
+        for (const title of ["", " ", "no name"]) { chat().title = title; expect(await sameName(), title).toBe("alike"); }
+      });
+
+      it("gives no answer after a pause during the search", async () => {
+        beeper.before = (call) => { if (call.path === "/v1/chats/search") setPaused(files, true); };
+        await expect(sameName()).rejects.toThrow("BRIDGE_PAUSED");
+      });
+
+      it("changes nothing for beeper/2, which also makes no search", async () => {
+        add();
+        const plain = await mac().ask({ op: "getChat", chat: SAM }, 10_000, 2);
+        expect(plain).toEqual({ uri: SAM, network: "Telegram", title: "Sam", kind: "person", participants: ["Sam"], participantCount: 2, lastActivityAt: "2026-12-20T09:00:00.000Z" });
+        expect(beeper.calls.some((c) => c.path === "/v1/chats/search")).toBe(false);
+      });
+    });
+
     it("gives no people and no hash when the list is not complete or too large", async () => {
       const start = chat().participants;
       const many = Array.from({ length: 5_000 }, (_, i) => ({ id: `@p${i}`, fullName: "x".repeat(100) }));

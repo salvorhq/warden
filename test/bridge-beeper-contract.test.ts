@@ -188,12 +188,15 @@ describe("the Beeper writes", () => {
 
   it("accepts only results that answer the write", () => {
     const details = (change: object = {}) => ({ ...chat(), people: PEOPLE.map((p) => ({ ...p, name: p.id, named: false, handles: [] })), participantsComplete: true, participantsHash: participantsHash(PEOPLE),
-      hasDraft: true, draftFingerprint: HASH, isMerged: false, isReadOnly: false, maxTextChars: null, ...change });
+      hasDraft: true, draftFingerprint: HASH, isMerged: false, isReadOnly: false, maxTextChars: null, sameName: null, ...change });
     const [create, , , send] = WRITES.map(([, args]) => args);
     const get = { op: "getChat", chat: SAM } as const;
     expect(validateBeeperResult(get, details())).toEqual(details());
     expect(validateBeeperResult(get, details({ people: [], participantsComplete: false, participantsHash: null, hasDraft: false, draftFingerprint: null }))).toMatchObject({ hasDraft: false });
-    for (const bad of [{ participantsHash: HASH }, { participantsHash: null }, { participantsComplete: false }, { hasDraft: false }, { draft: "text" }, { uri: TEAM }]) expect(codeOf(() => validateBeeperResult(get, details(bad)))).toBe("PROTOCOL_ERROR");
+    for (const bad of [{ participantsHash: HASH }, { participantsHash: null }, { participantsComplete: false }, { hasDraft: false }, { draft: "text" }, { uri: TEAM }, { sameName: "same" }, { sameName: undefined }]) expect(codeOf(() => validateBeeperResult(get, details(bad)))).toBe("PROTOCOL_ERROR");
+    for (const sameName of ["distinct", "alike"]) expect(validateBeeperResult(get, details({ sameName }))).toMatchObject({ sameName });
+    // The result of beeper/2 has no such field.
+    expect(codeOf(() => validateBeeperResult(get, chat({ sameName: null })))).toBe("PROTOCOL_ERROR");
     const receipt = { chat: SAM, accountId: "telegram", hasDraft: true, draftFingerprint: HASH, participantsHash: HASH };
     for (const good of [receipt, { ...receipt, draftFingerprint: null, participantsHash: null }]) expect(validateBeeperResult(create!, good)).toEqual(good);
     for (const bad of [{ ...receipt, hasDraft: false }, { ...receipt, chat: TEAM }, { ...receipt, accountId: "slack" }, { ...receipt, people: [] }, { ...receipt, draftFingerprint: "x" }, details(), chat()])

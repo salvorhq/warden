@@ -155,6 +155,12 @@ export class BeeperClient {
   async facts(chat: string): Promise<BeeperChatFacts> {
     return factsOf(await this.get(`/v1/chats/${encodeURIComponent(chat)}`, [["maxParticipantCount", "-1"]]));
   }
+  /** The chats of one account with these words in the name. */
+  async titled(account: string, title: string): Promise<Page<BeeperChatFacts>> {
+    const v = object(await this.get("/v1/chats/search", [["query", title], ["scope", "titles"], ["accountIDs", account], ["limit", "200"]]));
+    // More results without a cursor are still more results.
+    return { items: list(v.items).map(factsOf), next: v.hasMore === false ? null : str(v.oldestCursor) ?? "more" };
+  }
   /** Sends only the draft field, so no other setting of the chat changes. */
   async draft(chat: string, text: string): Promise<void> {
     await this.call("PATCH", `/v1/chats/${encodeURIComponent(chat)}`, [], { draft: { text } });

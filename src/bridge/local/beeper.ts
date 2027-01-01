@@ -11,9 +11,11 @@
  */
 import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
+import { UNKNOWN_PERSON } from "../../beeper/account-names.js";
 import { sourceOf } from "../../beeper/text.js";
 import { beeperChatUri, parseBeeperChat } from "../../beeper/uri.js";
-import { BEEPER_LIMITS, BEEPER_WRITE_CAPABILITY, draftFingerprint, participantsHash, type BeeperChatDetails, type BeeperChatRef, type BeeperDraftReceipt, type BeeperMessage, type BeeperReadOperation, type BeeperResult, type BeeperSent, type BeeperWriteOperation } from "../beeper-contract.js";
+import { oneLine } from "../../text.js";
+import { BEEPER_LIMITS, BEEPER_WRITE_CAPABILITY, draftFingerprint, participantsHash, type BeeperChatDetails, type BeeperChatRef, type BeeperDraftReceipt, type BeeperMessage, type BeeperReadOperation, type BeeperResult, type BeeperSameName, type BeeperSent, type BeeperWriteOperation } from "../beeper-contract.js";
 import { BRIDGE_LIMITS, BridgeError } from "../protocol.js";
 import { checkBeeperAuthorization, utf8Bytes } from "../validate.js";
 import { BeeperClient, BeeperError, type BeeperChat, type BeeperChatFacts, type BeeperText } from "./beeper-api.js";
@@ -118,7 +120,7 @@ export async function readBeeper(local: BeeperLocal, args: BeeperReadOperation, 
       unchanged();
       return [...open].map(([account, network]) => ({ account, network: short(network) }));
     }
-    case "getChat": return version >= BEEPER_WRITE_CAPABILITY.version ? openChat(args.chat, (c, chat) => c.facts(chat), async (chat) => detailsOf(chat)) : direct(args.chat, async (chat) => chatRef(chat));
+    case "getChat": return version >= BEEPER_WRITE_CAPABILITY.version ? openChat(args.chat, (c, chat) => c.facts(chat), async (chat) => ({ ...detailsOf(chat), sameName: await sameNameOf(chat, ask) })) : direct(args.chat, async (chat) => chatRef(chat));
     case "read": {
       const pages = cursors(connection, ["read", args.chat]);
       const start = pages.open(args.cursor);
@@ -274,11 +276,35 @@ const chatRef = (chat: BeeperChat): BeeperChatRef => ({
   participants: chat.participants.slice(0, BEEPER_LIMITS.maxParticipants).map((name) => short(name)), participantCount: chat.total, lastActivityAt: utc(chat.lastActivity),
 });
 const fingerprintOf = ({ draft }: BeeperChatFacts): string | null => draft && !draft.attachments ? draftFingerprint(draft.text) : null;
-function detailsOf(chat: BeeperChatFacts): BeeperChatDetails {
+function detailsOf(chat: BeeperChatFacts): Omit<BeeperChatDetails, "sameName"> {
   const people = chat.people.map((p) => ({ ...p, name: short(p.name), handles: p.handles.map((handle) => short(handle)) }));
   const complete = chat.complete && utf8Bytes(JSON.stringify(people)) <= BEEPER_LIMITS.maxPeopleBytes;
   return { ...chatRef(chat), people: complete ? people : [], participantsComplete: complete, participantsHash: complete ? participantsHash(people) : null,
     hasDraft: chat.draft !== null, draftFingerprint: fingerprintOf(chat), isMerged: chat.merged || chat.inMerged, isReadOnly: chat.readOnly, maxTextChars: chat.maxText };
+}
+
+/** Two names that look the same to the owner, as in self-hosted Warden (src/beeper/flow.ts). */
+const looksOf = (name: string): string => oneLine(name, 200).normalize("NFKC").toLowerCase();
+/** true: the owner can see a difference in the facts that leave this Mac. The last activity counts to the minute. A list of people that is not complete proves nothing. */
+function lookDifferent(a: BeeperChatFacts, b: BeeperChatFacts): boolean {
+  const [x, y] = [detailsOf(a), detailsOf(b)];
+  const minuteOf = (time: string) => Math.floor(Date.parse(time) / 60_000);
+  const names = ({ people }: typeof x) => JSON.stringify(people.filter((p) => !p.self).map((p) => looksOf(p.named ? p.handles.length ? `${p.name} (${p.handles.join(", ")})` : p.name : UNKNOWN_PERSON)).sort());
+  return x.kind !== y.kind || x.participantCount !== y.participantCount || x.lastActivityAt !== null && y.lastActivityAt !== null && minuteOf(x.lastActivityAt) !== minuteOf(y.lastActivityAt) ||
+    x.participantsComplete && y.participantsComplete && names(x) !== names(y);
+}
+/** Compares the chat with each other chat of its account that has the same name. Without a sure answer of Beeper, it is "alike". `ask` still throws after a pause or a change by the owner. */
+async function sameNameOf(chat: BeeperChatFacts, ask: <T>(call: (client: BeeperClient) => Promise<T>) => Promise<T>): Promise<BeeperSameName> {
+  const title = oneLine(chat.title, 200);
+  // A page shows a chat without a name as "no name".
+  if (!title || title === "no name") return "alike";
+  const found = await ask((c) => c.titled(chat.account, title)).catch((error: unknown) => { if (error instanceof BeeperError) return null; throw error; });
+  if (!found || found.next !== null) return "alike";
+  const same = found.items.filter((i) => i.account === chat.account && looksOf(i.title) === looksOf(title));
+  const others = same.filter((i) => i.id !== chat.id);
+  // The search must also find the chat itself, once. If not, it cannot find a chat with the same name.
+  if (others.length !== same.length - 1) return "alike";
+  return !others.length ? null : others.every((i) => lookDifferent(chat, i)) ? "distinct" : "alike";
 }
 const messageOf = (m: BeeperText, chat: BeeperChat): BeeperMessage => ({
   chat: beeperChatUri(chat.account, chat.id), chatTitle: short(chat.title), from: short(m.sender), fromOwner: m.mine, at: utc(m.at), text: m.text === null ? null : short(m.text, BEEPER_LIMITS.maxTextChars),

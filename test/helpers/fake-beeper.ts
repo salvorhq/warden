@@ -181,6 +181,10 @@ export const fakeMessage = (id: string, chatID: string, accountID: string, text:
 export class FakeBridgeBeeper extends FakeBeeper {
   /** The HTTP status of each answer, when it is not 200. */
   fault: number | undefined;
+  /** What a search of chats finds. Default: the chats of every account with the words in the name. */
+  foundChats: (() => FakeChat[]) | undefined;
+  /** true: a search of chats says that it has more results. */
+  moreChats = false;
   override accounts: Array<Record<string, unknown>> = [
     { accountID: "telegram", network: "Telegram", status: "connected", user: { id: "@me", fullName: "Alex Example" } },
     { accountID: "whatsapp", network: "WhatsApp", status: "connected", user: { id: "@wa", phoneNumber: "+15550000" } },
@@ -218,6 +222,12 @@ export class FakeBridgeBeeper extends FakeBeeper {
     // Like a careless source: the account filter and the chat filter are not applied, so only the filter of the bridge protects the owner.
     if (call.path === "/v1/accounts") return { status: 200, body: this.accounts };
     if (call.path === "/v1/chats") return { status: 200, body: paged(this.chats) };
+    if (call.path === "/v1/chats/search") {
+      if (this.searchFault) return error(this.searchFault);
+      const words = call.query.get("query")!.toLowerCase().split(/\s+/);
+      const items = this.foundChats?.() ?? this.chats.filter((c) => words.every((word) => c.title.toLowerCase().includes(word)));
+      return { status: 200, body: { items, hasMore: this.moreChats, oldestCursor: null, newestCursor: null } };
+    }
     if (call.path === "/v1/messages/search") return { status: 200, body: { ...paged(this.messages), chats: Object.fromEntries(this.chats.map((c) => [c.id, c])) } };
     const [, id, messages] = /^\/v1\/chats\/([^/]+)(\/messages)?$/.exec(call.path) ?? [];
     const found = this.chats.find((c) => c.id === id);

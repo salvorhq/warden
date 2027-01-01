@@ -269,6 +269,7 @@ Your Mac does not rely on the checks of Hosted Warden. Before each write, it che
 - One approval is one attempt. The bridge saves its use on the disk before it calls Beeper, so the approval does not work again after a restart.
 - The bridge never tries a send again. If the connection to Beeper stops during a send, the result is `SEND_OUTCOME_UNKNOWN`. Look at the chat in Beeper before you ask for a new send.
 - Hosted Warden gets the participants of a chat for your approval, and a fingerprint (SHA-256) of a draft. It does not get the text of a draft from Beeper.
+- Hosted Warden also learns if another chat of the same account has the same name, so that it can warn you. It learns if you can see a difference between the chats, or if the bridge cannot tell. This counts each chat of the account, also a blocked one. Hosted Warden does not learn which chat it is.
 - Beeper has no call that checks a chat and writes or sends in one step. The bridge cannot see a change in the last moment before a write. So a draft that you start in that moment can be overwritten, and a send can miss an edit of the draft.
 - After it writes a draft, the bridge reads the chat again. If Beeper then shows no draft, the result is `DRAFT_OUTCOME_UNKNOWN`. Look at the chat in Beeper before you ask for a new draft.
 

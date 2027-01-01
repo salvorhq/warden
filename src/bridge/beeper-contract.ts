@@ -86,6 +86,12 @@ export interface BeeperAccountRef { account: string; network: string }
 export interface BeeperChatRef { uri: string; network: string; title: string; kind: "person" | "group"; participants: string[]; participantCount: number; lastActivityAt: string | null }
 /** One person in a chat. `named` false: `name` is only an ID. `handles`: the user name, phone number and email address that `name` does not show. `self`: the owner. */
 export interface BeeperPerson { id: string; name: string; named: boolean; handles: string[]; self: boolean }
+/**
+ * Whether another chat of the account has the same name, as self-hosted Warden shows it. null: no. "distinct": yes, and the owner can
+ * see a difference in the type, the number of people, the last activity or the people. "alike": another chat can have the same details
+ * too, or the Mac cannot tell. It counts each chat of the account, also one that a rule or the local policy closes. It names none of them.
+ */
+export type BeeperSameName = "distinct" | "alike" | null;
 /** The facts for the approval of a write and for its checks. The text of a draft never leaves the Mac. */
 export interface BeeperChatDetails extends BeeperChatRef {
   /** All people, with the owner. Empty when Beeper did not give all of them, or when they are too many (maxPeopleBytes). */
@@ -101,6 +107,7 @@ export interface BeeperChatDetails extends BeeperChatRef {
   isReadOnly: boolean;
   /** The longest text of this chat, in characters. null: Beeper gave no limit. */
   maxTextChars: number | null;
+  sameName: BeeperSameName;
 }
 export const isBeeperChatDetails = (chat: BeeperChatRef): chat is BeeperChatDetails => Object.hasOwn(chat, "participantsHash");
 /**

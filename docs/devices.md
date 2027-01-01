@@ -142,7 +142,7 @@ Without a push, the values are `false`, `null` and `null`.
 | Event | Result |
 | --- | --- |
 | `POST push/remove` with `{ "registration_id": "..." }` | Removes that registration of the calling iPhone. A newer one stays. |
-| `POST push/revoke` with `{ "revocation_token": "warden_shrev_..." }` | Removes the registration whose ID is the SHA-256 of that token. It needs no device token. So an iPhone can still end its push after it removed the pairing. The answer is always `{ "revoked": true }`. |
+| `POST push/revoke` with `{ "revocation_token": "warden_shrev_..." }` | Removes the registration whose ID is the SHA-256 of that token. It needs no device token. So an iPhone can still end its push after it removed the pairing. The answer is `{ "revoked": true }`. If Warden has no such registration, the answer is `404` with `{ "error": "registration_not_found" }`. The iPhone tries again after every other answer. |
 | `expires_at` | The credential stops. Warden refuses an end that is more than 8 days away. Warden Cloud gives 7 days, and the iPhone renews the credential when you use the app. |
 | Warden Cloud answers 401 | Warden removes that credential, if it is still the same one. The iPhone then registers again. |
 | You revoke the iPhone | Warden removes its credential. |
@@ -152,6 +152,7 @@ Without a push, the values are `false`, `null` and `null`.
 | --- | --- |
 | 400 | `invalid_request`, `instance_mismatch`, `invalid_push_credential`, `invalid_registration_id`, `invalid_expires_at` |
 | 401 | `unauthorized`, `device_revoked`, `invalid_signature` |
+| 404 | `registration_not_found`: only for `POST push/revoke` |
 | 409 | `nonce_invalid`, `nonce_expired`, `nonce_replayed`, `push_credential_in_use` |
 | 409 | `push_credential_refused`: Warden Cloud did not give this credential for this iPhone, instance, registration and end |
 | 409 | `push_registration_ended`: a removal or a newer registration came during the check |

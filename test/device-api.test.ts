@@ -825,7 +825,7 @@ describe("the registration of the push", () => {
     await registerPush(phone, { revocation: old });
     await registerPush(phone, { credential: next });
     expect((await call(phone, "POST", "/api/device/push/remove", { registration_id: digest(old) })).json.push_configured).toBe(true);
-    expect((await send("POST", "/api/device/push/revoke", { json: { revocation_token: old } })).json).toEqual({ revoked: true });
+    expect(refusal(await send("POST", "/api/device/push/revoke", { json: { revocation_token: old } }))).toEqual([404, "registration_not_found"]);
     expect(storedPush()).toEqual([[phone.id, next]]);
     for (const json of [{}, { all: true }, { registration_id: digest(old), all: true }]) expect(refusal(await call(phone, "POST", "/api/device/push/remove", json))).toEqual([400, "invalid_request"]);
   });
@@ -837,10 +837,13 @@ describe("the registration of the push", () => {
     await registerPush(two);
     const revoke = (json: unknown) => send("POST", "/api/device/push/revoke", { json });
     for (const bad of [{}, { revocation_token: digest(revocation) }, { revocation_token: CREDENTIAL }, { revocation_token: one.token }, { revocation_token: revocation, all: true }]) expect(refusal(await revoke(bad))).toEqual([400, "invalid_request"]);
-    // An unknown token gets the same answer.
-    expect((await revoke({ revocation_token: secret("shrev") })).json).toEqual({ revoked: true });
+    // The iPhone takes only this exact answer as the end, so the whole body counts.
+    const notFound = { status: 404, json: { error: "registration_not_found" } };
+    const answer = async (token: string) => { const { status, json } = await revoke({ revocation_token: token }); return { status, json }; };
+    expect(await answer(secret("shrev"))).toEqual(notFound);
     expect(storedPush()).toHaveLength(2);
-    for (let i = 0; i < 2; i++) expect((await revoke({ revocation_token: revocation })).json).toEqual({ revoked: true });
+    expect(await answer(revocation)).toEqual({ status: 200, json: { revoked: true } });
+    expect(await answer(revocation)).toEqual(notFound);
     expect(storedPush()).toEqual([[two.id, CREDENTIAL]]);
   });
 
@@ -1031,6 +1034,21 @@ describe("the check of a push credential by Warden Cloud", () => {
     answer();
     expect(refusal(await reply)).toEqual([401, "device_revoked"]);
     expect(storedPush()).toEqual([]);
+  });
+
+  it("a late revocation of an old registration does not end the newer one that waits for the check", async () => {
+    const phone = await pair();
+    const [old, next] = [secret("shrev"), secret("shpush")];
+    await registerPush(phone, { revocation: old });
+    const answer = holdCheck();
+    const reply = registerPush(phone, { credential: next });
+    await asked(2);
+    const revoke = () => send("POST", "/api/device/push/revoke", { json: { revocation_token: old } });
+    expect((await revoke()).json).toEqual({ revoked: true });
+    expect(refusal(await revoke())).toEqual([404, "registration_not_found"]);
+    answer();
+    expect((await reply).status).toBe(200);
+    expect(storedPush()).toEqual([[phone.id, next]]);
   });
 
   it("a late answer for an old registration does not replace the newer one, and another iPhone changes nothing", async () => {

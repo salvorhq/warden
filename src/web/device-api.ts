@@ -155,8 +155,11 @@ export function deviceApi(app: App, store: DeviceStore, instanceName: string, no
 
   /** The registration of each device that waits for the answer of Warden Cloud. An end or a newer one in the meantime takes its place, so a late answer stores nothing. */
   const waitingPushes = new Map<string, string>();
-  const endWaitingPush = (registrationId: string, deviceId?: string): void => {
-    for (const [device, id] of waitingPushes) if (id === registrationId && (deviceId === undefined || device === deviceId)) waitingPushes.delete(device);
+  /** false: no device waits for this registration. */
+  const endWaitingPush = (registrationId: string, deviceId?: string): boolean => {
+    let ended = false;
+    for (const [device, id] of waitingPushes) if (id === registrationId && (deviceId === undefined || device === deviceId)) ended = waitingPushes.delete(device);
+    return ended;
   };
 
   /** The signature proves that the iPhone wants this credential. Only Warden Cloud knows if the credential belongs to the key of that iPhone. */
@@ -262,13 +265,13 @@ export function deviceApi(app: App, store: DeviceStore, instanceName: string, no
       store.removePush(device.device_id, id);
       return pushState(store.pushOf(device.device_id));
     }),
-    // It reads no device token: the revocation token is the only way in, and the answer is the same for an unknown one.
+    // It reads no device token: the revocation token is the only way in. The iPhone takes only the exact refusal as proof that the registration is gone.
     route("device.push.revoke", "POST", "/api/device/push/revoke", async ({ body }) => {
       const sent = await body();
       only(sent, "revocation_token");
       const token = text(sent, "revocation_token");
-      endWaitingPush(sha256Hex(token));
-      store.revokePush(token);
+      const waited = endWaitingPush(sha256Hex(token));
+      if (!store.revokePush(token) && !waited) throw new DeviceError(404, "registration_not_found");
       return { revoked: true };
     }),
   ];

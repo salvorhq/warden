@@ -176,10 +176,10 @@ export class DeviceStore {
     statement(this.db, "DELETE FROM device_push_credentials WHERE device_id = ? AND registration_id = ?").run(deviceId, registrationId);
   }
 
-  /** The iPhone has no device token after it removed the pairing. Its revocation token then ends the one registration that it belongs to. */
-  revokePush(revocationToken: string): void {
+  /** The iPhone has no device token after it removed the pairing. Its revocation token then ends the one registration that it belongs to. false: there is no such registration. */
+  revokePush(revocationToken: string): boolean {
     if (!PUSH_REVOCATION.test(revocationToken)) throw new DeviceError(400, "invalid_request");
-    statement(this.db, "DELETE FROM device_push_credentials WHERE registration_id = ?").run(sha256Hex(revocationToken));
+    return statement(this.db, "DELETE FROM device_push_credentials WHERE registration_id = ?").run(sha256Hex(revocationToken)).changes > 0;
   }
 
   /** Warden Cloud refused this credential. A newer one that the device gave in the meantime stays. */

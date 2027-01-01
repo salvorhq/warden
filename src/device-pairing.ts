@@ -44,7 +44,7 @@ export interface ActiveDevice extends PairedDevice { public_key_x963_b64: string
 
 /** A refusal of the device API: the HTTP status and the word in `error`. */
 export class DeviceError extends Error {
-  constructor(readonly status: 400 | 401 | 404 | 409 | 410, readonly code: string) {
+  constructor(readonly status: 400 | 401 | 404 | 409 | 410 | 503, readonly code: string) {
     super(code);
     this.name = "DeviceError";
   }
@@ -149,8 +149,8 @@ export class DeviceStore {
 
   issuePushNonce(deviceId: string): { nonce: string; expires_at: string } { return this.issueNonce(deviceId, PUSH_NONCE); }
 
-  /** Stores the credential that this device got from Warden Cloud. It replaces an earlier one of this device only. Call it in a transaction. */
-  setPush(device: ActiveDevice, instanceId: string, push: PushRegistration): void {
+  /** Uses the nonce and checks the values and the signature of this device. It stores nothing. Warden Cloud must confirm the credential before storePush. Call it in a transaction. */
+  checkPush(device: ActiveDevice, instanceId: string, push: PushRegistration): void {
     this.useNonce(push.nonce, device.device_id, PUSH_NONCE, 0);
     if (instanceId !== this.instance().instance_id) throw new DeviceError(400, "instance_mismatch");
     if (!PUSH_CREDENTIAL.test(push.credential)) throw new DeviceError(400, "invalid_push_credential");
@@ -159,6 +159,10 @@ export class DeviceStore {
     // One form only, because the store compares the text.
     if (!Number.isFinite(until) || new Date(until).toISOString() !== push.expires_at || until <= this.now() || until > this.now() + PUSH_MAX_LEASE_MS) throw new DeviceError(400, "invalid_expires_at");
     if (!verifySignature(device.public_key_x963_b64, pushMessage(instanceId, device.device_id, push), push.signature_b64)) throw new DeviceError(401, "invalid_signature");
+  }
+
+  /** Stores a credential after checkPush and the answer of Warden Cloud. It replaces an earlier one of this device only. Call it in a transaction. */
+  storePush(device: ActiveDevice, push: PushRegistration): void {
     this.purgePushes();
     if (statement(this.db, "SELECT 1 FROM device_push_credentials WHERE device_id <> ? AND (credential = ? OR registration_id = ?)").get(device.device_id, push.credential, push.registration_id)) {
       throw new DeviceError(409, "push_credential_in_use");

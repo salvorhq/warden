@@ -87,7 +87,8 @@ The push is off until an iPhone gives Warden a push credential. Each iPhone has 
 
 1. The iPhone is signed in to Warden Cloud. It asks Warden Cloud for a push credential for itself and this instance. It proves that it has the key of its pairing.
 2. The iPhone gets a nonce with `POST push/nonce`. It signs the credential with the same key and sends it to this Warden over Tailscale, with `POST push`. This Warden never gets the Cloud token of the iPhone.
-3. For each new request, Warden sends one `POST` for each iPhone to `https://app.salvorsecurity.com/api/mobile/self-hosted/notify`.
+3. Warden asks Warden Cloud if it gave that credential to the key of the calling iPhone. Warden stores the credential only after a yes.
+4. For each new request, Warden sends one `POST` for each iPhone to `https://app.salvorsecurity.com/api/mobile/self-hosted/notify`.
 
 ### Register
 
@@ -120,6 +121,14 @@ warden-push-install-v1
 
 Warden checks the signature with the key of the calling iPhone. A new credential replaces the old one of that iPhone only. The request uses the nonce, also when a check refuses it after that.
 
+After these checks, Warden sends one `POST` to `https://app.salvorsecurity.com/api/mobile/self-hosted/verify`. No request and no setting can change this address. The credential is in the `Authorization` header. The body has these four fields:
+
+```json
+{ "instance_id": "inst_...", "registration_id": "...", "device_key_sha256": "<SHA-256 of public_key_x963_b64, in hex>", "expires_at": "..." }
+```
+
+Warden takes the key from the pairing of the calling iPhone, not from the request. Only `200` with `{ "valid": true }` is a yes. Warden waits 5 seconds at most, follows no redirect and does not try again. Without a yes, it keeps the credential that it had.
+
 `GET me`, `POST push` and `POST push/remove` give the push of the calling iPhone and nothing about another one:
 
 ```json
@@ -144,6 +153,9 @@ Without a push, the values are `false`, `null` and `null`.
 | 400 | `invalid_request`, `instance_mismatch`, `invalid_push_credential`, `invalid_registration_id`, `invalid_expires_at` |
 | 401 | `unauthorized`, `device_revoked`, `invalid_signature` |
 | 409 | `nonce_invalid`, `nonce_expired`, `nonce_replayed`, `push_credential_in_use` |
+| 409 | `push_credential_refused`: Warden Cloud did not give this credential for this iPhone, instance, registration and end |
+| 409 | `push_registration_ended`: a removal or a newer registration came during the check |
+| 503 | `push_check_unavailable`: Warden Cloud gave no clear answer. Register again later. |
 
 ### Send
 

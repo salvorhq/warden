@@ -27,6 +27,10 @@ const ORIGIN = "https://box.example.ts.net:7443";
 let dir: string, tokenPath: string, clock: number, app: App, web: WebServer, cookie: string, csrf: string, agentToken: string;
 /** The transport of the push. No test reaches the network. */
 const pushFetch = vi.fn<typeof fetch>();
+/** The check of a credential by Warden Cloud, before Warden stores it. */
+const verifyFetch = vi.fn<typeof fetch>();
+const VERIFY_URL = "https://app.salvorsecurity.com/api/mobile/self-hosted/verify";
+const cloudFetch: typeof fetch = (input, init) => (input === VERIFY_URL ? verifyFetch : pushFetch)(input, init);
 
 function send(method: string, path: string, body?: { json?: unknown; form?: Record<string, string>; raw?: string }, headers: Record<string, string> = {}): Promise<Reply> {
   const data = body?.form ? new URLSearchParams(body.form).toString() : body?.raw ?? (body ? JSON.stringify(body.json) : undefined);
@@ -93,7 +97,8 @@ beforeEach(async () => {
   const { token } = ensureWebToken(tokenPath);
   clock = Date.parse("2026-12-31T18:00:00.000Z");
   pushFetch.mockReset().mockImplementation(async () => new Response(null, { status: 202 }));
-  app = makeApp({}, () => new Date(clock), { pushFetch, ports: { paths: localPaths({ env: { WARDEN_HOME: dir } }) } });
+  verifyFetch.mockReset().mockImplementation(async () => Response.json({ valid: true }));
+  app = makeApp({}, () => new Date(clock), { pushFetch: cloudFetch, ports: { paths: localPaths({ env: { WARDEN_HOME: dir } }) } });
   agentToken = app.agents.add("claude-code", { label: "Claude Code" }).token;
   await serve(token);
 });
@@ -923,6 +928,123 @@ describe("the registration of the push", () => {
     await register(code, phoneKey().x963);
     expect(new DeviceStore(app.db, () => readWebToken(tokenPath), () => clock).confirm(session_id)).toBe(true);
     expect(storedPush()).toEqual([]);
+  });
+});
+
+describe("the check of a push credential by Warden Cloud", () => {
+  const install = (phone: Phone, body: unknown) => call(phone, "POST", "/api/device/push", body);
+  /** Warden Cloud answers when the test calls answer(). */
+  function holdCheck() {
+    let answer!: () => void;
+    const held = new Promise<void>((done) => { answer = done; });
+    verifyFetch.mockImplementationOnce(async () => { await held; return Response.json({ valid: true }); });
+    return () => { answer(); };
+  }
+  const asked = (times: number) => vi.waitFor(() => { expect(verifyFetch).toHaveBeenCalledTimes(times); });
+
+  it("asks the one fixed address with the credential and the key of the pairing, and with no other secret", async () => {
+    const phone = await pair();
+    const body = await pushBody(phone);
+    expect((await install(phone, body)).status).toBe(200);
+    const key = app.db.prepare("SELECT public_key_x963_b64 FROM paired_devices WHERE device_id = ?").pluck().get(phone.id) as string;
+    expect(verifyFetch.mock.calls).toEqual([[VERIFY_URL, {
+      method: "POST", redirect: "manual", signal: expect.any(AbortSignal),
+      headers: { Authorization: `Bearer ${CREDENTIAL}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ instance_id: phone.instance, registration_id: body.registration_id, device_key_sha256: digest(key), expires_at: body.expires_at }),
+    }]]);
+    expect(pushFetch).not.toHaveBeenCalled();
+  });
+
+  it("refuses a credential that Warden Cloud gave to another iPhone, and keeps the one that it had", async () => {
+    const [one, two] = [await pair("One"), await pair("Two")];
+    const [first, second] = [secret("shpush"), secret("shpush")];
+    const keyOf = (phone: Phone) => digest(app.db.prepare("SELECT public_key_x963_b64 FROM paired_devices WHERE device_id = ?").pluck().get(phone.id) as string);
+    // What Warden Cloud knows: each credential and the key that got it.
+    const issued = new Map([[first, keyOf(one)], [second, keyOf(two)]]);
+    verifyFetch.mockImplementation(async (_url, init) => {
+      const credential = (init!.headers as Record<string, string>).Authorization!.slice("Bearer ".length);
+      return issued.get(credential) === JSON.parse(init!.body as string).device_key_sha256 ? Response.json({ valid: true }) : Response.json({ error: "unauthorized" }, { status: 401 });
+    });
+    expect((await registerPush(two, { credential: second })).status).toBe(200);
+    // Two has the credential of One, and signs it with its own good key. One did not give it to this Warden yet.
+    expect(refusal(await registerPush(two, { credential: first }))).toEqual([409, "push_credential_refused"]);
+    expect(refusal(await registerPush(two, { credential: secret("shpush") }))).toEqual([409, "push_credential_refused"]);
+    expect(storedPush()).toEqual([[two.id, second]]);
+    expect((await registerPush(one, { credential: first })).status).toBe(200);
+    expect(storedPush()).toEqual([[two.id, second], [one.id, first]]);
+  });
+
+  it("stores nothing without a clear yes, logs nothing, and the next try works", async () => {
+    const phone = await pair();
+    const logs = (["error", "warn", "log"] as const).map((name) => vi.spyOn(console, name).mockImplementation(() => undefined));
+    try {
+      for (const answer of [
+        async () => { throw new TypeError(`fetch failed ${CREDENTIAL}`); },
+        async () => new Response("no JSON"), async () => Response.json(null), async () => Response.json({ valid: "true" }), async () => new Response(null, { status: 204 }),
+        ...[302, 400, 403, 404, 429, 500, 503].map((status) => async () => new Response("{}", { status, headers: { Location: "https://evil.example/" } })),
+      ]) {
+        verifyFetch.mockReset().mockImplementation(answer);
+        expect(refusal(await registerPush(phone))).toEqual([503, "push_check_unavailable"]);
+        expect(verifyFetch).toHaveBeenCalledTimes(1);
+        expect(storedPush()).toEqual([]);
+      }
+      for (const log of logs) expect(log).not.toHaveBeenCalled();
+    } finally { for (const log of logs) log.mockRestore(); }
+    verifyFetch.mockImplementation(async () => Response.json({ valid: true }));
+    expect((await registerPush(phone)).status).toBe(200);
+  });
+
+  it("makes no call for a body that fails a check of this Warden, and one call for one nonce", async () => {
+    const phone = await pair();
+    const good = await pushBody(phone);
+    await install(phone, { ...good, signature_b64: Buffer.alloc(64, 1).toString("base64") });
+    await install(phone, good);
+    await registerPush(phone, { expires_at: new Date(clock + 9 * DAY).toISOString() });
+    await send("POST", "/api/device/push", { json: await pushBody(phone) });
+    expect(verifyFetch).not.toHaveBeenCalled();
+    const body = await pushBody(phone);
+    const both = await Promise.all([install(phone, body), install(phone, body)]);
+    expect(both.map((r) => r.status).sort()).toEqual([200, 409]);
+    expect(verifyFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("an end or a revocation of the iPhone during the check stores nothing", async () => {
+    const phone = await pair();
+    const revocation = secret("shrev");
+    const ends = [
+      () => send("POST", "/api/device/push/revoke", { json: { revocation_token: revocation } }),
+      () => call(phone, "POST", "/api/device/push/remove", { registration_id: digest(revocation) }),
+    ];
+    for (const [i, end] of ends.entries()) {
+      const answer = holdCheck();
+      const reply = registerPush(phone, { revocation });
+      await asked(i + 1);
+      expect((await end()).status).toBe(200);
+      answer();
+      expect(refusal(await reply)).toEqual([409, "push_registration_ended"]);
+      expect(storedPush()).toEqual([]);
+    }
+    const answer = holdCheck();
+    const reply = registerPush(phone);
+    await asked(3);
+    await post(`/devices/${phone.id}/revoke`, { confirmed: "1" });
+    answer();
+    expect(refusal(await reply)).toEqual([401, "device_revoked"]);
+    expect(storedPush()).toEqual([]);
+  });
+
+  it("a late answer for an old registration does not replace the newer one, and another iPhone changes nothing", async () => {
+    const [phone, other] = [await pair("One"), await pair("Two")];
+    const answer = holdCheck();
+    const old = registerPush(phone);
+    await asked(1);
+    const next = secret("shpush");
+    expect((await registerPush(other, { credential: secret("shpush") })).status).toBe(200);
+    expect((await registerPush(phone, { credential: next })).status).toBe(200);
+    answer();
+    expect(refusal(await old)).toEqual([409, "push_registration_ended"]);
+    expect(storedPush()).toContainEqual([phone.id, next]);
+    expect(storedPush()).toHaveLength(2);
   });
 });
 

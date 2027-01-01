@@ -1,13 +1,14 @@
 /**
  * The push of a self-hosted Warden (docs/devices.md): it asks Warden Cloud to wake each paired iPhone for a new request, with the
  * credential of that iPhone. It sends the ID of this instance and the ID of the request, and no content. An iPhone without a credential
- * gets no push.
+ * gets no push. Before Warden stores a credential, it asks Warden Cloud if that credential belongs to the iPhone that gave it.
  */
-import { DeviceStore, PUSH_RELAY_URL } from "../device-pairing.js";
+import { DeviceStore, PUSH_RELAY_URL, sha256Hex, type ActiveDevice, type PushRegistration } from "../device-pairing.js";
 import type { SqlDatabase } from "../ports/sql.js";
 import { statement } from "../store/sqlite/statements.js";
 
 const NOTIFY_URL = `${PUSH_RELAY_URL}/api/mobile/self-hosted/notify`;
+const VERIFY_URL = `${PUSH_RELAY_URL}/api/mobile/self-hosted/verify`;
 const TIMEOUT_MS = 5_000;
 /** The form that Warden Cloud accepts. */
 const EVENT_ID = /^req_[A-Za-z0-9_-]{1,64}$/;
@@ -18,6 +19,25 @@ export interface SelfHostedPushDeps {
   ownerToken: () => string;
   fetchImpl: typeof fetch;
   now?: () => number;
+}
+
+/** refused: Warden Cloud did not give this credential for these values. unavailable: there was no clear answer. */
+export type PushCheck = (device: Pick<ActiveDevice, "public_key_x963_b64">, instanceId: string, push: Pick<PushRegistration, "registration_id" | "credential" | "expires_at">) => Promise<"valid" | "refused" | "unavailable">;
+
+/** Asks Warden Cloud if it gave this credential to the key of this device. It never throws and never logs. */
+export function pushCheck(fetchImpl: typeof fetch): PushCheck {
+  return async (device, instanceId, push) => {
+    try {
+      const answer = await fetchImpl(VERIFY_URL, {
+        method: "POST", redirect: "manual", signal: AbortSignal.timeout(TIMEOUT_MS),
+        headers: { Authorization: `Bearer ${push.credential}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ instance_id: instanceId, registration_id: push.registration_id, device_key_sha256: sha256Hex(device.public_key_x963_b64), expires_at: push.expires_at }),
+      });
+      if (answer.status === 200) return (await answer.json() as { valid?: unknown } | null)?.valid === true ? "valid" : "unavailable";
+      await answer.body?.cancel();
+      return answer.status === 401 ? "refused" : "unavailable";
+    } catch { return "unavailable"; }
+  };
 }
 
 /** The answer takes the ID of a new request. It never throws and never waits. */
